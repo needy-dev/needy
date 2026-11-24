@@ -122,6 +122,15 @@ needy run report latest             # trace summary: routed commands, denied hos
 needy run stop                      # graceful stop + mirror-out / sync merge
 ```
 
+To run an agent by typing its name in your own zsh or bash, without the
+`needy` prefix (other commands run as usual):
+
+```sh
+needy shell open -f builtin:codex        # a subshell: `codex` runs in a sandbox until `exit`
+eval "$(needy shell init zsh)"           # once, or in ~/.zshrc: lets needy change the current shell
+needy shell activate -f builtin:codex    # the current shell, until `needy shell deactivate`
+```
+
 Want to route from a Linux actor to a Mac executor or run remote Firecracker
 actor runners? See [Multi-machine setup](docs/guides/multi-machine.md) and the
 [Linux actor → Mac executor walkthrough](docs/ai/explanations/linux-actor-mac-executor.md).
