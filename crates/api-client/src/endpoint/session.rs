@@ -290,20 +290,30 @@ impl StreamSender {
       extensions: HashMap::new(),
     };
     let bytes = credited(&frame);
-    if bytes > 0 {
+    let permits = if bytes > 0 {
       let n = u32::try_from(bytes).map_err(|_| SessionError::Protocol("a frame larger than 4 GiB".into()))?;
       let ended = || SessionError::Ended(self.inner.reason());
-      tokio::select! {
-        acquired = self.credit.acquire_many(n) => acquired.map_err(|_| ended())?.forget(),
+      // Keep both permits alive until both are acquired and the frame is
+      // enqueued; if cancelled mid-wait, dropping the first permit refunds
+      // stream credit automatically.
+      let stream_permit = tokio::select! {
+        acquired = self.credit.acquire_many(n) => acquired.map_err(|_| ended())?,
         () = self.inner.ended.cancelled() => return Err(ended()),
-      }
-      tokio::select! {
-        acquired = self.inner.session_credit.acquire_many(n) => acquired.map_err(|_| ended())?.forget(),
+      };
+      let session_permit = tokio::select! {
+        acquired = self.inner.session_credit.acquire_many(n) => acquired.map_err(|_| ended())?,
         () = self.inner.ended.cancelled() => return Err(ended()),
-      }
-    }
+      };
+      Some((stream_permit, session_permit))
+    } else {
+      None
+    };
     if self.inner.out.send(frame).is_err() {
       return Err(SessionError::Ended(self.inner.reason()));
+    }
+    if let Some((stream_permit, session_permit)) = permits {
+      stream_permit.forget();
+      session_permit.forget();
     }
     Ok(())
   }
