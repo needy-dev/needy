@@ -191,3 +191,24 @@ fn a_fault_name_is_a_word() {
   let found = findings("actor: { driver: linux-firecracker }\nchaos: { faults: { \"two words\": { exec: \"curl **\", exit: 7 } } }");
   assert_eq!(found, ["error: chaos.faults.two words: a fault's name is a word of letters, digits, `-`, `_` and `.`, at most 64"]);
 }
+
+// An `endpoint:` executor is another machine's own process space, which the
+// control plane reaches through the endpoint instead of a runner.
+#[test]
+fn an_endpoint_executor_names_no_runner_and_is_native() {
+  let found = findings(
+    "actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'exec:ssh host lh executor-worker --stdio', runner: r1, driver: linux-container } }",
+  );
+  assert_eq!(
+    found,
+    [
+      "error: executors.lh: `endpoint:` and `runner:` both say where it runs; keep one",
+      "error: executors.lh: an `endpoint:` executor is that machine's own process space; its driver is native",
+    ]
+  );
+  assert!(findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'exec:lh' } }").is_empty());
+  assert_eq!(
+    findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'tcp://192.0.2.1:7000' } }"),
+    ["error: executors.lh.endpoint must be `exec:COMMAND`"]
+  );
+}

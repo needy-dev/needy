@@ -57,6 +57,9 @@ pub(crate) fn default(profile: &mut Profile, folder: &str, on_control_host: bool
        with `from: executor:{name}:PATH` and a path on that machine (workspace.from)"
     )
   };
+  if executor.endpoint.is_some() {
+    return Err(ask("is reached through an endpoint, another machine".into()));
+  }
   let on_executor = match (&executor.runner, executor.driver) {
     (Some(RunnerSelector::Client), ExecutorDriver::Native) => folder.to_string(),
     (Some(RunnerSelector::Client), driver) => {

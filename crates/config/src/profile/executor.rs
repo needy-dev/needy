@@ -16,6 +16,14 @@ use crate::value::{ByteSize, Duration, Template};
 pub struct Executor {
   /// The runner the executor runs on; the control host itself when absent.
   pub runner: Option<RunnerSelector>,
+  /// The address of a machine that runs the executor's commands and serves
+  /// its files instead of a runner (provisional): `exec:COMMAND` launches it
+  /// and speaks to it over the command's standard input and output. Its
+  /// driver is `native`, the machine's own process space.
+  // TODO(endpoint-broker): endpoints that dial a broker are bound
+  // dynamically (`2026-11-27-dynamic-executor-binding-and-brokers-spec.md`);
+  // until that slice, the control plane launches the endpoint itself.
+  pub endpoint: Option<String>,
   /// What the runner creates for it: its own process space (`native`, the
   /// default) or a container (`linux-container`).
   pub driver: ExecutorDriver,
@@ -45,6 +53,7 @@ impl Default for Executor {
   fn default() -> Self {
     Self {
       runner: None,
+      endpoint: None,
       driver: ExecutorDriver::Native,
       container: None,
       recipe: None,
