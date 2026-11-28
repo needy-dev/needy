@@ -64,6 +64,9 @@ uuid.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 http.workspace = true
 # `image build --from` tests import synthetic images from an in-process
