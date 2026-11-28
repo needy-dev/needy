@@ -1,6 +1,6 @@
 // @generated
 /// Generated client implementations.
-pub mod boxide_service_client {
+pub mod rbep_service_client {
     #![allow(
         unused_variables,
         dead_code,
@@ -11,10 +11,10 @@ pub mod boxide_service_client {
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
     #[derive(Debug, Clone)]
-    pub struct BoxideServiceClient<T> {
+    pub struct RbepServiceClient<T> {
         inner: tonic::client::Grpc<T>,
     }
-    impl BoxideServiceClient<tonic::transport::Channel> {
+    impl RbepServiceClient<tonic::transport::Channel> {
         /// Attempt to create a new client by connecting to a given endpoint.
         pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
         where
@@ -25,7 +25,7 @@ pub mod boxide_service_client {
             Ok(Self::new(conn))
         }
     }
-    impl<T> BoxideServiceClient<T>
+    impl<T> RbepServiceClient<T>
     where
         T: tonic::client::GrpcService<tonic::body::Body>,
         T::Error: Into<StdError>,
@@ -43,7 +43,7 @@ pub mod boxide_service_client {
         pub fn with_interceptor<F>(
             inner: T,
             interceptor: F,
-        ) -> BoxideServiceClient<InterceptedService<T, F>>
+        ) -> RbepServiceClient<InterceptedService<T, F>>
         where
             F: tonic::service::Interceptor,
             T::ResponseBody: Default,
@@ -57,7 +57,7 @@ pub mod boxide_service_client {
                 http::Request<tonic::body::Body>,
             >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
         {
-            BoxideServiceClient::new(InterceptedService::new(inner, interceptor))
+            RbepServiceClient::new(InterceptedService::new(inner, interceptor))
         }
         /// Compress requests with the given encoding.
         ///
@@ -107,17 +107,17 @@ pub mod boxide_service_client {
                 })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
-                "/boxide.v1.BoxideService/Session",
+                "/rbep.v1.RbepService/Session",
             );
             let mut req = request.into_streaming_request();
             req.extensions_mut()
-                .insert(GrpcMethod::new("boxide.v1.BoxideService", "Session"));
+                .insert(GrpcMethod::new("rbep.v1.RbepService", "Session"));
             self.inner.streaming(req, path, codec).await
         }
     }
 }
 /// Generated server implementations.
-pub mod boxide_service_server {
+pub mod rbep_service_server {
     #![allow(
         unused_variables,
         dead_code,
@@ -126,9 +126,9 @@ pub mod boxide_service_server {
         clippy::let_unit_value,
     )]
     use tonic::codegen::*;
-    /// Generated trait containing gRPC methods that should be implemented for use with BoxideServiceServer.
+    /// Generated trait containing gRPC methods that should be implemented for use with RbepServiceServer.
     #[async_trait]
-    pub trait BoxideService: std::marker::Send + std::marker::Sync + 'static {
+    pub trait RbepService: std::marker::Send + std::marker::Sync + 'static {
         /// Server streaming response type for the Session method.
         type SessionStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<super::SessionResponse, tonic::Status>,
@@ -141,14 +141,14 @@ pub mod boxide_service_server {
         ) -> std::result::Result<tonic::Response<Self::SessionStream>, tonic::Status>;
     }
     #[derive(Debug)]
-    pub struct BoxideServiceServer<T> {
+    pub struct RbepServiceServer<T> {
         inner: Arc<T>,
         accept_compression_encodings: EnabledCompressionEncodings,
         send_compression_encodings: EnabledCompressionEncodings,
         max_decoding_message_size: Option<usize>,
         max_encoding_message_size: Option<usize>,
     }
-    impl<T> BoxideServiceServer<T> {
+    impl<T> RbepServiceServer<T> {
         pub fn new(inner: T) -> Self {
             Self::from_arc(Arc::new(inner))
         }
@@ -199,9 +199,9 @@ pub mod boxide_service_server {
             self
         }
     }
-    impl<T, B> tonic::codegen::Service<http::Request<B>> for BoxideServiceServer<T>
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for RbepServiceServer<T>
     where
-        T: BoxideService,
+        T: RbepService,
         B: Body + std::marker::Send + 'static,
         B::Error: Into<StdError> + std::marker::Send + 'static,
     {
@@ -216,11 +216,11 @@ pub mod boxide_service_server {
         }
         fn call(&mut self, req: http::Request<B>) -> Self::Future {
             match req.uri().path() {
-                "/boxide.v1.BoxideService/Session" => {
+                "/rbep.v1.RbepService/Session" => {
                     #[allow(non_camel_case_types)]
-                    struct SessionSvc<T: BoxideService>(pub Arc<T>);
+                    struct SessionSvc<T: RbepService>(pub Arc<T>);
                     impl<
-                        T: BoxideService,
+                        T: RbepService,
                     > tonic::server::StreamingService<super::SessionRequest>
                     for SessionSvc<T> {
                         type Response = super::SessionResponse;
@@ -237,7 +237,7 @@ pub mod boxide_service_server {
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
                             let fut = async move {
-                                <T as BoxideService>::session(&inner, request).await
+                                <T as RbepService>::session(&inner, request).await
                             };
                             Box::pin(fut)
                         }
@@ -286,7 +286,7 @@ pub mod boxide_service_server {
             }
         }
     }
-    impl<T> Clone for BoxideServiceServer<T> {
+    impl<T> Clone for RbepServiceServer<T> {
         fn clone(&self) -> Self {
             let inner = self.inner.clone();
             Self {
@@ -299,8 +299,8 @@ pub mod boxide_service_server {
         }
     }
     /// Generated gRPC service name
-    pub const SERVICE_NAME: &str = "boxide.v1.BoxideService";
-    impl<T> tonic::server::NamedService for BoxideServiceServer<T> {
+    pub const SERVICE_NAME: &str = "rbep.v1.RbepService";
+    impl<T> tonic::server::NamedService for RbepServiceServer<T> {
         const NAME: &'static str = SERVICE_NAME;
     }
 }

@@ -1,10 +1,10 @@
-// Boxide v1 file streams (spec §6): inode-based operations a FUSE client can
+// RBEP v1 file streams (spec §6): inode-based operations a FUSE client can
 // mount. Derived from needy's `needy.v1` FsService (#136) without its
 // needy-specific fields. Names and link targets are bytes: POSIX names need
 // not be UTF-8, and a Windows server encodes UTF-16 as WTF-8.
 syntax = "proto3";
 
-package boxide.v1;
+package rbep.v1;
 
 enum FsFileType {
   FS_FILE_TYPE_UNSPECIFIED = 0;
