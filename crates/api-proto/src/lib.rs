@@ -15,15 +15,15 @@ pub mod needy {
 
 pub use needy::v1;
 
-/// Boxide v1, the sandbox data-plane protocol (`proto/boxide/v1`). It names
-/// nothing of needy so it can move to its own repository; see
-/// `docs/ai/references/architecture/2026-11-27-boxide-protocol-spec.md`.
-pub mod boxide {
+/// RBEP v1, the remote exec protocol (`proto/rbep/v1`). It names nothing of
+/// needy so it can move to its own repository; see
+/// `docs/ai/references/architecture/2026-11-27-rbep-protocol-spec.md`.
+pub mod rbep {
   pub mod v1 {
-    include!("gen/boxide/v1/boxide.v1.rs");
+    include!("gen/rbep/v1/rbep.v1.rs");
   }
 }
 
 #[cfg(test)]
-#[path = "boxide_test.rs"]
-mod boxide_test;
+#[path = "rbep_test.rs"]
+mod rbep_test;

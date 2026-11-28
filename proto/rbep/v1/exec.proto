@@ -1,7 +1,7 @@
-// Boxide v1 exec streams (spec §5).
+// RBEP v1 exec streams (spec §5).
 syntax = "proto3";
 
-package boxide.v1;
+package rbep.v1;
 
 message WindowSize {
   uint32 rows = 1;

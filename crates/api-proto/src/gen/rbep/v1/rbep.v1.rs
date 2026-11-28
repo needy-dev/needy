@@ -989,5 +989,5 @@ impl StatusCode {
         }
     }
 }
-include!("boxide.v1.tonic.rs");
+include!("rbep.v1.tonic.rs");
 // @@protoc_insertion_point(module)
