@@ -10,11 +10,52 @@ use needy_api_server::protocol::domain::proto_runner_host;
 use needy_daemon::runner::ClientExecutionConfig;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+
+#[cfg(unix)]
+struct HolderChild(std::process::Child);
+
+#[cfg(unix)]
+impl HolderChild {
+  fn kill(&mut self) -> std::io::Result<()> {
+    self.0.kill()
+  }
+
+  fn wait(&mut self) -> std::io::Result<()> {
+    self.0.wait().map(|_| ())
+  }
+}
+
+#[cfg(windows)]
+struct HolderChild(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl HolderChild {
+  fn kill(&mut self) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    // SAFETY: self.0 is a valid process handle owned exclusively by HolderChild.
+    let ok = unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
+    if ok == 0 {
+      return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+  }
+
+  fn wait(&mut self) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    // SAFETY: self.0 is a valid process handle owned exclusively by HolderChild.
+    let status = unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) };
+    if status == u32::MAX {
+      return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+  }
+}
 
 pub(super) struct Holder {
   pub capability: String,
-  child: Option<Child>,
+  child: Option<HolderChild>,
   directory: PathBuf,
   kept: bool,
 }
@@ -57,6 +98,259 @@ impl Drop for Holder {
   }
 }
 
+#[cfg(unix)]
+fn spawn_holder(exe: &Path, directory: &Path, payload: &[u8]) -> Result<HolderChild> {
+  use std::os::unix::process::CommandExt as _;
+  use std::process::{Command, Stdio};
+
+  let mut command = Command::new(exe);
+  command
+    .args(["run", "execution-holder", "--startup-stdin", "--directory"])
+    .arg(directory)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+  // SAFETY: setsid is async-signal-safe and touches no Rust state after fork.
+  unsafe {
+    command.pre_exec(|| {
+      if libc::setsid() == -1 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    });
+  }
+  let mut child = command.spawn().context("cannot launch this account's client execution holder")?;
+  // Deliver the startup capability and headers exclusively over the anonymous
+  // stdin pipe so no secret touches the filesystem or process environment.
+  let mut stdin = child.stdin.take().context("client execution holder stdin pipe missing")?;
+  let write_result = stdin.write_all(payload);
+  drop(stdin);
+  if let Err(error) = write_result {
+    let _ = child.kill();
+    let _ = child.wait();
+    return Err(error).context("cannot send startup configuration to client execution holder");
+  }
+  Ok(HolderChild(child))
+}
+
+/// Quote one argument for Windows `CommandLineToArgvW` / MSVCRT parsing.
+///
+/// Reference: https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments (retrieved 2026-11-28)
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+  if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'"')) {
+    return arg.to_owned();
+  }
+  let mut out = String::with_capacity(arg.len() + 2);
+  out.push('"');
+  let mut backslashes = 0usize;
+  for ch in arg.chars() {
+    match ch {
+      '\\' => backslashes += 1,
+      '"' => {
+        for _ in 0..(backslashes * 2 + 1) {
+          out.push('\\');
+        }
+        backslashes = 0;
+        out.push('"');
+      }
+      _ => {
+        for _ in 0..backslashes {
+          out.push('\\');
+        }
+        backslashes = 0;
+        out.push(ch);
+      }
+    }
+  }
+  for _ in 0..(backslashes * 2) {
+    out.push('\\');
+  }
+  out.push('"');
+  out
+}
+
+#[cfg(windows)]
+fn spawn_holder(exe: &Path, directory: &Path, payload: &[u8]) -> Result<HolderChild> {
+  let exe_str = exe.to_str().context("needy executable path is not valid UTF-8")?;
+  let dir_str = directory.to_str().context("holder runtime directory path is not valid UTF-8")?;
+  let args = [
+    exe_str,
+    "run",
+    "execution-holder",
+    "--startup-stdin",
+    "--directory",
+    dir_str,
+  ];
+  spawn_windows_with_handle_list(exe, &args, payload)
+}
+
+/// Spawn a detached Windows child process that inherits ONLY its anonymous
+/// `stdin` pipe read end and `NUL` for `stdout`/`stderr`.
+///
+/// NOTICE: `std::process::Command::spawn()` sets `bInheritHandles = TRUE`
+/// without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, causing detached children to
+/// inherit the parent's redirected stdout/stderr pipes (for example PowerShell
+/// capture pipes) and stall callers until the holder exits. Restricting the
+/// handle list to `[stdin_read, nul]` prevents all parent handle leakage.
+///
+/// Reference: https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute (retrieved 2026-11-28)
+#[cfg(windows)]
+fn spawn_windows_with_handle_list(exe: &Path, args: &[&str], stdin_payload: &[u8]) -> Result<HolderChild> {
+  use std::ffi::OsStr;
+  use std::os::windows::ffi::OsStrExt as _;
+  use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+  use windows_sys::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+  };
+  use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+  use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+  use windows_sys::Win32::System::Pipes::CreatePipe;
+  use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+  };
+
+  struct AttrListGuard {
+    _buf: Vec<u64>,
+    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+  }
+  impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+      // SAFETY: ptr was initialized by InitializeProcThreadAttributeList.
+      unsafe { DeleteProcThreadAttributeList(self.ptr) };
+    }
+  }
+
+  let inheritable_sa = SECURITY_ATTRIBUTES {
+    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+    lpSecurityDescriptor: std::ptr::null_mut(),
+    bInheritHandle: 1,
+  };
+
+  let mut read_raw: HANDLE = std::ptr::null_mut();
+  let mut write_raw: HANDLE = std::ptr::null_mut();
+  // SAFETY: valid out pointers and SECURITY_ATTRIBUTES.
+  if unsafe { CreatePipe(&mut read_raw, &mut write_raw, &inheritable_sa, 0) } == 0 {
+    return Err(std::io::Error::last_os_error()).context("cannot create holder startup pipe");
+  }
+  // SAFETY: CreatePipe returned fresh owned handles.
+  let stdin_read = unsafe { OwnedHandle::from_raw_handle(read_raw) };
+  let stdin_write = unsafe { OwnedHandle::from_raw_handle(write_raw) };
+  // Ensure the write end is never inherited by the child.
+  // SAFETY: stdin_write is a valid pipe handle.
+  if unsafe { SetHandleInformation(stdin_write.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+    return Err(std::io::Error::last_os_error()).context("cannot mark holder startup pipe write end non-inheritable");
+  }
+
+  let nul_wide: Vec<u16> = OsStr::new("NUL").encode_wide().chain(Some(0)).collect();
+  // SAFETY: null-terminated UTF-16 path and valid SECURITY_ATTRIBUTES.
+  let nul_raw = unsafe {
+    CreateFileW(
+      nul_wide.as_ptr(),
+      GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE,
+      &inheritable_sa,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      std::ptr::null_mut(),
+    )
+  };
+  if nul_raw == INVALID_HANDLE_VALUE {
+    return Err(std::io::Error::last_os_error()).context("cannot open NUL for holder stdio");
+  }
+  // SAFETY: CreateFileW returned a fresh owned handle.
+  let nul = unsafe { OwnedHandle::from_raw_handle(nul_raw) };
+
+  let mut attr_size: usize = 0;
+  // SAFETY: first call queries required byte size for 1 attribute.
+  unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) };
+  anyhow::ensure!(attr_size > 0, "InitializeProcThreadAttributeList returned zero size");
+  let mut attr_buf = vec![0u64; attr_size.div_ceil(std::mem::size_of::<u64>())];
+  let attr_ptr = attr_buf.as_mut_ptr().cast();
+  // SAFETY: attr_buf is aligned and has at least attr_size bytes.
+  if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } == 0 {
+    return Err(std::io::Error::last_os_error()).context("InitializeProcThreadAttributeList failed");
+  }
+  let attr_list = AttrListGuard {
+    _buf: attr_buf,
+    ptr: attr_ptr,
+  };
+
+  let mut handles: [HANDLE; 2] = [stdin_read.as_raw_handle(), nul.as_raw_handle()];
+  // SAFETY: handles stays live on the stack until after CreateProcessW returns.
+  if unsafe {
+    UpdateProcThreadAttribute(
+      attr_list.ptr,
+      0,
+      PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+      handles.as_mut_ptr().cast(),
+      std::mem::size_of_val(&handles),
+      std::ptr::null_mut(),
+      std::ptr::null(),
+    )
+  } == 0
+  {
+    return Err(std::io::Error::last_os_error()).context("UpdateProcThreadAttribute(HANDLE_LIST) failed");
+  }
+
+  // SAFETY: zeroed STARTUPINFOEXW is valid before setting cb and fields.
+  let mut startup_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+  startup_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+  startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup_ex.StartupInfo.hStdInput = stdin_read.as_raw_handle();
+  startup_ex.StartupInfo.hStdOutput = nul.as_raw_handle();
+  startup_ex.StartupInfo.hStdError = nul.as_raw_handle();
+  startup_ex.lpAttributeList = attr_list.ptr;
+
+  let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+  let cmdline_str = args.iter().map(|arg| quote_windows_arg(arg)).collect::<Vec<_>>().join(" ");
+  let mut cmdline_wide: Vec<u16> = OsStr::new(&cmdline_str).encode_wide().chain(Some(0)).collect();
+
+  // SAFETY: zeroed PROCESS_INFORMATION receives output handles.
+  let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+  let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+  // SAFETY: all pointers remain live for the duration of CreateProcessW.
+  let ok = unsafe {
+    CreateProcessW(
+      exe_wide.as_ptr(),
+      cmdline_wide.as_mut_ptr(),
+      std::ptr::null(),
+      std::ptr::null(),
+      1,
+      flags,
+      std::ptr::null(),
+      std::ptr::null(),
+      &startup_ex.StartupInfo,
+      &mut proc_info,
+    )
+  };
+  if ok == 0 {
+    return Err(std::io::Error::last_os_error()).context("cannot launch this account's client execution holder");
+  }
+
+  // Close the primary thread handle immediately; retain only the process handle.
+  // SAFETY: CreateProcessW succeeded and populated hThread and hProcess.
+  unsafe { CloseHandle(proc_info.hThread) };
+  let mut child = HolderChild(unsafe { OwnedHandle::from_raw_handle(proc_info.hProcess) });
+
+  // Drop the parent's copies of child handles before writing startup payload.
+  drop(attr_list);
+  drop(stdin_read);
+  drop(nul);
+
+  let mut stdin_file = std::fs::File::from(stdin_write);
+  let write_result = stdin_file.write_all(stdin_payload);
+  drop(stdin_file);
+  if let Err(error) = write_result {
+    let _ = child.kill();
+    let _ = child.wait();
+    return Err(error).context("cannot send startup configuration to client execution holder");
+  }
+  Ok(child)
+}
+
 pub(super) async fn launch(ctx: &Context, selection: &Resolved, client: &Client) -> Result<Holder> {
   let reserved = client
     .runs()
@@ -93,45 +387,8 @@ pub(super) async fn launch(ctx: &Context, selection: &Resolved, client: &Client)
     directory: directory.clone(),
   };
   let payload = serde_json::to_vec(&config)?;
-  let mut command = Command::new(std::env::current_exe().context("cannot locate needy for client execution")?);
-  command
-    .args(["run", "execution-holder", "--startup-stdin", "--directory"])
-    .arg(&directory)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-  #[cfg(unix)]
-  {
-    use std::os::unix::process::CommandExt as _;
-    // SAFETY: setsid is async-signal-safe and touches no Rust state after fork.
-    unsafe {
-      command.pre_exec(|| {
-        if libc::setsid() == -1 {
-          return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-      });
-    }
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::process::CommandExt as _;
-    // Reference: https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags (retrieved 2026-11-28)
-    // DETACHED_PROCESS (0x0000_0008) | CREATE_NEW_PROCESS_GROUP (0x0000_0200)
-    // Detach the holder from the creating console so Ctrl-C, detach, or
-    // terminal close does not terminate the bound client execution helper.
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-  }
-  let mut child = command.spawn().context("cannot launch this account's client execution holder")?;
-  // Deliver the startup capability and headers exclusively over the anonymous
-  // stdin pipe so no secret touches the filesystem or process environment.
-  let mut stdin = child.stdin.take().context("client execution holder stdin pipe missing")?;
-  let write_result = stdin.write_all(&payload);
-  drop(stdin);
-  holder.child = Some(child);
-  write_result.context("cannot send startup configuration to client execution holder")?;
+  let exe = std::env::current_exe().context("cannot locate needy for client execution")?;
+  holder.child = Some(spawn_holder(&exe, &directory, &payload)?);
   Ok(holder)
 }
 
@@ -199,5 +456,61 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let error = parse_startup(b"{not-json", dir.path()).err().expect("invalid payload must fail");
     assert!(error.to_string().contains("cannot parse holder startup"), "{error:#}");
+  }
+
+  #[test]
+  fn quote_windows_arg_handles_spaces_quotes_and_trailing_backslashes() {
+    assert_eq!(quote_windows_arg("plain"), "plain");
+    assert_eq!(quote_windows_arg(""), r#""""#);
+    assert_eq!(quote_windows_arg(r#"C:\Users\my name\dir\"#), r#""C:\Users\my name\dir\\""#);
+    assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+    assert_eq!(quote_windows_arg(r#"\\?\C:\Users\needy\client-executions\abc"#), r#"\\?\C:\Users\needy\client-executions\abc"#);
+  }
+
+  // ROOT CAUSE:
+  //
+  // If `execution-holder` is spawned on Windows via `std::process::Command`
+  // with `Stdio::piped()`, `CreateProcessW(..., bInheritHandles = TRUE)`
+  // without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` duplicates every inheritable
+  // handle in the parent process (such as PowerShell's stdout pipe) into the
+  // detached holder, stalling callers until the holder exits.
+  //
+  // Before the fix, dropping the parent's pipe write end did not produce EOF
+  // while the detached child was still running.
+  // The fix restricts inheritance to `[stdin_read, nul]`.
+  #[cfg(windows)]
+  #[test]
+  fn windows_spawn_does_not_inherit_parent_pipe_handles() {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let sa = SECURITY_ATTRIBUTES {
+      nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+      lpSecurityDescriptor: std::ptr::null_mut(),
+      bInheritHandle: 1,
+    };
+    let mut read_raw: HANDLE = std::ptr::null_mut();
+    let mut write_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: valid pointers.
+    assert_ne!(unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) }, 0);
+    // SAFETY: CreatePipe returned fresh owned handles.
+    let mut parent_read = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(read_raw) });
+    let parent_write = unsafe { OwnedHandle::from_raw_handle(write_raw) };
+
+    let comspec = std::env::var_os("COMSPEC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    let comspec_str = comspec.to_str().unwrap();
+    let mut child = spawn_windows_with_handle_list(&comspec, &[comspec_str, "/C", "ping", "-n", "4", "127.0.0.1"], b"").unwrap();
+
+    // Dropping the parent's write handle must immediately yield EOF on
+    // parent_read even though the child stays alive for ~3 seconds.
+    drop(parent_write);
+    let mut buf = [0u8; 16];
+    let n = parent_read.read(&mut buf).unwrap();
+    assert_eq!(n, 0, "detached child must not inherit unrelated parent pipe handles");
+
+    let _ = child.kill();
+    let _ = child.wait();
   }
 }
