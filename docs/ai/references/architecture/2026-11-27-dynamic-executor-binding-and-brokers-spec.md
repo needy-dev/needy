@@ -40,13 +40,13 @@ fit:
 3. **The daemon dials out to brokers.** A *broker* *(provisional)* is an
    outside service the daemon connects to. It offers runners it can reach
    and opens byte streams to them. Each stream carries
-   [Boxide](2026-11-27-boxide-protocol-spec.md), an open sandbox protocol, so
+   [RBEP](2026-11-27-rbep-protocol-spec.md), an open sandbox protocol, so
    a runner can be any implementation of it, not only needy's. Neither the cluster nor the
    runner needs an inbound route.
 4. **Authentication happens outside the session.** The broker
    authenticates both ends of every stream and connects a daemon only to
    the runners its bindings allow. Inside, the runner checks a per-binding
-   session token so that a misrouted stream fails at once. Boxide frames
+   session token so that a misrouted stream fails at once. RBEP frames
    are not encrypted end to end in v1. The broker's operator already
    drives the machines it relays to (§6.4), so encrypting against it would
    add infrastructure without adding protection.
@@ -175,16 +175,16 @@ agent already read would change under it.
 ### 6.3 What a brokered stream carries
 
 A broker stream is an opaque byte stream between the daemon and a runner.
-Inside it runs Boxide's length-prefixed binding
-([Boxide §3](2026-11-27-boxide-protocol-spec.md)): one session, with exec
+Inside it runs RBEP's length-prefixed binding
+([RBEP §3](2026-11-27-rbep-protocol-spec.md)): one session, with exec
 and file streams multiplexed and flow-controlled end to end.
 
-The daemon is the session's client. It maps Boxide exec and file streams
+The daemon is the session's client. It maps RBEP exec and file streams
 onto the same relay, routing and file-domain interception it uses for
 `RunnerService.Task` and `FsTask`, so a brokered runner looks like any other
 runner to the rest of the daemon. A runner needs protobuf and a byte
 stream, not gRPC or TLS: a device agent in TypeScript can be one. needy's
-own runner does not speak Boxide; it keeps dialing the daemon with its gRPC
+own runner does not speak RBEP; it keeps dialing the daemon with its gRPC
 `Task` and `FsTask` streams (owner, 2026-11-28).
 
 ### 6.4 End-to-end security
@@ -198,7 +198,7 @@ own runner does not speak Boxide; it keeps dialing the daemon with its gRPC
      binding of that daemon allows (§5), and records it.
   3. *Session token.* The daemon mints a credential for the runner name
      (`MintRequest`). The broker hands it to the runner with the stream, and
-     the daemon presents it in Boxide's `Hello`. The runner refuses a session
+     the daemon presents it in RBEP's `Hello`. The runner refuses a session
      whose token does not match, so a stream the broker connects to the
      wrong runner (a bug or a race) fails at once. No certificate authority
      or TLS is involved.
@@ -206,19 +206,19 @@ own runner does not speak Boxide; it keeps dialing the daemon with its gRPC
   intended deployment, the broker is the platform's device gateway. That
   gateway already dispatches agent runs, tool calls and file operations to
   the same machines through the device agent. A broker that has been
-  compromised does not need to break into a Boxide stream; it can ask the
+  compromised does not need to break into an RBEP stream; it can ask the
   device agent directly. The gateway's WebSocket TLS also ends at its edge
   today, so the platform already sees that traffic.
-  - Encrypting Boxide against the broker would add a CA, enrolment, renewal
+  - Encrypting RBEP against the broker would add a CA, enrolment, renewal
     and rotation, and TLS in needy (gap G4 in the `rc` integration guide),
     without changing who can act on the machine.
   - This is stated as the trust model: **the broker's operator is inside
     the trust boundary of every machine it relays to.**
 - **When that changes.** A deployment that relays through a party outside
-  that boundary (a third-party relay) needs end-to-end encryption. Boxide
+  that boundary (a third-party relay) needs end-to-end encryption. RBEP
   reserves it as a future optional capability (`secure.e2e`,
   *provisional*), for example Noise or TLS inside the binding. It is not part
-  of v1 (Boxide §3.1).
+  of v1 (RBEP §3.1).
 - **The runner credential stays the daemon's to check.** A broker may ask
   for credentials (`MintRequest`) only for names under its own prefix and
   only with the executor role. The daemon refuses an actor-role mint over a
@@ -256,7 +256,7 @@ decided at run time.
 - Profiles without `binding: dynamic` behave exactly as today.
 - Runners that dial the daemon are unchanged and remain the right choice
   inside a cluster (`rc` Workspaces) and on reachable hosts.
-- A runner build that does not check Boxide's session token cannot join
+- A runner build that does not check RBEP's session token cannot join
   through a broker: the daemon offers no session without one.
 - The broker schema is versioned in `Hello`; unknown features are ignored,
   and an unsupported major version closes the connection with a reason.
@@ -271,10 +271,10 @@ script.
    new binding, operator `needy run bind/unbind`, trace events. Cell: one run,
    two native runners, rebind mid-run, check the trace and the drained
    instance.
-2. **Boxide v1 core.** `proto/boxide/v1`, the frame and
+2. **RBEP v1 core.** `proto/rbep/v1`, the frame and
    session layer, the daemon's client side, a minimal reference server, and
    the conformance suite
-   ([Boxide](2026-11-27-boxide-protocol-spec.md)). Cell: the daemon running a session against the reference server through a
+   ([RBEP](2026-11-27-rbep-protocol-spec.md)). Cell: the daemon running a session against the reference server through a
    local stdio relay and passing the suite.
 3. **Broker protocol.** `needy.v1.broker` schema, the daemon's broker client,
    leases, `MintRequest`, and a reference broker in `xtask` for tests. Cell:

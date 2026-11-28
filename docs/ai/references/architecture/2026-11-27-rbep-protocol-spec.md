@@ -1,11 +1,19 @@
-# Boxide v1 (spec)
+# RBEP v1 (spec)
 
 Status: **proposed spec for owner review**, 2026-11-27. Nothing here is
-implemented. The owner named the protocol **Boxide**, version **v1**, on
-2026-11-27 (package `boxide.v1`).
+implemented. The owner named the protocol **RBEP**, version **v1**, on
+2026-11-29 (package `rbep.v1`); it was called Boxide (package `boxide.v1`)
+until then. RBEP is the remote protocol: relays, end-to-end credit, frame
+limits and resumable mounts are what make it remote. A leaner core for
+execution inside a sandbox may be distilled from it later as BEP
+*(provisional)*. Neither is Bazel's Build Event Protocol.
+
+needy and other implementations depend on RBEP as on any standard: their
+own names, configuration and output describe what a thing does (an executor
+endpoint), not the protocol it speaks.
 
 The owner decided where this lives, on 2026-11-27: in this repository under
-`proto/boxide/v1/`, as a package that names nothing of needy. Both sides are
+`proto/rbep/v1/`, as a package that names nothing of needy. Both sides are
 kept in sync by hand. It moves to its own repository once it is stable.
 
 Related:
@@ -79,20 +87,20 @@ certificate-based trust for free. But:
   trace;
 - an "SSH server" on users' machines invites the wrong expectations.
 
-Boxide keeps SSH's ideas instead: per-stream windows (§4), extension
+RBEP keeps SSH's ideas instead: per-stream windows (§4), extension
 negotiation (§8), and identity checked before the session starts (§3.1).
 
 ## 3. Layers
 
 ```
-messages   boxide.v1 protobuf:  Frame, session, exec, fs   (the contract)
+messages   rbep.v1 protobuf:  Frame, session, exec, fs   (the contract)
 framing    Frame per logical stream, with credits             (the session)
 binding    gRPC bidi stream | WebSocket binary | stdio        (the transport)
 ```
 
 Every binding carries the same message, `Frame`:
 
-- **gRPC:** `service BoxideService { rpc Session(stream SessionRequest)
+- **gRPC:** `service RbepService { rpc Session(stream SessionRequest)
   returns (stream SessionResponse); }`, where each message wraps one `Frame`
   (`frame = 1`). The wrapper satisfies Buf's STANDARD lint and adds nothing
   else;
@@ -108,13 +116,13 @@ needs only protobuf encoding and a WebSocket, not a gRPC stack.
 
 ### 3.1 Securing a binding
 
-Boxide neither encrypts nor authenticates peers by itself; that happens
+RBEP neither encrypts nor authenticates peers by itself; that happens
 outside the session.
 
 - **Authentication and authorization belong to whatever opens the
   stream.** A relay authenticates both ends of each connection and connects
   only the peers its policy allows. A direct transport uses its own means.
-  Boxide carries no user identity.
+  RBEP carries no user identity.
 - **Session token.** `Hello` carries an opaque `token` that the server
   checks before it sends `Welcome`. The system that opens streams issues it
   for one pairing of client and server, so a stream connected to the wrong
@@ -130,7 +138,7 @@ outside the session.
 
 ## 4. Session and frames
 
-The schema is in `proto/boxide/v1/session.proto`; in outline:
+The schema is in `proto/rbep/v1/session.proto`; in outline:
 
 ```proto
 message Frame {
@@ -197,7 +205,7 @@ message Frame {
   - NOTICE: needy's own gRPC runs with 16 MiB stream and 32 MiB
     connection windows on HTTP/2 (`crates/api-client/src/lib.rs`,
     `crates/api-server/src/server.rs`, v0.0.26), because a 256 KiB window
-    caps a 100 ms path near 2.5 MiB/s. Boxide starts at one frame
+    caps a 100 ms path near 2.5 MiB/s. RBEP starts at one frame
     for relays and grows by measurement instead of fixing large windows.
 - **Liveness:** `Ping` every 15 s. Three missed `Pong`s end the session.
   Bindings may add their own keepalive.
@@ -209,7 +217,7 @@ message Frame {
 ## 5. Exec
 
 A client opens an exec stream with `StreamOpen{exec: ExecStart}` and then
-sends `ExecInput` and receives `ExecOutput` (`proto/boxide/v1/exec.proto`):
+sends `ExecInput` and receives `ExecOutput` (`proto/rbep/v1/exec.proto`):
 
 | Client → server | Server → client |
 | --- | --- |
@@ -268,7 +276,7 @@ Optional capability **`exec.hold`**:
   sends `ExecGap{from, to}` naming the bytes that are lost, then resumes from the
   oldest byte it still holds. The client decides what to show (for example
   a notice, or a terminal reset).
-- TODO(boxide-snapshot): a server-side terminal repaint (a headless terminal
+- TODO(rbep-snapshot): a server-side terminal repaint (a headless terminal
   emulator serializing the screen, as Orca and VS Code do) is left out of v1.
   It would make every server run a terminal emulator. Revisit as an optional
   capability once a client needs a repaint that it cannot produce itself.
@@ -312,7 +320,7 @@ Optional capability **`fs.resume`**:
   the old mount is gone. A client answers operations on them with `ESTALE`
   or looks the paths it knows up again on the new mount; the protocol
   promises no identity across mounts.
-- TODO(boxide-resume-replay): a server-side log of finished replies, so a
+- TODO(rbep-resume-replay): a server-side log of finished replies, so a
   re-sent non-idempotent request is answered instead of failing with `EIO`,
   is left out of v1. It would make a server keep replies it cannot know were
   delivered. Revisit when a client shows the `EIO`s matter in practice.
@@ -320,7 +328,7 @@ Optional capability **`fs.resume`**:
   reconnect, and the server gives out fresh inode numbers, so inodes cached
   from before it are not remapped (`TODO(fs-reconnect-inodes)` in
   `crates/core-actor/src/fs/fuse.rs`, v0.0.26). `fs.resume` is what lets a
-  Boxide client avoid that.
+  RBEP client avoid that.
 
 ### 6.2 Operations
 
@@ -410,7 +418,7 @@ understand. Each side lists the keys it knows in `Hello` and `Welcome`, so
 neither depends on the other knowing a key.
 
 This is where today's needy-only fields go (`run_id`, `executor`, `runner`,
-`origin`, `search_path_if_missing` on `ExecStart`), keeping `boxide.v1`
+`origin`, `search_path_if_missing` on `ExecStart`), keeping `rbep.v1`
 free of them.
 
 ## 9. Versioning and stability
@@ -420,14 +428,14 @@ free of them.
   several.
 - Messages and fields outside the frozen core are marked
   `// EXPERIMENTAL` in the proto and are not covered by the guarantee.
-- Buf's `FILE` breaking check runs on `proto/boxide/` and must pass for a
+- Buf's `FILE` breaking check runs on `proto/rbep/` and must pass for a
   minor release.
 
 ## 10. Keeping two copies in sync (while it lives here)
 
-- `proto/boxide/v1/` imports nothing from `proto/needy/`. needy maps its own
+- `proto/rbep/v1/` imports nothing from `proto/needy/`. needy maps its own
   messages onto it in code, never in the schema.
-- A constant `BOXIDE_PROTOCOL_VERSION` *(provisional)* in the schema's
+- A constant `RBEP_PROTOCOL_VERSION` *(provisional)* in the schema's
   options or a top-level comment changes on every edit. A copy elsewhere
   (for example a device agent's generated TypeScript) records the needy tag
   and the version it was generated from, and its CI compares them.
@@ -442,7 +450,7 @@ free of them.
 - The suite also checks the negative side: an operation that needs a
   capability the server did not grant must fail with the documented errno
   or `unsupported`, never succeed partially or report success.
-- It lives in `xtask` at first (`cargo xtask boxide-conformance --server
+- It lives in `xtask` at first (`cargo xtask rbep-conformance --server
   'CMD …'`, *provisional*) and moves with the protocol.
 - The suite ships with a minimal reference server in `xtask`, used only to
   test the suite and needy's client. The first real server is a device
@@ -450,41 +458,41 @@ free of them.
 
 ## 12. needy's use of it
 
-- needy's daemon is a Boxide client, over the length-prefixed binding inside
+- needy's daemon is an RBEP client, over the length-prefixed binding inside
   broker streams (broker spec §6.3).
 - *Experiment (2026-11-28, not a support claim):* an executor with
-  `boxide: { command: [...] }` *(provisional)* has the daemon launch a
+  `endpoint: "exec:COMMAND"` *(provisional)* has the daemon launch a
   server and speak the stdio binding to it, before brokers exist. Evidence
   level: one local run on an Apple silicon Mac, a `macos-vz` actor whose
   workspace and routed commands were served by a TypeScript server through
   the daemon's translation of needy's process and file sessions. Nothing
   else (Linux actors, relays, Windows servers) was run.
-- What needy's own sessions carry that Boxide does not, found by that
+- What needy's own sessions carry that RBEP does not, found by that
   translation:
   - needy has no message for a signal the server could not deliver
     (`signal_unsupported`), no field for a prefetch's `unvisited`
     directories, and no attribute validity (`valid_ms`).
   - needy names files with strings, so a name that is not UTF-8 is left
     out of listings.
-  - A Boxide server knows no runs: process ids, `ListProcesses`,
+  - An RBEP server knows no runs: process ids, `ListProcesses`,
     `KillProcess` and the `max_procs` limit are the client's.
   - needy's routing retries a missing absolute program by its bare name on
     the server's `PATH` (`search_path_if_missing`); the client does that
     retry.
 - needy's existing `RunnerService.Task`, `RunnerService.FsTask` and
-  `FsService.Session` stay as they are. Boxide is used for brokered
+  `FsService.Session` stay as they are. RBEP is used for brokered
   executors only; needy's runner is not migrated (owner, 2026-11-28).
   Revisit only if keeping two paths becomes a cost.
 
 ## 13. Open questions
 
-1. *Decided 2026-11-27:* the protocol is Boxide, and its first package is
-   `boxide.v1`.
+1. *Decided 2026-11-29 (owner):* the protocol is RBEP, and its first package
+   is `rbep.v1`. Previously (2026-11-27): Boxide, `boxide.v1`.
 2. *Decided 2026-11-28 (owner):* no JSON mapping. Frames are binary
    protobuf on every binding (a WebSocket carries them as binary messages);
    debugging goes through tools that decode frames.
 3. *Decided 2026-11-28 (owner):* needy's runner keeps its gRPC `Task` and
-   `FsTask`; Boxide serves brokered executors only (§12).
+   `FsTask`; RBEP serves brokered executors only (§12).
 4. *Decided 2026-11-28 (owner):* platform differences are capabilities
    (§7). The core suite is the same everywhere, invalid names map to U+F000,
    and a server never reports a signal or an operation it did not carry out
@@ -503,7 +511,7 @@ free of them.
    program in canonical mode.
 8. *Open (2026-11-28):* whether `Welcome` reports the server user's home
    directory. needy expands `~` in an executor's paths and workspace with
-   it; without it, a Boxide executor needs absolute paths.
+   it; without it, an executor endpoint needs absolute paths.
 9. *Open (2026-11-28):* whether the stdio binding may use an empty session
    token when the client launched the server itself (the first
    implementations do), or whether the launcher must pass one.
@@ -512,7 +520,7 @@ free of them.
     renames (`RENAME_NOREPLACE`, racy) and refuses `RENAME_EXCHANGE`. A
     capability (`fs.rename-noreplace`, provisional) would let a server say
     it cannot do it atomically.
-11. *Open (2026-11-28):* a `boxide.command` executor runs a command of the
+11. *Open (2026-11-28):* an `endpoint: "exec:…"` executor runs a command of the
     profile's on the control host. That is fine for a developer's own
     daemon and not for a shared control plane, which must refuse it (as
     `--disable-host-files` refuses host mappings) and use brokers.
