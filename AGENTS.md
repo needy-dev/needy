@@ -96,7 +96,9 @@ Dependencies point downward; a crate never depends on one above it.
   connects over Unix sockets, HTTP(S) and vsock with a token the caller
   gives; `ready` waits until a server answers; `exec` is an exec stream (start,
   attach, input, events, run to completion); `files` moves tar archives over
-  exec; `Error` maps a status to a `Kind`. The CLI, the proxy, the drivers,
+  exec; `endpoint` is the client of executor endpoints (an RBEP session
+  over a byte transport, and the `Executor` an endpoint serves); `Error` maps a
+  status to a `Kind`. The CLI, the proxy, the drivers,
   the daemon's relay and xtask use it instead of raw streams.
 - `crates/api-server` (`needy-api-server`): the inbound side. `control` holds
   the domain traits (`Runs`, `Processes`, `Guest`, `Runners`), `Caller` (the

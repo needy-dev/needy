@@ -63,6 +63,12 @@ async fn take_observed(observed: &Observation) -> Option<Error> {
   None
 }
 
+/// A new process whose standard input and output carry a byte stream, for
+/// a binding that is not gRPC (RBEP's stdio binding, RBEP §3).
+pub(crate) fn spawn_stdio(argv: &[String]) -> std::io::Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
+  spawn(argv, Observation::default())
+}
+
 fn spawn(argv: &[String], observed: Observation) -> std::io::Result<Piped> {
   let (program, args) = argv.split_first().ok_or_else(|| std::io::Error::other("an empty endpoint command"))?;
   let mut child = tokio::process::Command::new(program)

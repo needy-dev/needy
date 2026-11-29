@@ -19,6 +19,7 @@
 
 mod command;
 pub mod diagnostic;
+pub mod endpoint;
 pub mod error;
 pub mod exec;
 pub mod files;
@@ -320,6 +321,12 @@ impl Client {
 /// An exec stream's responses, as the executor sends them.
 pub type Responses = Pin<Box<dyn Stream<Item = Result<ExecResponse, Status>> + Send>>;
 
+/// A file session's responses, as the executor sends them.
+pub type FsResponses = Pin<Box<dyn Stream<Item = Result<SessionResponse, Status>> + Send>>;
+
+/// An open `FsService.Session`: its requests and its responses.
+pub type FsSession = (mpsc::Sender<SessionRequest>, FsResponses);
+
 /// What serves `ProcessService` to a caller: a daemon reached over gRPC
 /// ([`Client`]), or a runner that dialed the control plane, which reaches it
 /// over the runner's own streams. Calls fail as `ProcessService` would, with
@@ -335,7 +342,7 @@ pub trait Executor: Send + Sync {
   /// Opens a bidirectional `FsService.Session` stream on this executor, when
   /// the executor serves `FsService` directly (such as a `linux-container`
   /// executor's `needy daemon executor`).
-  async fn fs_session(&self) -> Result<(mpsc::Sender<SessionRequest>, tonic::Streaming<SessionResponse>), Status> {
+  async fn fs_session(&self) -> Result<FsSession, Status> {
     Err(Status::unimplemented("executor does not serve FsService directly"))
   }
 }
@@ -356,10 +363,10 @@ impl Executor for Client {
     Ok(())
   }
 
-  async fn fs_session(&self) -> Result<(mpsc::Sender<SessionRequest>, tonic::Streaming<SessionResponse>), Status> {
+  async fn fs_session(&self) -> Result<FsSession, Status> {
     let (tx, rx) = mpsc::channel::<SessionRequest>(fs::QUEUE);
     let responses = self.fs().session(ReceiverStream::new(rx)).await?.into_inner();
-    Ok((tx, responses))
+    Ok((tx, Box::pin(responses)))
   }
 }
 

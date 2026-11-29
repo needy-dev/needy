@@ -186,6 +186,26 @@ fn runner_handle(
   }
 }
 
+/// What an executor endpoint's own process space has for its driver.
+const ENDPOINT: &str = "endpoint";
+
+/// An executor endpoint's machine: the session is made here, so an endpoint
+/// that cannot be reached fails the run's start.
+async fn endpoint_handle(spec: &Spec) -> Result<driver::Instance> {
+  use needy_api_client::endpoint::EndpointExecutor;
+  let address = spec.config.endpoint.as_deref().context("the executor names no endpoint")?;
+  let executor = EndpointExecutor::from_address(spec.name.clone(), address)?;
+  executor.session().await.map_err(|status| anyhow::anyhow!("cannot reach the endpoint of executor {}: {}", spec.name, status.message()))?;
+  Ok(driver::Instance {
+    driver: ENDPOINT,
+    id: spec.key.clone(),
+    executor: Arc::new(executor),
+    // Files reach the actor through the endpoint's file streams, never SFTP.
+    sftp: Vec::new(),
+    workspace: spec.config.workspace.clone().unwrap_or_default(),
+  })
+}
+
 /// Where the pool creates an instance, as the scheduler placed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Site {
@@ -261,6 +281,12 @@ impl Pool {
   /// Creates the instance of `spec` at `site` through its driver.
   async fn create(&self, spec: &Spec, site: &Site) -> Result<Arc<Instance>> {
     let (handle, driver, home): (driver::Instance, Option<Arc<dyn Driver>>, String) = match (spec.config.driver, site) {
+      // An endpoint's machine outlives its runs, as a runner's does.
+      // REVIEW: an endpoint reports no home directory (RBEP spec §13 Q8), so a `~` in the
+      // executor's paths is not expanded.
+      (profile::ExecutorDriver::Native, Site::ControlHost) if spec.config.endpoint.is_some() => {
+        (endpoint_handle(spec).await?, None, String::new())
+      }
       (profile::ExecutorDriver::Native, Site::ControlHost) => (self.native.create(spec).await?, Some(self.native.clone()), driver::home()),
       // The container's user is the profile's.
       (kind @ profile::ExecutorDriver::LinuxContainer, Site::ControlHost) => {
@@ -312,6 +338,10 @@ impl Pool {
             let driver = self.container.as_ref().context("the original container executor's engine is unavailable")?;
             (driver.reconnect(&saved.id, saved.sftp.clone(), saved.workspace.clone()).await?, Some(driver.clone()))
           }
+          // TODO(endpoint-restore): an endpoint's processes end with the
+          // session, so a restarted daemon has nothing to restore; reconnect
+          // once `exec.hold` lets it attach to them again.
+          ENDPOINT => bail!("executor {} was served by an endpoint; its processes ended with the daemon", saved.name),
           _ => bail!("executor {} has an unknown saved driver", saved.name),
         };
         if handle.id != saved.id {

@@ -85,6 +85,22 @@ pub fn profile(profile: &Profile) -> Vec<Finding> {
         "executors.{name}: client execution supports native executors; remote container creation is not supported"
       )));
     }
+    if let Some(endpoint) = &executor.endpoint {
+      if executor.runner.is_some() {
+        findings.push(Finding::error(format!("executors.{name}: `endpoint:` and `runner:` both say where it runs; keep one")));
+      }
+      if executor.driver != ExecutorDriver::Native {
+        findings.push(Finding::error(format!(
+          "executors.{name}: an `endpoint:` executor is that machine's own process space; its driver is native"
+        )));
+      }
+      let valid_exec = endpoint.strip_prefix("exec:").is_some_and(|command| !command.trim().is_empty());
+      let valid_unix =
+        endpoint.strip_prefix("unix:").map(|rest| rest.strip_prefix("//").unwrap_or(rest)).is_some_and(|path| !path.trim().is_empty());
+      if !(valid_exec || valid_unix) {
+        findings.push(Finding::error(format!("executors.{name}.endpoint must be `exec:COMMAND` or `unix:PATH`")));
+      }
+    }
     if executor.container.is_some() && executor.driver != ExecutorDriver::LinuxContainer {
       findings.push(Finding::error(format!(
         "executors.{name} has `container:` options but its driver is {}; add `driver: linux-container`",

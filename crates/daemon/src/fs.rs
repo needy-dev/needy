@@ -429,7 +429,7 @@ impl Daemon {
       })?;
       return Ok(Target::Runner(link));
     }
-    if instance.handle.driver == "linux-container" {
+    if instance.handle.driver == "linux-container" || instance.handle.driver == "endpoint" {
       return Ok(Target::Executor(instance.handle.executor.clone()));
     }
     Ok(Target::Local)
