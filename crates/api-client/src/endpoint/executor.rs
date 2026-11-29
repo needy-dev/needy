@@ -74,18 +74,25 @@ impl CommandConnector {
   }
 }
 
+async fn connect_session<S>(io: S, token: &[u8]) -> Result<Session, SessionError>
+where
+  S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+  Session::connect(
+    io,
+    Hello {
+      capabilities: WANTED.iter().map(|c| (*c).to_string()).collect(),
+      token: token.to_vec(),
+    },
+  )
+  .await
+}
+
 #[async_trait::async_trait]
 impl Connector for CommandConnector {
   async fn connect(&self) -> Result<Session, SessionError> {
     let io = crate::command::spawn_stdio(&self.argv)?;
-    Session::connect(
-      io,
-      Hello {
-        capabilities: WANTED.iter().map(|c| (*c).to_string()).collect(),
-        token: self.token.clone(),
-      },
-    )
-    .await
+    connect_session(io, &self.token).await
   }
 }
 
@@ -119,14 +126,7 @@ impl Connector for UnixConnector {
     #[cfg(unix)]
     {
       let io = tokio::net::UnixStream::connect(&self.path).await?;
-      Session::connect(
-        io,
-        Hello {
-          capabilities: WANTED.iter().map(|c| (*c).to_string()).collect(),
-          token: self.token.clone(),
-        },
-      )
-      .await
+      connect_session(io, &self.token).await
     }
     #[cfg(not(unix))]
     {
