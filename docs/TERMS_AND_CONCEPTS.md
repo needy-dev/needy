@@ -261,6 +261,21 @@ or an exec, for which the runner opens a **task stream**
 (`RunnerService.Task`) that carries the exec's own messages. A runner whose
 control stream is not open is *not connected*; tasks for it fail at once.
 
+### Executor endpoint (proposed)
+
+A server that runs an executor's commands and serves its files to the
+control plane over RBEP, the remote exec protocol (`proto/rbep/v1`,
+package `rbep.v1`): one **session** per connection, with **exec streams**
+and **file streams** opened inside it, flow-controlled end to end. The
+protocol names nothing of needy so that it can move to its own
+repository. Its **capabilities** (`exec.hold`, `fs.symlink`,
+`fs.case-sensitive`, …) say what a server's implementation does and are
+granted per session. They are not a runner's *Capabilities* above. needy's
+runner keeps its task streams; endpoints serve executors reached through a
+broker. See the
+[RBEP spec](ai/references/architecture/2026-11-27-rbep-protocol-spec.md)
+(proposed).
+
 ### Join token
 
 A short-lived secret an operator creates with `needy runner invite` and
