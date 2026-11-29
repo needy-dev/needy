@@ -448,3 +448,439 @@ async fn a_command_runs_over_a_unix_socket_endpoint() {
   }
   script.await.unwrap();
 }
+
+mod credit {
+  use std::collections::HashMap;
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  use tokio::sync::watch;
+
+  use super::*;
+  use crate::exec::Event;
+
+  const MIB: u64 = 1 << 20;
+  /// One pipe read: the most output a frame carries.
+  const CHUNK: u64 = 64 * 1024;
+  /// With time paused, this passes as soon as nothing else can run.
+  const WAIT: Duration = Duration::from_secs(600);
+
+  #[derive(Debug, Default)]
+  struct Ledger {
+    /// The frame limit the client stated in `Hello`.
+    client_limit: u64,
+    /// Session credit left to the server.
+    session: u64,
+    /// Stream credit left to the server, per stream the client has not closed.
+    streams: HashMap<u32, u64>,
+    opened: Vec<u32>,
+    sent: HashMap<u32, u64>,
+    /// Stream credit the client returned.
+    returned: HashMap<u32, u64>,
+    /// Pings from the client, and Pongs to the server's Pings.
+    pings: u64,
+    pongs: u64,
+  }
+
+  impl Ledger {
+    /// Data sent on a stream and not credited back.
+    fn unread(&self, stream: u32) -> u64 {
+      self.sent.get(&stream).copied().unwrap_or(0) - self.returned.get(&stream).copied().unwrap_or(0)
+    }
+
+    fn stalled(&self, stream: u32) -> bool {
+      self.streams.get(&stream) == Some(&0) || self.session == 0
+    }
+  }
+
+  /// An endpoint that sends data only within the credit the client granted
+  /// (spec §4). `yes` writes until the client closes its stream, `echo`
+  /// writes its arguments, `true` writes nothing, and a mount succeeds.
+  #[derive(Clone)]
+  struct StrictServer {
+    ledger: Arc<watch::Sender<Ledger>>,
+    writer: Arc<tokio::sync::Mutex<WriteHalf<DuplexStream>>>,
+  }
+
+  impl StrictServer {
+    async fn serve(io: DuplexStream) -> Self {
+      let (read, writer) = tokio::io::split(io);
+      let codec = LengthDelimitedCodec::builder().big_endian().length_field_type::<u32>().max_frame_length(16 << 20).new_codec();
+      let mut reader = FramedRead::new(read, codec);
+      let first = Frame::decode(reader.next().await.expect("a Hello").expect("readable")).expect("decodable");
+      let hello = match first.body {
+        Some(frame::Body::Hello(hello)) => hello,
+        other => panic!("the first frame is Hello, got {other:?}"),
+      };
+      // Spec §4: a stream starts with the receiver's frame limit (0 means
+      // 1 MiB), the session with twice that.
+      let client_limit = u64::from(hello.max_frame_bytes).max(MIB);
+      let server = Self {
+        ledger: Arc::new(watch::Sender::new(Ledger {
+          client_limit,
+          session: 2 * client_limit,
+          ..Default::default()
+        })),
+        writer: Arc::new(tokio::sync::Mutex::new(writer)),
+      };
+      server
+        .write(
+          0,
+          frame::Body::Welcome(rbep::Welcome {
+            version: Some(rbep::Version { major: 1, minor: 0 }),
+            capabilities: vec!["exec".into(), "fs".into()],
+            ..Default::default()
+          }),
+        )
+        .await;
+      tokio::spawn(server.clone().read(reader));
+      server
+    }
+
+    fn ledger<T>(&self, f: impl FnOnce(&Ledger) -> T) -> T {
+      f(&self.ledger.borrow())
+    }
+
+    async fn write(&self, stream: u32, body: frame::Body) {
+      let frame = Frame {
+        stream,
+        body: Some(body),
+        extensions: HashMap::new(),
+      };
+      let mut bytes = (frame.encoded_len() as u32).to_be_bytes().to_vec();
+      frame.encode(&mut bytes).expect("encodable");
+      // The client may be gone at the end of a test.
+      let _ = self.writer.lock().await.write_all(&bytes).await;
+    }
+
+    async fn read(self, mut reader: FramedRead<ReadHalf<DuplexStream>, LengthDelimitedCodec>) {
+      while let Some(Ok(bytes)) = reader.next().await {
+        let frame = Frame::decode(bytes).expect("decodable");
+        let id = frame.stream;
+        match frame.body {
+          Some(frame::Body::Credit(credit)) => self.ledger.send_modify(|l| {
+            if id == 0 {
+              l.session += credit.bytes;
+            } else {
+              *l.returned.entry(id).or_default() += credit.bytes;
+              if let Some(stream) = l.streams.get_mut(&id) {
+                *stream += credit.bytes;
+              }
+            }
+          }),
+          Some(frame::Body::Ping(ping)) => {
+            self.ledger.send_modify(|l| l.pings += 1);
+            self
+              .write(
+                0,
+                frame::Body::Pong(rbep::Pong {
+                  timestamp_ms: ping.timestamp_ms,
+                }),
+              )
+              .await;
+          }
+          Some(frame::Body::Pong(_)) => self.ledger.send_modify(|l| l.pongs += 1),
+          Some(frame::Body::Open(rbep::StreamOpen { kind: Some(kind) })) => {
+            self.ledger.send_modify(|l| {
+              l.streams.insert(id, l.client_limit);
+              l.opened.push(id);
+            });
+            tokio::spawn(self.clone().run(id, kind));
+          }
+          // Without its entry, `spend` ends the stream's writer (spec §5).
+          Some(frame::Body::Close(_)) if id != 0 => self.ledger.send_modify(|l| {
+            l.streams.remove(&id);
+          }),
+          _ => {}
+        }
+      }
+    }
+
+    async fn run(self, id: u32, kind: rbep::stream_open::Kind) {
+      match kind {
+        rbep::stream_open::Kind::Exec(start) => {
+          self
+            .write(
+              id,
+              exec_output(rbep::exec_output::Body::Started(rbep::ExecStarted {
+                pid: 1,
+                process: String::new(),
+              })),
+            )
+            .await;
+          match start.argv[0].as_str() {
+            "yes" => {
+              self.stdout(id, None).await;
+            }
+            "echo" | "true" => {
+              let line = match start.argv[0].as_str() {
+                "echo" => format!("{}\n", start.argv[1..].join(" ")).into_bytes(),
+                _ => Vec::new(),
+              };
+              if self.stdout(id, Some(line)).await {
+                self
+                  .write(
+                    id,
+                    exec_output(rbep::exec_output::Body::Exited(rbep::ExecExited {
+                      status: Some(rbep::exec_exited::Status::Code(0)),
+                    })),
+                  )
+                  .await;
+                self
+                  .write(
+                    id,
+                    frame::Body::Close(rbep::StreamClose {
+                      code: rbep::StatusCode::Ok.into(),
+                      message: String::new(),
+                    }),
+                  )
+                  .await;
+              }
+            }
+            other => panic!("this server runs yes, echo and true, not {other}"),
+          }
+        }
+        rbep::stream_open::Kind::Fs(_) => {
+          let mounted = rbep::FsResponse {
+            id: 0,
+            body: Some(rbep::fs_response::Body::Mounted(rbep::FsMounted {
+              root: Some(rbep::FsAttr {
+                ino: 1,
+                ..Default::default()
+              }),
+              max_io_bytes: 1 << 20,
+              ..Default::default()
+            })),
+          };
+          // Spec §4: a file response counts its encoded size and is never split.
+          let size = mounted.encoded_len() as u64;
+          if self.spend(id, size, size).await.is_some() {
+            self.write(id, frame::Body::FsResponse(mounted)).await;
+          }
+        }
+        other => panic!("unexpected stream {other:?}"),
+      }
+    }
+
+    /// Writes `data`, or `y` without end when it is `None`. False when the
+    /// client closed the stream first.
+    async fn stdout(&self, id: u32, data: Option<Vec<u8>>) -> bool {
+      let mut at = 0usize;
+      loop {
+        let want = match &data {
+          Some(data) if at == data.len() => return true,
+          Some(data) => (data.len() - at) as u64,
+          None => CHUNK,
+        }
+        .min(CHUNK);
+        let Some(n) = self.spend(id, 1, want).await else {
+          return false;
+        };
+        let bytes = match &data {
+          Some(data) => data[at..at + n as usize].to_vec(),
+          None => vec![b'y'; n as usize],
+        };
+        at += n as usize;
+        self.write(id, exec_output(rbep::exec_output::Body::Stdout(bytes))).await;
+      }
+    }
+
+    /// Waits until the stream and the session both hold `least` bytes of
+    /// credit, then spends up to `most`. `None` once the client closed the
+    /// stream.
+    async fn spend(&self, id: u32, least: u64, most: u64) -> Option<u64> {
+      let mut changes = self.ledger.subscribe();
+      loop {
+        drop(changes.borrow_and_update());
+        let mut spent = None;
+        let mut closed = false;
+        self.ledger.send_if_modified(|l| {
+          let Some(stream) = l.streams.get(&id).copied() else {
+            closed = true;
+            return false;
+          };
+          let n = most.min(stream).min(l.session);
+          if n < least {
+            return false;
+          }
+          l.streams.insert(id, stream - n);
+          l.session -= n;
+          *l.sent.entry(id).or_default() += n;
+          spent = Some(n);
+          true
+        });
+        if closed {
+          return None;
+        }
+        if spent.is_some() {
+          return spent;
+        }
+        changes.changed().await.ok()?;
+      }
+    }
+  }
+
+  fn exec_output(body: rbep::exec_output::Body) -> frame::Body {
+    frame::Body::ExecOutput(rbep::ExecOutput {
+      offset: 0,
+      body: Some(body),
+    })
+  }
+
+  async fn connected(capacity: usize) -> (EndpointExecutor, Session, StrictServer) {
+    let (client, server) = tokio::io::duplex(capacity);
+    let executor = EndpointExecutor::new("box", Box::new(Pipe(Mutex::new(Some(client)))));
+    let (session, server) = tokio::join!(executor.session(), StrictServer::serve(server));
+    (executor, session.expect("connected"), server)
+  }
+
+  /// With time paused, returns once no task can make progress.
+  async fn settle() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+  }
+
+  type Printed = Result<crate::Result<Option<Event>>, tokio::time::error::Elapsed>;
+
+  fn describe(printed: &Printed) -> String {
+    match printed {
+      Ok(event) => format!("{event:?}"),
+      Err(_) => format!("no output in {} s", WAIT.as_secs()),
+    }
+  }
+
+  fn printed_hello(printed: &Printed) -> bool {
+    matches!(printed, Ok(Ok(Some(Event::Stdout(line)))) if line == b"hello\n")
+  }
+
+  // ROOT CAUSE:
+  //
+  // If a client left an exec stream with output queued, that output's session
+  // credit never came back, because credit was returned only in
+  // `StreamReceiver::recv`.
+  //
+  // Before the fix, two such cancels left a strict server without session
+  // credit: every stream stopped while pings kept the session up.
+  // The fix returns the session credit of every frame the client drops.
+  #[tokio::test(start_paused = true)]
+  async fn leaving_a_stream_with_unread_output_returns_its_session_credit() {
+    let (executor, session, server) = connected(1 << 20).await;
+    let window = server.ledger(|l| l.session);
+    let mut report = vec![format!(
+      "client frame limit {} B: the server starts with that much credit per stream and {window} B for the session",
+      server.ledger(|l| l.client_limit),
+    )];
+    for round in 1..=2 {
+      let stream = ExecStream::start(&executor, start(&["yes"])).await.unwrap();
+      let id = server.ledger(|l| *l.opened.last().unwrap());
+      settle().await;
+      assert!(server.ledger(|l| l.stalled(id)), "the server is waiting for credit");
+      let (sent, unread) = server.ledger(|l| (l.sent[&id], l.unread(id)));
+      drop(stream);
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      report.push(format!(
+        "cancel {round}: stream {id} sent {sent} B, {unread} B of it unread when the client left; \
+         60 s later the server holds {} B of session credit",
+        server.ledger(|l| l.session)
+      ));
+    }
+
+    // `Pipe` panics on a second connect, so these also show that the
+    // executor kept the session.
+    let quiet =
+      tokio::time::timeout(WAIT, async { ExecStream::start(&executor, start(&["true"])).await.unwrap().run(None).await.unwrap().exit })
+        .await;
+    report.push(format!("`true` then: {quiet:?}"));
+    let mut echo = ExecStream::start(&executor, start(&["echo", "hello"])).await.unwrap();
+    assert!(matches!(echo.next().await, Ok(Some(Event::Started(_)))));
+    let (pings, pongs) = server.ledger(|l| (l.pings, l.pongs));
+    server.write(0, frame::Body::Ping(rbep::Ping { timestamp_ms: 1 })).await;
+    let printed = tokio::time::timeout(WAIT, echo.next()).await;
+    let (requests, mut responses) = executor.fs_session().await.unwrap();
+    requests
+      .send(v1::SessionRequest {
+        id: 1,
+        body: Some(session_request::Body::Mount(v1::FsMount {
+          source: "/work".into(),
+          writable: true,
+          ..Default::default()
+        })),
+      })
+      .await
+      .unwrap();
+    let mounted = tokio::time::timeout(WAIT, responses.next()).await;
+    settle().await;
+    report.push(format!("`echo hello` then: {}", describe(&printed)));
+    report.push(format!(
+      "mount then: {}",
+      if mounted.is_ok() {
+        "answered".to_string()
+      } else {
+        format!("no answer in {} s", WAIT.as_secs())
+      }
+    ));
+    report.push(format!(
+      "meanwhile: session ended {}; the client sent {} Pings and the server answered each; the client answered {} of 1 server Ping",
+      session.is_ended(),
+      server.ledger(|l| l.pings) - pings,
+      server.ledger(|l| l.pongs) - pongs,
+    ));
+    let report = report.join("\n");
+    eprintln!("{report}");
+    assert_eq!(server.ledger(|l| l.session), window, "the server lost session credit:\n{report}");
+    assert!(printed_hello(&printed), "{report}");
+    assert!(mounted.is_ok(), "{report}");
+  }
+
+  // A reader that keeps up leaves little queued, but the frames that cross
+  // its `Close` were dropped without credit too. The pipe holds 64 KiB, as a
+  // Linux pipe does by default (pipe(7)).
+  #[tokio::test(start_paused = true)]
+  async fn leaving_a_stream_that_is_being_read_returns_its_session_credit() {
+    let (executor, _session, server) = connected(64 * 1024).await;
+    let window = server.ledger(|l| l.session);
+    let mut held = vec![window];
+    let mut stopped = None;
+    for round in 1..=1000 {
+      let mut stream = ExecStream::start(&executor, start(&["yes"])).await.unwrap();
+      let read = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut read = 0;
+        while read < 256 * 1024 {
+          match stream.next().await.unwrap() {
+            Some(Event::Stdout(bytes)) => read += bytes.len(),
+            Some(_) => {}
+            None => panic!("the stream closed"),
+          }
+        }
+      })
+      .await;
+      drop(stream);
+      settle().await;
+      held.push(server.ledger(|l| l.session));
+      if read.is_err() {
+        stopped = Some(round);
+        break;
+      }
+    }
+    let losses: Vec<u64> = held.windows(2).map(|w| w[0].saturating_sub(w[1])).collect();
+    let cancels = held.len() - 1;
+    let mut lines: Vec<String> = [1, 10, 50, 100, 150, cancels]
+      .into_iter()
+      .filter(|n| *n <= cancels)
+      .map(|n| format!("after {n} cancels the server holds {} B of session credit", held[n]))
+      .collect();
+    lines.dedup();
+    lines.push(format!(
+      "loss per cancel: min {} B, mean {} B, max {} B",
+      losses.iter().min().unwrap(),
+      (window - held[cancels].min(window)) / cancels as u64,
+      losses.iter().max().unwrap(),
+    ));
+    lines.push(match stopped {
+      Some(round) => format!("cancel {round}: 256 KiB of output did not arrive in 60 s"),
+      None => "every round read its 256 KiB".to_string(),
+    });
+    let report = lines.join("\n");
+    eprintln!("{report}");
+    assert_eq!(*held.last().unwrap(), window, "the server lost session credit:\n{report}");
+  }
+}

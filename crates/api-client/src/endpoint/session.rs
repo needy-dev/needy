@@ -342,6 +342,13 @@ impl StreamReceiver {
   /// The next frame on this stream, its `Close` last; `None` after that or
   /// when the session ends. Credit for a data frame is returned as it is
   /// taken (spec §4).
+  // A frame's session credit comes back exactly once: here, in `Drop` if the
+  // frame is still queued, or in `read_frames` if no receiver takes it.
+  // Credit that never comes back stops the whole session.
+  // REVIEW(endpoint-credit): unread streams can hold all session credit and
+  // stall the other streams, which spec §4 rules out. Returning it on receipt
+  // fixes that but bounds buffering per stream, not per session; re-open when
+  // §4 says which one the session window bounds.
   pub async fn recv(&mut self) -> Option<Frame> {
     let frame = self.rx.recv().await?;
     let bytes = credited(&frame) as u64;
@@ -355,6 +362,24 @@ impl StreamReceiver {
   /// Why the session ended, once it did.
   pub fn session_reason(&self) -> Option<String> {
     self.inner.ended.is_cancelled().then(|| self.inner.reason())
+  }
+}
+
+impl Drop for StreamReceiver {
+  fn drop(&mut self) {
+    // NOTICE: `close` does not wait out a send already under way (tokio-1.54.1
+    // `src/sync/mpsc/unbounded.rs:352-353`), and `drop` cannot await one.
+    // `read_frames` sends only under this lock, so while it is held
+    // `try_recv` sees every sent frame, and later sends fail.
+    let _routes = self.inner.routes.lock().unwrap_or_else(|e| e.into_inner());
+    self.rx.close();
+    let mut bytes = 0u64;
+    while let Ok(frame) = self.rx.try_recv() {
+      bytes += credited(&frame) as u64;
+    }
+    if bytes > 0 {
+      self.inner.send_now(0, frame::Body::Credit(rbep::Credit { bytes }));
+    }
   }
 }
 
@@ -434,8 +459,12 @@ async fn read_frames<R: AsyncRead + Send + Unpin + 'static>(mut reader: FramedRe
       }
       _ => {
         // A frame for a stream this client already closed crossed its close.
-        if let Some(route) = routes.get(&frame.stream) {
-          let _ = route.tx.send(frame);
+        // It is never read, nor is a frame whose receiver is gone, so its
+        // session credit comes back here, as RFC 9113 §6.9 has HTTP/2 do.
+        let bytes = credited(&frame) as u64;
+        let delivered = routes.get(&frame.stream).is_some_and(|route| route.tx.send(frame).is_ok());
+        if !delivered && bytes > 0 {
+          inner.send_now(0, frame::Body::Credit(rbep::Credit { bytes }));
         }
       }
     }
