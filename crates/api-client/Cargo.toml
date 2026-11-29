@@ -30,4 +30,6 @@ tokio-vsock.workspace = true
 libc.workspace = true
 needy-core-executor.workspace = true
 tempfile.workspace = true
+# Paused time, for tests that wait through minutes of pings.
+tokio = { workspace = true, features = ["test-util"] }
 tonic = { workspace = true, features = ["router", "transport"] }
