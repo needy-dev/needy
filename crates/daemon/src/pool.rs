@@ -192,10 +192,9 @@ const ENDPOINT: &str = "endpoint";
 /// An executor endpoint's machine: the session is made here, so an endpoint
 /// that cannot be reached fails the run's start.
 async fn endpoint_handle(spec: &Spec) -> Result<driver::Instance> {
-  use needy_api_client::endpoint::{CommandConnector, EndpointExecutor};
+  use needy_api_client::endpoint::EndpointExecutor;
   let address = spec.config.endpoint.as_deref().context("the executor names no endpoint")?;
-  let connector = CommandConnector::from_address(address)?;
-  let executor = EndpointExecutor::new(spec.name.clone(), Box::new(connector));
+  let executor = EndpointExecutor::from_address(spec.name.clone(), address)?;
   executor.session().await.map_err(|status| anyhow::anyhow!("cannot reach the endpoint of executor {}: {}", spec.name, status.message()))?;
   Ok(driver::Instance {
     driver: ENDPOINT,

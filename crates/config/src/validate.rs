@@ -94,8 +94,11 @@ pub fn profile(profile: &Profile) -> Vec<Finding> {
           "executors.{name}: an `endpoint:` executor is that machine's own process space; its driver is native"
         )));
       }
-      if !endpoint.strip_prefix("exec:").is_some_and(|command| !command.trim().is_empty()) {
-        findings.push(Finding::error(format!("executors.{name}.endpoint must be `exec:COMMAND`")));
+      let valid_exec = endpoint.strip_prefix("exec:").is_some_and(|command| !command.trim().is_empty());
+      let valid_unix =
+        endpoint.strip_prefix("unix:").map(|rest| rest.strip_prefix("//").unwrap_or(rest)).is_some_and(|path| !path.trim().is_empty());
+      if !(valid_exec || valid_unix) {
+        findings.push(Finding::error(format!("executors.{name}.endpoint must be `exec:COMMAND` or `unix:PATH`")));
       }
     }
     if executor.container.is_some() && executor.driver != ExecutorDriver::LinuxContainer {

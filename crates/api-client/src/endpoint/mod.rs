@@ -8,5 +8,5 @@ pub mod executor;
 mod fs;
 pub mod session;
 
-pub use executor::{CommandConnector, Connector, EndpointExecutor};
+pub use executor::{CommandConnector, Connector, EndpointExecutor, UnixConnector, connector_from_address};
 pub use session::{Hello, Session, SessionError};

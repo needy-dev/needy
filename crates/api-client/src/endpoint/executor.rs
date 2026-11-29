@@ -3,6 +3,7 @@
 //! streams ([`super::fs`]). The daemon is the RBEP client (spec §12).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -59,8 +60,6 @@ pub struct CommandConnector {
 impl CommandConnector {
   /// The connector of an `exec:COMMAND` address, as needy writes command
   /// endpoints elsewhere (`Client::connect`).
-  // TODO(endpoint-broker): addresses of endpoints reached through a broker
-  // are the next slice; until then only `exec:` is accepted.
   pub fn from_address(address: &str) -> crate::Result<Self> {
     let invalid = || crate::Error::InvalidEndpoint(address.to_string());
     let command = address.strip_prefix("exec:").ok_or_else(invalid)?;
@@ -90,6 +89,68 @@ impl Connector for CommandConnector {
   }
 }
 
+/// `unix:`-style: each session connects to a local Unix domain socket.
+pub struct UnixConnector {
+  pub path: PathBuf,
+  /// Spec §3.1. A local socket paired with this daemon may use an empty token.
+  pub token: Vec<u8>,
+}
+
+impl UnixConnector {
+  /// The connector of a `unix:PATH` (or `unix:///abs/path`) address, matching
+  /// `Client::connect`.
+  pub fn from_address(address: &str) -> crate::Result<Self> {
+    let invalid = || crate::Error::InvalidEndpoint(address.to_string());
+    let rest = address.strip_prefix("unix:").ok_or_else(invalid)?;
+    let path = rest.strip_prefix("//").unwrap_or(rest);
+    if path.trim().is_empty() {
+      return Err(invalid());
+    }
+    Ok(Self {
+      path: PathBuf::from(path),
+      token: Vec::new(),
+    })
+  }
+}
+
+#[async_trait::async_trait]
+impl Connector for UnixConnector {
+  async fn connect(&self) -> Result<Session, SessionError> {
+    #[cfg(unix)]
+    {
+      let io = tokio::net::UnixStream::connect(&self.path).await?;
+      Session::connect(
+        io,
+        Hello {
+          capabilities: WANTED.iter().map(|c| (*c).to_string()).collect(),
+          token: self.token.clone(),
+        },
+      )
+      .await
+    }
+    #[cfg(not(unix))]
+    {
+      Err(SessionError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("unix socket endpoint {} is not supported on this platform", self.path.display()),
+      )))
+    }
+  }
+}
+
+/// Builds a [`Connector`] from an `exec:COMMAND` or `unix:PATH` address.
+// TODO(endpoint-broker): addresses of endpoints reached through a broker
+// are the next slice; until then only `exec:` and `unix:` are accepted.
+pub fn connector_from_address(address: &str) -> crate::Result<Box<dyn Connector>> {
+  if address.starts_with("exec:") {
+    return Ok(Box::new(CommandConnector::from_address(address)?));
+  }
+  if address.starts_with("unix:") {
+    return Ok(Box::new(UnixConnector::from_address(address)?));
+  }
+  Err(crate::Error::InvalidEndpoint(address.to_string()))
+}
+
 struct Process {
   info: ProcessInfo,
   signals: StreamSender,
@@ -113,6 +174,20 @@ impl EndpointExecutor {
       processes: Arc::new(Mutex::new(HashMap::new())),
       next: AtomicU64::new(1),
     }
+  }
+
+  /// Builds an executor for an `exec:COMMAND` or `unix:PATH` address without
+  /// dialing it yet.
+  pub fn from_address(name: impl Into<String>, address: &str) -> crate::Result<Self> {
+    Ok(Self::new(name, connector_from_address(address)?))
+  }
+
+  /// Connects to an `exec:COMMAND` or `unix:PATH` endpoint and completes the
+  /// initial RBEP handshake.
+  pub async fn connect(address: &str, name: impl Into<String>) -> crate::Result<Self> {
+    let executor = Self::from_address(name, address)?;
+    executor.session().await?;
+    Ok(executor)
   }
 
   /// The session, made again when the last one ended.

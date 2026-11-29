@@ -18,8 +18,9 @@ pub struct Executor {
   pub runner: Option<RunnerSelector>,
   /// The address of a machine that runs the executor's commands and serves
   /// its files instead of a runner (provisional): `exec:COMMAND` launches it
-  /// and speaks to it over the command's standard input and output. Its
-  /// driver is `native`, the machine's own process space.
+  /// and speaks to it over the command's standard input and output, and
+  /// `unix:PATH` (or `unix:///abs/path`) connects to a local Unix domain
+  /// socket. Its driver is `native`, the machine's own process space.
   // TODO(endpoint-broker): endpoints that dial a broker are bound
   // dynamically (`2026-11-27-dynamic-executor-binding-and-brokers-spec.md`);
   // until that slice, the control plane launches the endpoint itself.

@@ -4,21 +4,29 @@ use std::sync::Mutex;
 use needy_api_proto::rbep::v1::{self as rbep, Frame, frame};
 use needy_api_proto::v1::{self, ExecStart, session_request, session_response};
 use prost::Message;
-use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
-use super::{Connector, EndpointExecutor, Hello, Session, SessionError};
+use super::{Connector, EndpointExecutor, Hello, Session, SessionError, UnixConnector};
 use crate::exec::ExecStream;
 use crate::{Executor, Kind};
 
-/// A scripted endpoint on the other end of an in-memory pipe.
-struct Server {
-  reader: FramedRead<ReadHalf<DuplexStream>, LengthDelimitedCodec>,
-  writer: WriteHalf<DuplexStream>,
+/// A scripted endpoint on the other end of a byte stream.
+struct Server<IO = DuplexStream> {
+  reader: FramedRead<ReadHalf<IO>, LengthDelimitedCodec>,
+  writer: WriteHalf<IO>,
 }
 
-impl Server {
+impl<IO: AsyncRead + AsyncWrite> Server<IO> {
+  fn new(io: IO) -> Self {
+    let (read, writer) = tokio::io::split(io);
+    let codec = LengthDelimitedCodec::builder().big_endian().length_field_type::<u32>().max_frame_length(16 << 20).new_codec();
+    Self {
+      reader: FramedRead::new(read, codec),
+      writer,
+    }
+  }
   async fn recv(&mut self) -> Frame {
     let bytes = self.reader.next().await.expect("a frame").expect("readable");
     Frame::decode(bytes).expect("decodable")
@@ -119,15 +127,7 @@ impl Connector for Pipe {
 
 fn pair() -> (EndpointExecutor, Server) {
   let (client, server) = tokio::io::duplex(1 << 20);
-  let (read, writer) = tokio::io::split(server);
-  let codec = LengthDelimitedCodec::builder().big_endian().length_field_type::<u32>().max_frame_length(16 << 20).new_codec();
-  (
-    EndpointExecutor::new("box", Box::new(Pipe(Mutex::new(Some(client))))),
-    Server {
-      reader: FramedRead::new(read, codec),
-      writer,
-    },
-  )
+  (EndpointExecutor::new("box", Box::new(Pipe(Mutex::new(Some(client))))), Server::new(server))
 }
 
 fn start(argv: &[&str]) -> ExecStart {
@@ -388,4 +388,63 @@ async fn a_read_larger_than_the_servers_limit_is_split_and_joined() {
   };
   assert_eq!(data.data, b"0123456789");
   assert!(data.eof);
+}
+
+#[test]
+fn unix_connector_parses_single_and_triple_slash_and_rejects_empty() {
+  assert_eq!(UnixConnector::from_address("unix:/tmp/needy.sock").unwrap().path, std::path::Path::new("/tmp/needy.sock"));
+  assert_eq!(UnixConnector::from_address("unix:///tmp/needy.sock").unwrap().path, std::path::Path::new("/tmp/needy.sock"));
+  assert!(UnixConnector::from_address("unix:").is_err());
+  assert!(UnixConnector::from_address("unix://").is_err());
+  assert!(UnixConnector::from_address("unix:   ").is_err());
+  assert!(EndpointExecutor::from_address("box", "tcp://127.0.0.1:7000").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_runs_over_a_unix_socket_endpoint() {
+  let dir = tempfile::tempdir().unwrap();
+  let sock = dir.path().join("rbep.sock");
+  let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+  let script = tokio::spawn(async move {
+    for expected_addr_case in ["hello-single", "hello-triple"] {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut server = Server::new(stream);
+      let hello = server.welcome(&["exec"]).await;
+      assert_eq!(hello.versions, [rbep::Version { major: 1, minor: 0 }]);
+      let (id, start) = server.open_exec().await;
+      assert_eq!(start.argv, ["echo", expected_addr_case]);
+      server
+        .output(
+          id,
+          rbep::exec_output::Body::Started(rbep::ExecStarted {
+            pid: 99,
+            process: String::new(),
+          }),
+        )
+        .await;
+      server.output(id, rbep::exec_output::Body::Stdout(format!("{expected_addr_case}\n").into_bytes())).await;
+      server
+        .output(
+          id,
+          rbep::exec_output::Body::Exited(rbep::ExecExited {
+            status: Some(rbep::exec_exited::Status::Code(0)),
+          }),
+        )
+        .await;
+      server.close(id, rbep::StatusCode::Ok, "").await;
+    }
+  });
+
+  for (address, arg) in [
+    (format!("unix:{}", sock.display()), "hello-single"),
+    (format!("unix://{}", sock.display()), "hello-triple"),
+  ] {
+    let executor = EndpointExecutor::connect(&address, "box").await.unwrap();
+    let output = ExecStream::start(&executor, start(&["echo", arg])).await.unwrap().run(None).await.unwrap();
+    assert_eq!(output.stdout, format!("{arg}\n").as_bytes());
+    assert_eq!(output.exit.code, Some(0));
+  }
+  script.await.unwrap();
 }

@@ -207,8 +207,22 @@ fn an_endpoint_executor_names_no_runner_and_is_native() {
     ]
   );
   assert!(findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'exec:lh' } }").is_empty());
+  assert!(findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'unix:/tmp/lh.sock' } }").is_empty());
+  assert!(findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'unix:///tmp/lh.sock' } }").is_empty());
   assert_eq!(
     findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'tcp://192.0.2.1:7000' } }"),
-    ["error: executors.lh.endpoint must be `exec:COMMAND`"]
+    ["error: executors.lh.endpoint must be `exec:COMMAND` or `unix:PATH`"]
+  );
+  assert_eq!(
+    findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'unix:' } }"),
+    ["error: executors.lh.endpoint must be `exec:COMMAND` or `unix:PATH`"]
+  );
+  assert_eq!(
+    findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'unix://' } }"),
+    ["error: executors.lh.endpoint must be `exec:COMMAND` or `unix:PATH`"]
+  );
+  assert_eq!(
+    findings("actor: { driver: linux-firecracker }\nexecutors: { lh: { endpoint: 'exec:   ' } }"),
+    ["error: executors.lh.endpoint must be `exec:COMMAND` or `unix:PATH`"]
   );
 }
