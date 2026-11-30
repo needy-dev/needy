@@ -36,6 +36,7 @@ backhand = { version = "0.25", default-features = false, features = ["gzip"] }
 comfy-table = "7"
 crossterm = { version = "0.29", default-features = false, features = ["windows"] }
 docker_credential = "1.4"
+dotenvy = "0.15.7"
 etcetera = "0.11"
 bollard = { version = "0.21", features = ["buildkit", "time"] }
 bytes = "1"

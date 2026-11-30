@@ -2494,6 +2494,7 @@ dependencies = [
  "bollard",
  "clap",
  "comfy-table",
+ "dotenvy",
  "etcetera",
  "flate2",
  "futures-util",

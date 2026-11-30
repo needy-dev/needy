@@ -1,6 +1,9 @@
 //! Temporary changes to the locally resolved profile submitted for one creation.
 
-use anyhow::{Context as _, Result, bail};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, anyhow, bail};
 use needy_config::{Source, profile};
 use serde_yaml::Value;
 
@@ -21,6 +24,10 @@ pub(super) struct Overrides {
   /// Set one actor environment entry; repeat for multiple entries.
   #[arg(short = 'e', long = "env", value_name = "KEY=VALUE", value_parser = crate::commands::parse_env)]
   pub(super) env: Vec<(String, String)>,
+  /// Read actor environment entries from a file; repeat to merge files in order.
+  /// Without this option, read only .env in the client's current directory if present.
+  #[arg(long, value_name = "PATH")]
+  env_file: Vec<PathBuf>,
   /// Replace the driving program, using shell quoting to split its arguments.
   #[arg(long)]
   entry_command: Option<String>,
@@ -43,7 +50,7 @@ pub(super) fn resolve(source: &Source, overrides: Overrides) -> Result<profile::
   if overrides.workspace_writable {
     actor["workspace"]["writable"] = true.into();
   }
-  for (key, value) in overrides.env {
+  for (key, value) in read_environment(&overrides.env_file)?.into_iter().chain(overrides.env) {
     actor["env"][key] = value.into();
   }
   if let Some(command) = overrides.entry_command {
@@ -72,4 +79,37 @@ pub(super) fn resolve(source: &Source, overrides: Overrides) -> Result<profile::
     bail!("invalid profile: {}", errors.join("; "));
   }
   Ok(snapshot)
+}
+
+/// Read only the selected files, without changing the CLI's process environment
+/// or searching parent directories. File entries override the profile; `-e`
+/// overrides file entries when the submitted snapshot is assembled.
+fn read_environment(paths: &[PathBuf]) -> Result<BTreeMap<String, String>> {
+  let default = PathBuf::from(".env");
+  let optional = paths.is_empty();
+  let paths = if optional {
+    std::slice::from_ref(&default)
+  } else {
+    paths
+  };
+  let mut env = BTreeMap::new();
+  for path in paths {
+    let text = match std::fs::read_to_string(path) {
+      Ok(text) => text,
+      Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => continue,
+      Err(error) => return Err(error).with_context(|| format!("cannot read environment file {}", path.display())),
+    };
+    for entry in dotenvy::from_read_iter(text.as_bytes()) {
+      // NOTICE: dotenvy 0.15.7's `Error::LineParse` displays the original
+      // line (`src/errors.rs`); do not chain it into diagnostics with values.
+      let (key, value) = entry.map_err(|_| anyhow!("invalid environment file {}: expected dotenv KEY=VALUE entries", path.display()))?;
+      if key.contains('\0') || value.contains('\0') {
+        bail!("invalid environment file {}: NUL bytes are not allowed", path.display());
+      }
+      env.insert(key, value);
+    }
+  }
+  // TODO(env): YAML interpolation and key-only `-e KEY` forwarding are outside
+  // file loading; add them only with owner-approved input semantics.
+  Ok(env)
 }

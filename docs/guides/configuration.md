@@ -252,6 +252,48 @@ user: { name: bob, uid: 1001, gid: 1001 }   # whoami, id, HOME and getent agree 
 
 ## Environment and data
 
+### Actor environment files
+
+`needy run create` reads `.env` from the creating client's current directory
+and passes its entries to the actor's driving program. It does not search
+parent directories or the profile directory. A missing default `.env` is
+ignored; an unreadable or malformed file fails before connecting to control.
+
+Use `--env-file PATH` to select a file instead of the default `.env`. Relative
+paths use the client's current directory. Repeat the flag to merge files in
+order; later entries win, including repeated entries within one file.
+
+```sh
+# Read .env in the client's current directory, if present.
+needy run create -f profile.yaml
+
+# Read only the selected files; explicit -e entries take precedence.
+needy run create -f profile.yaml \
+  --env-file common.env --env-file project.env -e MODE=trial
+```
+
+For the same key, precedence is `-e KEY=VALUE` > environment files >
+`actor.env` in the profile > image defaults. An explicitly selected file must
+exist. To bypass the default `.env`, select an empty file with `--env-file`.
+
+Files use `dotenvy` syntax: `KEY=VALUE`, comments, empty values, quoted values
+and multiline quoted values. In unquoted and double-quoted values, `$NAME`
+and `${NAME}` use the client's environment first, then earlier entries in the
+same file; single quotes preserve literal text. Shell commands are not run.
+YAML values are not interpolated, and `-e` still requires `KEY=VALUE`.
+
+File entries are merged into the submitted actor configuration without
+changing the CLI's own process environment, connection selection, or source
+profile. They use the same configuration transport and storage as `actor.env`;
+this does not add a separate secret store or a live environment update.
+Parse errors do not print file contents or variable values.
+
+Evidence level: automated [CLI integration tests](../../crates/cli/tests/cli/env_files.rs)
+cover submitted configuration, precedence, client paths and failure handling
+with a stand-in actor; they do not boot a real Codex actor.
+
+### Needy process environment
+
 | Variable | Meaning |
 | --- | --- |
 | `NEEDY_STATE_DIR` | traces, `state.db`, run directories, the socket on macOS (`$XDG_STATE_HOME/needy`) |
