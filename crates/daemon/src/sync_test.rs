@@ -90,6 +90,30 @@ async fn a_run_mounts_a_per_run_copy_of_its_store_from_the_control_host() {
 }
 
 #[tokio::test]
+async fn a_file_mount_overlays_its_enclosing_sync_directory() {
+  let started = testing::daemon().await;
+  let dir = started.dir.path();
+  let store = dir.join("store");
+  write(&store, "history.json", "history");
+  let yaml = format!(
+    "{}\n  settings:\n    mode: mount\n    from: executor:local:/srv/settings.json\n    to: actor:~/.pi/agent/settings.json\n",
+    profile(&store, "").replace("\nfiles:", "\nexecutors:\n  local: { driver: native }\nfiles:")
+  );
+  let id = create(&started.daemon, dir, &yaml).await;
+  let config = Guest::config(&started.daemon, &id).await.unwrap();
+  let targets: Vec<_> = config.mounts.iter().map(|m| m.target.as_str()).collect();
+  assert_eq!(
+    targets,
+    [
+      "/home/agent/.pi/agent",
+      "/home/agent/.pi/agent/settings.json"
+    ]
+  );
+  assert_eq!(read(&store, "history.json").as_deref(), Some("history"));
+  stop(&started.daemon, &id).await;
+}
+
+#[tokio::test]
 async fn a_stopped_runs_changes_are_merged_into_the_store_and_its_copies_removed() {
   let started = testing::daemon().await;
   let (dir, data) = (started.dir.path(), started.dir.path().join("data"));

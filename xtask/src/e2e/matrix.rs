@@ -344,6 +344,8 @@ pub enum Scenario {
   /// mirror-out from it with and without a filter.
   ExecutorFiles,
   Workspace(Workspace),
+  /// Single-file mounts over a sync directory, read-only and writable.
+  FileMount,
   /// Routed and local placement, exit codes, a denied command.
   Routing,
   Chaos(Fault),
@@ -422,6 +424,7 @@ impl Cell {
       Scenario::ExecutorFiles => format!("{driver}/executor-files/executor={executor},end={}", self.end.name()),
       Scenario::Workspace(Workspace::Executor(e)) => format!("{driver}/workspace/from=executor-{}", e.name()),
       Scenario::Workspace(Workspace::Host) => format!("{driver}/workspace/from=host"),
+      Scenario::FileMount => format!("{driver}/file-mount"),
       Scenario::Routing => format!("{driver}/routing"),
       Scenario::Chaos(fault) => format!("{driver}/chaos/fault={}", fault.name()),
       Scenario::Network(net) => format!("{driver}/network/{}", net.name()),
@@ -464,6 +467,7 @@ impl Cell {
       ],
       Scenario::Workspace(Workspace::Executor(_)) => vec!["workspace from executor (mount)"],
       Scenario::Workspace(Workspace::Host) => vec!["workspace from host (copied in)"],
+      Scenario::FileMount => vec!["single-file mounts (read-only + writable), nested under sync"],
       Scenario::FakeAgent => vec![
         "copy-in host->actor nested (filtered)",
         "mirror-out actor->host filtered",
@@ -519,7 +523,11 @@ impl Cell {
   pub fn mounts_workspace(&self) -> bool {
     matches!(
       self.scenario,
-      Scenario::Workspace(Workspace::Executor(_)) | Scenario::Chaos(Fault::File) | Scenario::ClientExecution(_) | Scenario::RemoteActorHost
+      Scenario::Workspace(Workspace::Executor(_))
+        | Scenario::FileMount
+        | Scenario::Chaos(Fault::File)
+        | Scenario::ClientExecution(_)
+        | Scenario::RemoteActorHost
     )
   }
 }
@@ -571,6 +579,7 @@ pub fn cells() -> Vec<Cell> {
         ..cell(Scenario::Workspace(from))
       });
     }
+    cells.push(cell(Scenario::FileMount));
     cells.push(cell(Scenario::Routing));
     for fault in [
       Fault::Exec,

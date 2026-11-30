@@ -330,14 +330,14 @@ pub async fn reconcile(driver: ActorDriver, leftover: &Leftover<'_>) -> bool {
   }
 }
 
-/// An executor directory mounted into the actor over SFTP, as the daemon
+/// An executor directory or file mounted into the actor, as the daemon
 /// tells a driver that mounts on the host side.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostMount {
   /// The path in the actor.
   pub target: String,
   pub executor: String,
-  /// The directory on the executor.
+  /// The directory or regular file on the executor.
   pub source: String,
   pub writable: bool,
   /// The executor's `sftp-server` command.

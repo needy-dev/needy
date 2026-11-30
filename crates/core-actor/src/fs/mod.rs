@@ -9,6 +9,8 @@ pub mod client;
 pub mod fuse;
 pub mod neg_cache;
 pub mod prefetch;
+#[cfg(all(unix, any(target_os = "linux", test)))]
+mod target;
 pub mod write_behind;
 
 #[cfg(test)]
@@ -26,7 +28,10 @@ pub use crate::sshfs::Mount;
 /// - Unset / empty / `"auto"`: use `fuse3` (`FsService`) and fall back to
 ///   `sshfs` if the server returns `UNIMPLEMENTED`.
 /// - `"fuse3"`: require `fuse3` (`FsService`) without falling back to `sshfs`.
-/// - `"sshfs"`: use `sshfs` directly.
+/// - `"sshfs"`: use `sshfs` directly (directory sources only).
+///
+/// NOTICE: single-file mounts require `FsService` and a FUSE3 guest; the
+/// legacy SSHFS backend remains directory-only. Upgrade both ends to use files.
 pub const FS_BACKEND_ENV: &str = "NEEDY_FS_BACKEND";
 
 /// Optional environment variable overriding the FUSE3 metadata cache TTL
@@ -86,7 +91,7 @@ pub struct MountConfig {
   pub target: String,
   /// Executor name in the run's profile.
   pub executor: String,
-  /// Workspace root path on the executor.
+  /// Directory or regular file path on the executor.
   pub source: String,
   /// Whether the mount permits writes.
   pub writable: bool,

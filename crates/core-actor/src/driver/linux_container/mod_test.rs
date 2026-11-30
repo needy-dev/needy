@@ -8,6 +8,24 @@ use needy_core_executor::engine::testing::Fake;
 
 use super::*;
 
+#[test]
+fn cleanup_removes_file_and_directory_mount_points_but_preserves_nonempty_directories() {
+  let root = tempfile::tempdir().unwrap();
+  let mounts = root.path().join("mounts");
+  std::fs::create_dir(&mounts).unwrap();
+  let file = mounts.join("0");
+  let directory = mounts.join("1");
+  let nonempty = mounts.join("2");
+  std::fs::write(&file, b"").unwrap();
+  std::fs::create_dir(&directory).unwrap();
+  std::fs::create_dir(&nonempty).unwrap();
+  std::fs::write(nonempty.join("keep"), b"keep").unwrap();
+  remove_points(&[file.clone(), directory.clone(), nonempty.clone()], &mounts);
+  assert!(!file.exists());
+  assert!(!directory.exists());
+  assert_eq!(std::fs::read(nonempty.join("keep")).unwrap(), b"keep");
+}
+
 /// The image's `/etc/passwd` in tests.
 const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nagent:x:1000:1000::/home/agent:/bin/bash\n";
 
