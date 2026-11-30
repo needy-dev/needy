@@ -57,6 +57,16 @@ pub fn init_main() -> ! {
   init::main()
 }
 
+/// Runs the guest clipboard shim (`wl-paste` or `xclip`) against the actor's
+/// local clipboard bridge socket and exits with its status code.
+pub fn clipboard_main(tool: crate::terminal::ClipboardTool) -> ! {
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  let mut stdout = std::io::stdout().lock();
+  let mut stderr = std::io::stderr().lock();
+  let code = crate::terminal::shim::run(tool, &args, Path::new(crate::terminal::CLIPBOARD_SOCKET), &mut stdout, &mut stderr);
+  std::process::exit(code)
+}
+
 /// What the shim stub (`images/stub/shim.c`) hands the guest needy, in
 /// [`STUB_EXE`] and [`STUB_EXECFN`]: the path it was started through, and
 /// the path the original `execve` named.

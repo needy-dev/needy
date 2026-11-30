@@ -85,6 +85,7 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
     stdin: true,
     read_only: false,
     detach_keys: detach_keys.filter(|_| tty),
+    ..Default::default()
   };
   let ended = relay::run(stream, options).await;
   let (abort, exit_code) = match &ended {

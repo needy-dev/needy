@@ -2,7 +2,8 @@
 //! events, or run it to completion.
 
 use needy_api_proto::v1::{
-  ExecAttach, ExecEvent, ExecExited, ExecRefusal, ExecRequest, ExecStart, ExecStarted, WindowSize, exec_request, exec_response,
+  ClipboardRequest, ClipboardResponse, ExecAttach, ExecEvent, ExecExited, ExecRefusal, ExecRequest, ExecStart, ExecStarted,
+  StageFileRequest, StageFileResponse, WindowSize, exec_request, exec_response,
 };
 use needy_common::process::Exit;
 use prost::Message as _;
@@ -41,6 +42,11 @@ pub enum Event {
   /// The executor took this client's [`Input::detach`]; the stream may be
   /// dropped and the process keeps running.
   Detached,
+  /// An actor's clipboard shim asked this active writable client to list or
+  /// read its clipboard.
+  ClipboardRequest(ClipboardRequest),
+  /// Result of a client-initiated [`Input::stage_file`].
+  StageFileResponse(StageFileResponse),
 }
 
 /// A process run to completion.
@@ -102,6 +108,8 @@ impl ExecStream {
         Some(exec_response::Payload::Stderr(bytes)) => Event::Stderr(bytes),
         Some(exec_response::Payload::Exited(exited)) => Event::Exited(exit(exited)),
         Some(exec_response::Payload::Detached(_)) => Event::Detached,
+        Some(exec_response::Payload::ClipboardRequest(req)) => Event::ClipboardRequest(req),
+        Some(exec_response::Payload::StageFileResponse(resp)) => Event::StageFileResponse(resp),
         Some(exec_response::Payload::Error(error)) => {
           return Err(match message.diagnostic.and_then(|value| needy_api_proto::diagnostic::validated(&value)) {
             Some(diagnostic) => Error::RemoteDiagnostic {
@@ -142,7 +150,7 @@ impl ExecStream {
         Some(Event::Stdout(bytes)) => stdout.extend(bytes),
         Some(Event::Stderr(bytes)) => stderr.extend(bytes),
         Some(Event::Exited(exit)) => break exit,
-        Some(Event::Trace(_) | Event::Started(_) | Event::Detached) => {}
+        Some(Event::Trace(_) | Event::Started(_) | Event::Detached | Event::ClipboardRequest(_) | Event::StageFileResponse(_)) => {}
         None => return Err(Error::Ended { reason: None }),
       }
     };
@@ -191,6 +199,16 @@ impl Input {
   /// stream leaves the process running.
   pub async fn detach(&self) -> Result<()> {
     self.send(exec_request::Payload::Detach(true)).await
+  }
+
+  /// Replies to an actor's [`Event::ClipboardRequest`].
+  pub async fn clipboard_response(&self, response: ClipboardResponse) -> Result<()> {
+    self.send(exec_request::Payload::ClipboardResponse(response)).await
+  }
+
+  /// Uploads a local file to be staged in the actor's temporary directory.
+  pub async fn stage_file(&self, request: StageFileRequest) -> Result<()> {
+    self.send(exec_request::Payload::StageFile(request)).await
   }
 }
 

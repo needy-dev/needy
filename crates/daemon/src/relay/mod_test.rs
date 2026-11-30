@@ -152,6 +152,7 @@ async fn attaching_to_a_workspace_mount_is_refused() {
         replay: true,
         window: None,
         read_only: false,
+        clipboard: false,
       },
       attached(),
     )
@@ -182,6 +183,7 @@ async fn attaching_to_an_exited_command_replays_its_output_and_exit() {
         replay: true,
         window: None,
         read_only: false,
+        clipboard: false,
       },
       attached(),
     )
@@ -316,6 +318,7 @@ async fn attaching_through_the_daemon_resizes_the_terminal() {
       cols: 100,
     }),
     read_only: false,
+    clipboard: false,
   };
   let attached = within("the attach", daemon.exec(open, input)).await.unwrap();
   let (stdout, _) = within("the attached command's exit", finish(attached)).await;
@@ -450,6 +453,7 @@ fn attach_run(run: &str) -> ExecOpen {
     replay: true,
     window: None,
     read_only: false,
+    clipboard: false,
   }
 }
 
@@ -652,6 +656,7 @@ async fn an_attach_does_not_take_another_execution_slot() {
         replay: false,
         window: None,
         read_only: true,
+        clipboard: false,
       },
       attached(),
     )
@@ -733,4 +738,191 @@ async fn stopping_a_run_evicts_its_processes_from_the_daemon_table() {
     "stopped run's processes must be evicted from Daemon::processes"
   );
   assert!(processes.values().any(|k| k.run.is_none()), "processes outside the stopped run must remain");
+}
+
+#[tokio::test]
+async fn daemon_relay_forwards_stage_file_and_clipboard_bridge_to_actor_terminal() {
+  use std::sync::Arc;
+
+  use needy_api_client::proto::v1::process_service_server::ProcessServiceServer;
+  use needy_api_server::control::{ClipboardResponse, ClipboardStatus, ExecInput, StageFileRequest, WindowSize};
+  use needy_core_actor::terminal::{AttachmentStore, ClipboardHub, TerminalService, clipboard, shim};
+  use needy_core_executor::process::{Host, Spec};
+  use needy_core_executor::service::ExecutorService;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::sync::Notify;
+
+  let started = testing::daemon().await;
+  let mut request = new_run(PROFILE, started.dir.path());
+  request.tty = Some(WindowSize { rows: 24, cols: 80 });
+  let info = Runs::create(&started.daemon, request).await.unwrap();
+  let run = started.daemon.runs.find(&info.id).unwrap();
+  let vsock_path = needy_core_actor::driver::linux_firecracker::vsock(&run.dir);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !vsock_path.exists() {
+    assert!(tokio::time::Instant::now() < deadline, "stand-in VM did not start");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  std::fs::remove_file(&vsock_path).unwrap();
+  let listener = tokio::net::UnixListener::bind(&vsock_path).unwrap();
+  let host = Host::default();
+  host
+    .spawn(Spec {
+      argv: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+      tty: Some((24, 80)),
+      run_id: info.id.clone(),
+      ..Default::default()
+    })
+    .unwrap();
+
+  let paste_dir = started.dir.path().join("actor-paste");
+  let clip_sock = started.dir.path().join("clipboard.sock");
+  let hub = Arc::new(ClipboardHub::with_timeout(Duration::from_secs(2)));
+  let clip_listener = clipboard::bind_socket(&clip_sock, None).unwrap();
+  started.daemon.tasks.spawn(clipboard::serve_socket(clip_listener, hub.clone(), started.daemon.cancel.clone()));
+
+  let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener).then(|stream| async move {
+    let mut stream = stream?;
+    let mut req = Vec::new();
+    loop {
+      let byte = stream.read_u8().await?;
+      req.push(byte);
+      if byte == b'\n' {
+        break;
+      }
+    }
+    stream.write_all(b"OK 1234\n").await?;
+    Ok::<_, std::io::Error>(stream)
+  });
+  let service = TerminalService {
+    processes: ExecutorService {
+      host: host.clone(),
+      name: "actor".into(),
+    },
+    start: Arc::new(Notify::new()),
+    clipboard: hub,
+    attachments: Arc::new(AttachmentStore::new(paste_dir.clone(), None)),
+  };
+  let stop = started.daemon.cancel.clone();
+  started.daemon.tasks.spawn(async move {
+    tonic::transport::Server::builder()
+      .add_service(ProcessServiceServer::new(service).max_decoding_message_size(usize::MAX).max_encoding_message_size(usize::MAX))
+      .serve_with_incoming_shutdown(incoming, stop.cancelled_owned())
+      .await
+      .unwrap();
+  });
+
+  // Writable attach with clipboard enabled.
+  let (tx, rx) = tokio::sync::mpsc::channel(8);
+  let mut outputs = started
+    .daemon
+    .exec(
+      ExecOpen::Attach {
+        process: String::new(),
+        run: info.id.clone(),
+        replay: false,
+        window: None,
+        read_only: false,
+        clipboard: true,
+      },
+      Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)),
+    )
+    .await
+    .unwrap();
+  let started_event = match outputs.next().await.unwrap().unwrap() {
+    ExecOutput::Started(s) => s,
+    other => panic!("expected Started, got {other:?}"),
+  };
+  assert!(started_event.supports_stage_file);
+
+  // Read-only attach must be refused at the daemon boundary for StageFile.
+  let (ro_tx, ro_rx) = tokio::sync::mpsc::channel(4);
+  let mut ro_out = started
+    .daemon
+    .exec(
+      ExecOpen::Attach {
+        process: String::new(),
+        run: info.id.clone(),
+        replay: false,
+        window: None,
+        read_only: true,
+        clipboard: true,
+      },
+      Box::pin(tokio_stream::wrappers::ReceiverStream::new(ro_rx)),
+    )
+    .await
+    .unwrap();
+  let _ = ro_out.next().await.unwrap().unwrap();
+  ro_tx
+    .send(ExecInput::StageFile(StageFileRequest {
+      id: 99,
+      filename: "denied.png".into(),
+      mime_type: "image/png".into(),
+      data: b"\x89PNG\r\n\x1a\n".to_vec(),
+    }))
+    .await
+    .unwrap();
+  let refused = loop {
+    if let ExecOutput::StageFileResponse(resp) = ro_out.next().await.unwrap().unwrap() {
+      break resp;
+    }
+  };
+  assert_eq!(refused.id, 99);
+  assert!(!refused.error.is_empty());
+
+  // Writable client stages an image through the daemon relay.
+  let png = b"\x89PNG\r\n\x1a\ndaemon-staged".to_vec();
+  tx.send(ExecInput::StageFile(StageFileRequest {
+    id: 42,
+    filename: "shot.png".into(),
+    mime_type: "image/png".into(),
+    data: png.clone(),
+  }))
+  .await
+  .unwrap();
+  let staged = loop {
+    if let ExecOutput::StageFileResponse(resp) = outputs.next().await.unwrap().unwrap() {
+      break resp;
+    }
+  };
+  assert_eq!(staged.id, 42);
+  assert!(staged.error.is_empty(), "{}", staged.error);
+  assert_eq!(std::fs::read(&staged.path).unwrap(), png);
+
+  // Guest `wl-paste` shim queries clipboard through the daemon relay to the active client.
+  let sock = clip_sock.clone();
+  let shim_task = tokio::task::spawn_blocking(move || {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let args = vec!["--no-newline".into(), "--type".into(), "image/png".into()];
+    let code = shim::run(shim::Tool::WlPaste, &args, &sock, &mut out, &mut err);
+    (code, out, String::from_utf8_lossy(&err).into_owned())
+  });
+  let req = loop {
+    if let ExecOutput::ClipboardRequest(req) = outputs.next().await.unwrap().unwrap() {
+      break req;
+    }
+  };
+  assert_eq!(req.mime_types, vec!["image/png"]);
+  tx.send(ExecInput::ClipboardResponse(ClipboardResponse {
+    id: req.id,
+    status: ClipboardStatus::Ok,
+    available_mime_types: vec!["image/png".into()],
+    mime_type: "image/png".into(),
+    data: png.clone(),
+    error: String::new(),
+  }))
+  .await
+  .unwrap();
+
+  let (code, out, err) = shim_task.await.unwrap();
+  assert_eq!(code, 0, "stderr: {err}");
+  assert_eq!(out, png);
+
+  drop(ro_out);
+  drop(ro_tx);
+  drop(outputs);
+  drop(tx);
+  host.shutdown().await;
+  Runs::stop(&started.daemon, &info.id, needy_core::types::Principal::Operator, needy_api_server::control::StopMode::Now).await.unwrap();
 }

@@ -928,10 +928,14 @@ pub struct ExecAttach {
     /// which must run on a terminal.
     #[prost(string, tag="5")]
     pub run_id: ::prost::alloc::string::String,
+    /// Whether this writable client can answer `ClipboardRequest` messages on
+    /// the exec stream. Ignored when `read_only` is true.
+    #[prost(bool, tag="6")]
+    pub clipboard: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecRequest {
-    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub payload: ::core::option::Option<exec_request::Payload>,
 }
 /// Nested message and enum types in `ExecRequest`.
@@ -959,6 +963,13 @@ pub mod exec_request {
         /// before spawning, instead of silently ignoring an additive policy field.
         #[prost(message, tag="8")]
         LimitedStart(super::LimitedExecStart),
+        /// Client's reply to a `ClipboardRequest` sent on the exec response stream.
+        #[prost(message, tag="9")]
+        ClipboardResponse(super::ClipboardResponse),
+        /// Client-initiated attachment upload (for example a dragged local image)
+        /// to be staged in the actor's temporary directory.
+        #[prost(message, tag="10")]
+        StageFile(super::StageFileRequest),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -978,6 +989,10 @@ pub struct ExecStarted {
     /// and gave the process another one.
     #[prost(message, optional, tag="6")]
     pub term_fallback: ::core::option::Option<TermFallback>,
+    /// Whether the terminal owner accepts `StageFileRequest` messages on this
+    /// stream.
+    #[prost(bool, tag="7")]
+    pub supports_stage_file: bool,
 }
 /// A terminal type an executor replaced.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1026,7 +1041,7 @@ pub struct ExecRefusal {
 pub struct ExecResponse {
     #[prost(message, optional, tag="9")]
     pub diagnostic: ::core::option::Option<ErrorDiagnostic>,
-    #[prost(oneof="exec_response::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof="exec_response::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 10, 11")]
     pub payload: ::core::option::Option<exec_response::Payload>,
 }
 /// Nested message and enum types in `ExecResponse`.
@@ -1056,7 +1071,69 @@ pub mod exec_response {
         /// stream now and the process keeps running.
         #[prost(bool, tag="8")]
         Detached(bool),
+        /// Request from an actor's clipboard shim to read the active writable
+        /// client's clipboard.
+        #[prost(message, tag="10")]
+        ClipboardRequest(super::ClipboardRequest),
+        /// Result of a client's `StageFileRequest`.
+        #[prost(message, tag="11")]
+        StageFileResponse(super::StageFileResponse),
     }
+}
+/// Request to list available MIME types or read one from the active client's
+/// clipboard.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClipboardRequest {
+    #[prost(uint64, tag="1")]
+    pub id: u64,
+    /// Requested MIME types in preference order (for example "image/png").
+    /// Empty asks only for the list of available MIME types.
+    #[prost(string, repeated, tag="2")]
+    pub mime_types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Maximum payload size in bytes accepted by the requester.
+    #[prost(uint32, tag="3")]
+    pub max_bytes: u32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClipboardResponse {
+    #[prost(uint64, tag="1")]
+    pub id: u64,
+    #[prost(enumeration="ClipboardStatus", tag="2")]
+    pub status: i32,
+    /// Available MIME types on the client clipboard.
+    #[prost(string, repeated, tag="3")]
+    pub available_mime_types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Selected MIME type for `data`.
+    #[prost(string, tag="4")]
+    pub mime_type: ::prost::alloc::string::String,
+    #[prost(bytes="vec", tag="5")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+    /// Human-readable reason when `status` is not OK.
+    #[prost(string, tag="6")]
+    pub error: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StageFileRequest {
+    #[prost(uint64, tag="1")]
+    pub id: u64,
+    /// Basename hint; the receiver strips directory components and sanitizes it.
+    #[prost(string, tag="2")]
+    pub filename: ::prost::alloc::string::String,
+    #[prost(string, tag="3")]
+    pub mime_type: ::prost::alloc::string::String,
+    #[prost(bytes="vec", tag="4")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StageFileResponse {
+    #[prost(uint64, tag="1")]
+    pub id: u64,
+    /// Absolute path created inside the actor.
+    #[prost(string, tag="2")]
+    pub path: ::prost::alloc::string::String,
+    /// Non-empty when staging was refused or failed.
+    #[prost(string, tag="3")]
+    pub error: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListProcessesRequest {
@@ -1179,6 +1256,47 @@ impl Origin {
             "ORIGIN_FILES" => Some(Self::Files),
             "ORIGIN_ACTOR_PROXY" => Some(Self::ActorProxy),
             "ORIGIN_ACTOR_MOUNT" => Some(Self::ActorMount),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClipboardStatus {
+    Unspecified = 0,
+    Ok = 1,
+    Empty = 2,
+    UnsupportedType = 3,
+    Denied = 4,
+    TooLarge = 5,
+    Error = 6,
+}
+impl ClipboardStatus {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CLIPBOARD_STATUS_UNSPECIFIED",
+            Self::Ok => "CLIPBOARD_STATUS_OK",
+            Self::Empty => "CLIPBOARD_STATUS_EMPTY",
+            Self::UnsupportedType => "CLIPBOARD_STATUS_UNSUPPORTED_TYPE",
+            Self::Denied => "CLIPBOARD_STATUS_DENIED",
+            Self::TooLarge => "CLIPBOARD_STATUS_TOO_LARGE",
+            Self::Error => "CLIPBOARD_STATUS_ERROR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLIPBOARD_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+            "CLIPBOARD_STATUS_OK" => Some(Self::Ok),
+            "CLIPBOARD_STATUS_EMPTY" => Some(Self::Empty),
+            "CLIPBOARD_STATUS_UNSUPPORTED_TYPE" => Some(Self::UnsupportedType),
+            "CLIPBOARD_STATUS_DENIED" => Some(Self::Denied),
+            "CLIPBOARD_STATUS_TOO_LARGE" => Some(Self::TooLarge),
+            "CLIPBOARD_STATUS_ERROR" => Some(Self::Error),
             _ => None,
         }
     }

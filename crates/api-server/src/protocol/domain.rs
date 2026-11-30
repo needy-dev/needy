@@ -21,11 +21,12 @@ use needy_core::intercept::exec::ExecContext;
 use needy_core::types::{ActorState, Capabilities, Origin, RunState, RunnerRole};
 
 use crate::control::{
-  BuildStepOutcome, ClientAccess, ClientInfo, CommitHistoryEntry, Diagnostic, ExecInput, ExecOutput, ExecSpec, GuestConfig, GuestCopy,
-  GuestFault, GuestMount, GuestSensor, GuestSession, GuestUser, ImageBuild, ImageBuildResult, ImageEditFinished, ImageEditStart,
-  ImageEditStarted, ImageExport, ImageLog, ImageLogResult, ImageRollback, ImageRollbackResult, JoinTokenInfo, JoinTokenState, Joining,
-  NewJoinToken, NewRun, Placement, ProcessInfo, ProfileCheck, ProfileFinding, ProfileToCheck, RecordedCommand, Route, RunFaults, RunInfo,
-  RunWorkspace, RunnerHost, RunnerInfo, RunnerReport, RunnerStatus, Started, StopMode, StoredEvent, Target, UpperLayer, WindowSize,
+  BuildStepOutcome, ClientAccess, ClientInfo, ClipboardRequest, ClipboardResponse, ClipboardStatus, CommitHistoryEntry, Diagnostic,
+  ExecInput, ExecOutput, ExecSpec, GuestConfig, GuestCopy, GuestFault, GuestMount, GuestSensor, GuestSession, GuestUser, ImageBuild,
+  ImageBuildResult, ImageEditFinished, ImageEditStart, ImageEditStarted, ImageExport, ImageLog, ImageLogResult, ImageRollback,
+  ImageRollbackResult, JoinTokenInfo, JoinTokenState, Joining, NewJoinToken, NewRun, Placement, ProcessInfo, ProfileCheck, ProfileFinding,
+  ProfileToCheck, RecordedCommand, Route, RunFaults, RunInfo, RunWorkspace, RunnerHost, RunnerInfo, RunnerReport, RunnerStatus,
+  StageFileRequest, StageFileResponse, Started, StopMode, StoredEvent, Target, UpperLayer, WindowSize,
 };
 
 /// A request field with no domain meaning.
@@ -718,7 +719,103 @@ pub fn exec_input(payload: v1::exec_request::Payload) -> Option<ExecInput> {
     Payload::Signal(name) => Some(ExecInput::Signal(name)),
     Payload::Resize(size) => Some(ExecInput::Resize(size.into())),
     Payload::Detach(_) => Some(ExecInput::Detach),
+    Payload::ClipboardResponse(response) => Some(ExecInput::ClipboardResponse(clipboard_response(response))),
+    Payload::StageFile(request) => Some(ExecInput::StageFile(stage_file_request(request))),
     Payload::Start(_) | Payload::LimitedStart(_) | Payload::Attach(_) => None,
+  }
+}
+
+fn clipboard_status(value: i32) -> ClipboardStatus {
+  match v1::ClipboardStatus::try_from(value) {
+    Ok(v1::ClipboardStatus::Ok) => ClipboardStatus::Ok,
+    Ok(v1::ClipboardStatus::Empty) => ClipboardStatus::Empty,
+    Ok(v1::ClipboardStatus::UnsupportedType) => ClipboardStatus::UnsupportedType,
+    Ok(v1::ClipboardStatus::Denied) => ClipboardStatus::Denied,
+    Ok(v1::ClipboardStatus::TooLarge) => ClipboardStatus::TooLarge,
+    Ok(v1::ClipboardStatus::Error | v1::ClipboardStatus::Unspecified) | Err(_) => ClipboardStatus::Error,
+  }
+}
+
+fn proto_clipboard_status(status: ClipboardStatus) -> v1::ClipboardStatus {
+  match status {
+    ClipboardStatus::Ok => v1::ClipboardStatus::Ok,
+    ClipboardStatus::Empty => v1::ClipboardStatus::Empty,
+    ClipboardStatus::UnsupportedType => v1::ClipboardStatus::UnsupportedType,
+    ClipboardStatus::Denied => v1::ClipboardStatus::Denied,
+    ClipboardStatus::TooLarge => v1::ClipboardStatus::TooLarge,
+    ClipboardStatus::Error => v1::ClipboardStatus::Error,
+  }
+}
+
+pub fn clipboard_request(request: v1::ClipboardRequest) -> ClipboardRequest {
+  ClipboardRequest {
+    id: request.id,
+    mime_types: request.mime_types,
+    max_bytes: request.max_bytes,
+  }
+}
+
+pub fn proto_clipboard_request(request: ClipboardRequest) -> v1::ClipboardRequest {
+  v1::ClipboardRequest {
+    id: request.id,
+    mime_types: request.mime_types,
+    max_bytes: request.max_bytes,
+  }
+}
+
+pub fn clipboard_response(response: v1::ClipboardResponse) -> ClipboardResponse {
+  ClipboardResponse {
+    id: response.id,
+    status: clipboard_status(response.status),
+    available_mime_types: response.available_mime_types,
+    mime_type: response.mime_type,
+    data: response.data,
+    error: response.error,
+  }
+}
+
+pub fn proto_clipboard_response(response: ClipboardResponse) -> v1::ClipboardResponse {
+  v1::ClipboardResponse {
+    id: response.id,
+    status: proto_clipboard_status(response.status).into(),
+    available_mime_types: response.available_mime_types,
+    mime_type: response.mime_type,
+    data: response.data,
+    error: response.error,
+  }
+}
+
+pub fn stage_file_request(request: v1::StageFileRequest) -> StageFileRequest {
+  StageFileRequest {
+    id: request.id,
+    filename: request.filename,
+    mime_type: request.mime_type,
+    data: request.data,
+  }
+}
+
+pub fn proto_stage_file_request(request: StageFileRequest) -> v1::StageFileRequest {
+  v1::StageFileRequest {
+    id: request.id,
+    filename: request.filename,
+    mime_type: request.mime_type,
+    data: request.data,
+  }
+}
+
+pub fn stage_file_response(response: v1::StageFileResponse) -> StageFileResponse {
+  StageFileResponse {
+    id: response.id,
+    path: response.path,
+    error: response.error,
+  }
+}
+
+pub fn proto_stage_file_response(response: StageFileResponse) -> v1::StageFileResponse {
+  v1::StageFileResponse {
+    id: response.id,
+    path: response.path,
+    error: response.error,
   }
 }
 
@@ -747,6 +844,7 @@ impl From<ExecOutput> for v1::ExecResponse {
         // fallback in the trace's `exec.start`; its callers do not get it yet,
         // as no client shows it. Add it to `Started` when one does.
         term_fallback: None,
+        supports_stage_file: started.supports_stage_file,
       }),
       ExecOutput::Stdout(bytes) => Payload::Stdout(bytes),
       ExecOutput::Stderr(bytes) => Payload::Stderr(bytes),
@@ -755,6 +853,8 @@ impl From<ExecOutput> for v1::ExecResponse {
       ExecOutput::DiagnosticError { .. } => unreachable!("handled above"),
       ExecOutput::Ended(reason) => Payload::Ended(v1::ExecEnded { reason }),
       ExecOutput::Detached => Payload::Detached(true),
+      ExecOutput::ClipboardRequest(request) => Payload::ClipboardRequest(proto_clipboard_request(request)),
+      ExecOutput::StageFileResponse(response) => Payload::StageFileResponse(proto_stage_file_response(response)),
     };
     Self {
       diagnostic: None,
@@ -783,6 +883,7 @@ impl From<v1::ExecStarted> for Started {
       pid: started.pid,
       argv: started.argv,
       cwd: started.cwd,
+      supports_stage_file: started.supports_stage_file,
     }
   }
 }

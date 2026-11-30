@@ -43,10 +43,15 @@ fn a_container_stub_links_to_the_proxy() {
 
 #[test]
 fn search_path_places_image_path_between_trampolines_and_stubs() {
-  assert_eq!(search_path_for("", false), format!("{SYSTEM_PATH}:{STUB_DIR}"));
-  assert_eq!(search_path_for("", true), format!("{TRAMPOLINE_DIR}:{SYSTEM_PATH}:{STUB_DIR}"));
-  assert_eq!(search_path_for("/opt/tool/bin:/usr/bin", false), format!("/opt/tool/bin:/usr/bin:{STUB_DIR}"));
-  assert_eq!(search_path_for("/opt/tool/bin:/usr/bin", true), format!("{TRAMPOLINE_DIR}:/opt/tool/bin:/usr/bin:{STUB_DIR}"));
+  assert_eq!(search_path_for("", false, false), format!("{SYSTEM_PATH}:{STUB_DIR}"));
+  assert_eq!(search_path_for("", true, false), format!("{TRAMPOLINE_DIR}:{SYSTEM_PATH}:{STUB_DIR}"));
+  assert_eq!(search_path_for("/opt/tool/bin:/usr/bin", false, false), format!("/opt/tool/bin:/usr/bin:{STUB_DIR}"));
+  assert_eq!(search_path_for("/opt/tool/bin:/usr/bin", true, false), format!("{TRAMPOLINE_DIR}:/opt/tool/bin:/usr/bin:{STUB_DIR}"));
+  assert_eq!(search_path_for("/opt/tool/bin:/usr/bin", false, true), format!("{TOOLS_DIR}:/opt/tool/bin:/usr/bin:{STUB_DIR}"));
+  assert_eq!(
+    search_path_for("/opt/tool/bin:/usr/bin", true, true),
+    format!("{TRAMPOLINE_DIR}:{TOOLS_DIR}:/opt/tool/bin:/usr/bin:{STUB_DIR}")
+  );
 }
 
 #[test]

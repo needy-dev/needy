@@ -107,6 +107,9 @@ message ExecAttach {
   // With an empty `process_id`: the driving program of this run's actor,
   // which must run on a terminal.
   string run_id = 5;
+  // Whether this writable client can answer `ClipboardRequest` messages on
+  // the exec stream. Ignored when `read_only` is true.
+  bool clipboard = 6;
 }
 
 message ExecRequest {
@@ -124,6 +127,11 @@ message ExecRequest {
     // A limited start is a distinct variant so older services reject it
     // before spawning, instead of silently ignoring an additive policy field.
     LimitedExecStart limited_start = 8;
+    // Client's reply to a `ClipboardRequest` sent on the exec response stream.
+    ClipboardResponse clipboard_response = 9;
+    // Client-initiated attachment upload (for example a dragged local image)
+    // to be staged in the actor's temporary directory.
+    StageFileRequest stage_file = 10;
   }
 }
 
@@ -137,6 +145,9 @@ message ExecStarted {
   // Set when the executor has no terminfo entry for the requested `TERM`
   // and gave the process another one.
   TermFallback term_fallback = 6;
+  // Whether the terminal owner accepts `StageFileRequest` messages on this
+  // stream.
+  bool supports_stage_file = 7;
 }
 
 // A terminal type an executor replaced.
@@ -192,7 +203,61 @@ message ExecResponse {
     // The executor took the client's `detach`: the client may close the
     // stream now and the process keeps running.
     bool detached = 8;
+    // Request from an actor's clipboard shim to read the active writable
+    // client's clipboard.
+    ClipboardRequest clipboard_request = 10;
+    // Result of a client's `StageFileRequest`.
+    StageFileResponse stage_file_response = 11;
   }
+}
+
+// Request to list available MIME types or read one from the active client's
+// clipboard.
+message ClipboardRequest {
+  uint64 id = 1;
+  // Requested MIME types in preference order (for example "image/png").
+  // Empty asks only for the list of available MIME types.
+  repeated string mime_types = 2;
+  // Maximum payload size in bytes accepted by the requester.
+  uint32 max_bytes = 3;
+}
+
+enum ClipboardStatus {
+  CLIPBOARD_STATUS_UNSPECIFIED = 0;
+  CLIPBOARD_STATUS_OK = 1;
+  CLIPBOARD_STATUS_EMPTY = 2;
+  CLIPBOARD_STATUS_UNSUPPORTED_TYPE = 3;
+  CLIPBOARD_STATUS_DENIED = 4;
+  CLIPBOARD_STATUS_TOO_LARGE = 5;
+  CLIPBOARD_STATUS_ERROR = 6;
+}
+
+message ClipboardResponse {
+  uint64 id = 1;
+  ClipboardStatus status = 2;
+  // Available MIME types on the client clipboard.
+  repeated string available_mime_types = 3;
+  // Selected MIME type for `data`.
+  string mime_type = 4;
+  bytes data = 5;
+  // Human-readable reason when `status` is not OK.
+  string error = 6;
+}
+
+message StageFileRequest {
+  uint64 id = 1;
+  // Basename hint; the receiver strips directory components and sanitizes it.
+  string filename = 2;
+  string mime_type = 3;
+  bytes data = 4;
+}
+
+message StageFileResponse {
+  uint64 id = 1;
+  // Absolute path created inside the actor.
+  string path = 2;
+  // Non-empty when staging was refused or failed.
+  string error = 3;
 }
 
 message ListProcessesRequest {

@@ -126,6 +126,7 @@ enum Upstream {
     replay: bool,
     window: Option<needy_api_server::control::WindowSize>,
     read_only: bool,
+    clipboard: bool,
   },
 }
 
@@ -384,6 +385,7 @@ impl Processes for Daemon {
         replay,
         window,
         read_only,
+        clipboard,
       } => {
         let (process, known) = match (process.as_str(), run.as_str()) {
           ("", "") => return Err(ControlError::Invalid("name a process or a run".into())),
@@ -432,6 +434,7 @@ impl Processes for Daemon {
             replay,
             window,
             read_only,
+            clipboard: clipboard && !read_only,
           },
         )
       }
@@ -446,6 +449,13 @@ impl Processes for Daemon {
       (Some(_), Upstream::Start(spec)) if routing::unmapped(&relay.instance, &spec.cwd) => Some(spec.cwd.clone()),
       _ => None,
     };
+    let read_only = matches!(
+      upstream,
+      Upstream::Attach {
+        read_only: true,
+        ..
+      }
+    );
     let open = async {
       match upstream {
         Upstream::Start(spec) => {
@@ -469,6 +479,7 @@ impl Processes for Daemon {
           replay,
           window,
           read_only,
+          clipboard,
         } => {
           let attach = ExecAttach {
             process_id: process,
@@ -476,6 +487,7 @@ impl Processes for Daemon {
             window: window.map(domain::proto_window),
             read_only,
             run_id: String::new(),
+            clipboard,
           };
           ExecStream::attach(executor, attach).await
         }
@@ -523,6 +535,7 @@ impl Processes for Daemon {
       relay.timers.clone(),
       relay.detach.clone(),
       relay.activity.clone(),
+      read_only,
       out_tx.clone(),
     )));
     let daemon = self.clone();
@@ -668,6 +681,7 @@ fn faulted(run: &Arc<Run>, fault: ExecFault, decided: Vec<needy_core::event::Eve
 }
 
 /// Relays the caller's input to the process, through the stream's filter.
+#[allow(clippy::too_many_arguments)]
 async fn forward_input(
   mut input: Inputs,
   upstream: client_exec::Input,
@@ -675,6 +689,7 @@ async fn forward_input(
   timers: Option<Timers>,
   detach: Arc<AtomicBool>,
   activity: Option<Arc<Run>>,
+  read_only: bool,
   out_tx: Sender,
 ) {
   loop {
@@ -688,7 +703,7 @@ async fn forward_input(
       break;
     };
     if let Some(run) = &activity
-      && matches!(message, ExecInput::Stdin(_) | ExecInput::Signal(_) | ExecInput::Resize(_))
+      && matches!(message, ExecInput::Stdin(_) | ExecInput::Signal(_) | ExecInput::Resize(_) | ExecInput::StageFile(_))
     {
       run.touch_activity();
     }
@@ -725,6 +740,20 @@ async fn forward_input(
         detach.store(true, Ordering::SeqCst);
         upstream.detach().await
       }
+      ExecInput::ClipboardResponse(_) if read_only => Ok(()),
+      ExecInput::ClipboardResponse(response) => upstream.clipboard_response(domain::proto_clipboard_response(response)).await,
+      ExecInput::StageFile(request) if read_only => {
+        let refused = ExecOutput::StageFileResponse(needy_api_server::control::StageFileResponse {
+          id: request.id,
+          path: String::new(),
+          error: "read-only clients cannot stage files".into(),
+        });
+        if out_tx.send(Ok(refused)).await.is_err() {
+          break;
+        }
+        Ok(())
+      }
+      ExecInput::StageFile(request) => upstream.stage_file(domain::proto_stage_file_request(request)).await,
     };
     if sent.is_err() {
       break;
@@ -899,6 +928,8 @@ impl Relay {
           ExecOutput::Exited(exit)
         }
         client_exec::Event::Detached => ExecOutput::Detached,
+        client_exec::Event::ClipboardRequest(request) => ExecOutput::ClipboardRequest(domain::clipboard_request(request)),
+        client_exec::Event::StageFileResponse(response) => ExecOutput::StageFileResponse(domain::stage_file_response(response)),
         // Executors place nothing, so they send no trace events.
         client_exec::Event::Trace(_) => continue,
       };

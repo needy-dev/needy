@@ -16,15 +16,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use needy_api_proto::v1::GetConfigResponse;
-use needy_api_proto::v1::process_service_server::{ProcessService, ProcessServiceServer};
-use needy_api_proto::v1::{ExecRequest, KillProcessRequest, KillProcessResponse, ListProcessesRequest, ListProcessesResponse};
+use needy_api_proto::v1::process_service_server::ProcessServiceServer;
 use needy_common::process::Exit;
 use needy_core_executor::process::{Host, Input, Output, Spec, Subscriber};
 use needy_core_executor::service::ExecutorService;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tonic::{Request, Response, Status, Streaming};
+
+use crate::terminal::{AttachmentStore, CLIPBOARD_SOCKET, ClipboardHub, PASTE_DIR, TerminalService, clipboard};
 
 use super::identity;
 use super::network::GATEWAY_LISTEN;
@@ -207,6 +207,9 @@ pub(super) async fn run_on_terminal(
     bail!("no driving program configured");
   }
   let user = config.user.clone().unwrap_or_default();
+  // Install guest clipboard shims (`wl-paste`, `xclip`) before computing the
+  // driving program's `PATH` so `/run/needy/tools` is included.
+  super::stubs::install_clipboard_tools();
   let init = std::env::current_exe().context("cannot find init's own path")?;
   // A separate socket gates startup, leaving the PTY's input entirely to
   // the user. Only an immediately attached create waits; `-t` without
@@ -279,16 +282,29 @@ pub(super) async fn run_on_terminal(
       }
     });
   }
+  let stop = CancellationToken::new();
+  let clipboard_hub = Arc::new(ClipboardHub::default());
+  let attachments = Arc::new(AttachmentStore::new(std::path::PathBuf::from(PASTE_DIR), Some((user.uid, user.gid))));
+  match clipboard::bind_socket(std::path::Path::new(CLIPBOARD_SOCKET), Some((user.uid, user.gid))) {
+    Ok(listener) => {
+      tokio::spawn(clipboard::serve_socket(listener, clipboard_hub.clone(), stop.clone()));
+    }
+    Err(e) => {
+      tracing::warn!("cannot start guest clipboard bridge: {e:#}");
+    }
+  }
   let service = TerminalService {
     processes: ExecutorService {
       host: host.clone(),
       name: "actor".into(),
     },
     start,
+    clipboard: clipboard_hub,
+    attachments,
   };
-  let stop = CancellationToken::new();
   let shutdown = stop.clone();
-  let router = tonic::transport::Server::builder().add_service(ProcessServiceServer::new(service));
+  let process_server = ProcessServiceServer::new(service).max_decoding_message_size(usize::MAX).max_encoding_message_size(usize::MAX);
+  let router = tonic::transport::Server::builder().add_service(process_server);
   let mut server = match terminal {
     Terminal::Vsock(port) => {
       let listener = tokio_vsock::VsockListener::bind(tokio_vsock::VsockAddr::new(libc::VMADDR_CID_ANY, port))
@@ -369,32 +385,6 @@ fn bind_for_daemon(path: &std::path::Path, uid: u32, gid: u32) -> Result<tokio::
   std::os::unix::fs::chown(path, Some(uid), Some(gid)).with_context(|| format!("cannot give {} to {uid}:{gid}", path.display()))?;
   std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot restrict {}", path.display()))?;
   Ok(listener)
-}
-
-/// Releases an interactive create after its first attach subscribed, so
-/// even an immediately exiting program is observed.
-struct TerminalService {
-  processes: ExecutorService,
-  start: Arc<Notify>,
-}
-
-#[tonic::async_trait]
-impl ProcessService for TerminalService {
-  type ExecStream = needy_core_executor::service::ExecStream;
-
-  async fn exec(&self, request: Request<Streaming<ExecRequest>>) -> Result<Response<Self::ExecStream>, Status> {
-    let response = self.processes.exec(request).await?;
-    self.start.notify_one();
-    Ok(response)
-  }
-
-  async fn list_processes(&self, request: Request<ListProcessesRequest>) -> Result<Response<ListProcessesResponse>, Status> {
-    self.processes.list_processes(request).await
-  }
-
-  async fn kill_process(&self, request: Request<KillProcessRequest>) -> Result<Response<KillProcessResponse>, Status> {
-    self.processes.kill_process(request).await
-  }
 }
 
 /// The argument that makes init, started as a plain process, switch to a

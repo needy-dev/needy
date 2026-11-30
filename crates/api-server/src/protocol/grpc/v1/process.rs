@@ -80,6 +80,7 @@ impl<P: Processes> ProcessService for Adapter<P> {
           replay: attach.replay,
           window: attach.window.map(Into::into),
           read_only: attach.read_only,
+          clipboard: attach.clipboard && !attach.read_only,
         }
       }
       _ => return Err(ControlError::Invalid("the first request must start or attach".into()).into()),
