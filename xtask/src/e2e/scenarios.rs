@@ -44,6 +44,7 @@ pub fn run(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
     Scenario::ActorFiles => actor_files(env, cell, checks),
     Scenario::ExecutorFiles => executor_files(env, cell, checks),
     Scenario::Workspace(from) => workspace(env, cell, from, checks),
+    Scenario::FileMount => file_mount(env, cell, checks),
     Scenario::Routing => routing(env, cell, checks),
     Scenario::Chaos(fault) => chaos(env, cell, fault, checks),
     Scenario::Network(net) => network(env, cell, net, checks),
@@ -388,6 +389,79 @@ print("E2E xout-written=yes")
 
 // ---------------------------------------------------------------------------
 // Workspace
+
+// ROOT CAUSE:
+// fuse3's default mount-point check calls read_dir, rejecting a file target
+// with ENOTDIR before mount(2). This cell exercises real FUSE mounts over both
+// an existing file and a new placeholder, so a successful RPC alone cannot
+// hide that failure.
+fn file_mount(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
+  let writable = env.file("inputs/settings.json", "initial\n", 0o644)?;
+  let readonly = env.file("inputs/readonly.json", "readonly\n", 0o644)?;
+  env.file("inputs/private.json", "private\n", 0o644)?;
+  let store = env.mkdir("store", 0o755)?;
+  env.file("store/settings.json", "underlying\n", 0o644)?;
+  env.file("store/history.json", "history\n", 0o644)?;
+  let (block, _) = executor(env, Executor::Native)?;
+  let update = py(&format!(
+    "import os; p={:?}; print(\"E2E executor-read=\" + open(p).read().strip()); open(p + \".tmp\",\"w\").write(\"from-executor\\n\"); os.replace(p + \".tmp\",p)",
+    writable.to_str().context("UTF-8 source")?
+  ));
+  let script = format!(
+    r#"
+set -eu
+cd "$HOME/.config/e2e"
+test -f settings.json && test ! -d settings.json && echo "E2E file=yes"
+echo "E2E initial=$(cat settings.json)"
+echo from-actor > settings.json
+cd "$HOME"
+{update}
+cd "$HOME/.config/e2e"
+echo "E2E updated=$(cat settings.json)"
+echo "E2E readonly=$(cat readonly.json)"
+if echo overwrite > readonly.json; then echo "E2E protected=no"; else echo "E2E protected=yes"; fi
+echo "E2E sibling=$(cat history.json)"
+if test -e private.json; then echo "E2E isolated=no"; else echo "E2E isolated=yes"; fi
+echo new-history > new.json
+echo "E2E sibling-write=$(cat new.json)"
+exit 0
+"#
+  );
+  let profile = json!({
+    "user": user(cell),
+    "actor": actor(&env.ctx.host.image_names, cell, &script),
+    "executors": { X: block },
+    "commands": [{ "match": "python3 **", "to": X }],
+    "files": {
+      "settings": { "mode": "mount", "from": format!("executor:{X}:{}", writable.display()), "to": "actor:~/.config/e2e/settings.json", "writable": true },
+      "readonly": { "mode": "mount", "from": format!("executor:{X}:{}", readonly.display()), "to": "actor:~/.config/e2e/readonly.json" },
+      "state": { "mode": "sync", "from": format!("host:{}", store.display()), "to": "actor:~/.config/e2e", "filter": ["- /readonly.json"] }
+    }
+  });
+  let profile = env.profile(&profile)?;
+  let id = runs::create(env, &profile, &[])?;
+  let (row, console) = end_run(env, &id, End::Exit, checks, env.ctx.timeout)?;
+  check_ended(checks, End::Exit, &row, 0);
+  for (key, value) in [
+    ("file", "yes"),
+    ("initial", "initial"),
+    ("executor-read", "from-actor"),
+    ("updated", "from-executor"),
+    ("readonly", "readonly"),
+    ("protected", "yes"),
+    ("sibling", "history"),
+    ("isolated", "yes"),
+    ("sibling-write", "new-history"),
+  ] {
+    checks.value(&console, key, value);
+  }
+  checks.eq("executor sees file changes", "from-executor\n".to_string(), std::fs::read_to_string(writable)?);
+  checks.eq("read-only source unchanged", "readonly\n".to_string(), std::fs::read_to_string(readonly)?);
+  checks.eq("underlying sync file unchanged", "underlying\n".to_string(), std::fs::read_to_string(store.join("settings.json"))?);
+  checks.eq("sibling sync still works", "new-history\n".to_string(), std::fs::read_to_string(store.join("new.json"))?);
+  checks.check("filtered mount placeholder stays out of sync store", !store.join("readonly.json").exists(), "readonly.json excluded");
+  Ok(())
+}
 
 fn workspace(env: &mut CellEnv, cell: &Cell, from: Workspace, checks: &mut Checks) -> Result<()> {
   let (home, owner) = home(cell);

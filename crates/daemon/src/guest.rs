@@ -24,9 +24,8 @@ use crate::{Daemon, actor, files};
 /// The workspace mounts of `run` and its per-run copies, as its actor's
 /// init is told them.
 fn mounts(daemon: &Daemon, run: &Run) -> Vec<GuestMount> {
-  actor::mounts(run)
+  actor::mounts_with_sync(daemon, run)
     .into_iter()
-    .chain(crate::sync::mounts(daemon, run))
     .map(|m| GuestMount {
       target: m.target,
       executor: m.executor,

@@ -79,6 +79,47 @@ SQLite row-merge driver). Dev Container features can declare sync mappings under
 `customizations.needy.files` so agent profiles sync state automatically. See
 [Sync mapping](../TERMS_AND_CONCEPTS.md#sync-mapping).
 
+`mode: mount` accepts an executor directory **or one existing regular file**.
+For example, to keep a driving program's settings on the creating client:
+
+```yaml
+executors:
+  local:
+    driver: native
+    runner: { client: true }
+files:
+  settings:
+    mode: mount
+    from: "executor:local:~/.config/needy/claude/settings.json"
+    to: "actor:~/.claude/settings.json"
+    writable: false                # default; true writes back to this source
+run_files: [settings]
+```
+
+This mounts only `settings.json`; other files in the actor's `.claude` directory
+remain visible, and the executor's sibling files are not exposed. A missing
+target is created as a file; an existing target file is covered without
+truncating its underlying contents. A directory or symlink at a file target is
+an error. The source must exist before the run starts. The source is read on
+each new open, including after an executor-side atomic replacement; already
+open handles keep their original file. Actor-side writes can update/truncate
+the mounted file, but cannot unlink or atomically rename over the mount point
+(mount the directory instead if the program saves that way).
+Single-file mounts use direct I/O; mount the parent directory for programs
+that require memory-mapped file access.
+
+Parent directories mount before child files, including Feature sync mounts.
+When a file target is absent in a sync store, exclude its relative path in
+that sync mapping's `filter` (for example `- /settings.json`) so the empty
+mount-point placeholder is not merged into the store.
+
+Single-file mounts require the native FUSE3 backend on the actor and
+`FsService` single-file support on the executor; upgrade the guest and the
+executor/runner together. Legacy `NEEDY_FS_BACKEND=sshfs` remains directory-only.
+The YAML schema and `needy run create --profile PROFILE.yaml` command do not
+change. Behavioral coverage: [filesystem service tests](../../crates/core-executor/src/fs/mod_test.rs)
+and the [`file-mount` e2e scenario](../../xtask/src/e2e/scenarios.rs).
+
 ## Network
 
 The actor has no network of its own: everything goes through the gateway on the

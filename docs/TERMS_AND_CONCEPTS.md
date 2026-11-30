@@ -880,6 +880,13 @@ A named profile entry that moves files: **copy-in** at run start,
 **mount** for a live view, **mirror-out** back to the host, or **sync**
 (below).
 
+A **mount** can present a directory or one existing regular file from an
+executor at an actor path. A single-file mount covers only that file, leaving
+the actor's parent directory and siblings visible. `writable` controls whether
+writes reach the executor's source; it defaults to false. See
+[file mappings](guides/configuration.md#files) for configuration, backend
+requirements and save/rename semantics.
+
 ### Sync mapping
 
 A file mapping in `mode: sync` (approved contract,

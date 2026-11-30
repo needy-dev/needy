@@ -27,6 +27,7 @@ pub fn run(env: &mut CellEnv, cell: &Cell, at: ClientAt, checks: &mut Checks) ->
   let result = (|| -> Result<()> {
     for (index, label) in ["first", "second"].into_iter().enumerate() {
       client.write(&format!("{label}/project-id"), label)?;
+      client.write(&format!("{label}/settings.json"), &format!("settings-{label}"))?;
       let base = format!("{}/{label}", client.root);
       let profile = profile(&ctx.host.image_names, cell, &base);
       let text = serde_json::to_string_pretty(&profile)?;
@@ -65,6 +66,16 @@ pub fn run(env: &mut CellEnv, cell: &Cell, at: ClientAt, checks: &mut Checks) ->
       checks.eq(format!("{label}: commands observe their own project"), Value::String(label.into()), probe["project"].clone());
       checks.eq(format!("{label}: temporary actor environment override takes effect"), Some(label.into()), console.value("create-env"));
       checks.eq(format!("{label}: actor mount reads this client's project"), Some(label.into()), console.value("mounted-project"));
+      checks.eq(
+        format!("{label}: single-file mount reads the creating client's settings"),
+        Some(format!("settings-{label}")),
+        console.value("mounted-settings"),
+      );
+      checks.eq(
+        format!("{label}: single-file writes reach the creating client"),
+        "settings-actor",
+        client.read(&format!("{label}/settings.json"))?.trim(),
+      );
       checks.eq(format!("{label}: routed command writes to this client's project"), label, client.read(&format!("{label}/effect"))?.trim());
       checks.eq(
         format!("{label}: actor writes through the mounted client workspace"),
@@ -165,7 +176,7 @@ fn profile(images: &super::super::host::Images, cell: &Cell, source: &str) -> Va
   let (name, uid) = cell.user.account();
   let probe = "import os,json,pathlib,sys; p=pathlib.Path(\"project-id\").read_text(); pathlib.Path(\"effect\").write_text(p); print(\"E2E client-probe=\"+json.dumps(dict(uid=os.getuid(),gid=os.getgid(),home=os.environ[\"HOME\"],cwd=os.getcwd(),project=p,holder=os.getppid(),platform=os.uname().sysname))); sys.exit(7)";
   let script = format!(
-    "echo \"E2E create-env=$E2E_CREATE\"\necho \"E2E mounted-project=$(cat project-id)\"\nprintf actor > actor-effect\necho E2E-CLIENT-READY\nwhile [ ! -f trigger ]; do sleep 1; done\npython3 -c {}\necho \"E2E routed-rc=$?\"\necho E2E-CLIENT-PROBED\nwhile :; do sleep 1; done",
+    "echo \"E2E create-env=$E2E_CREATE\"\necho \"E2E mounted-project=$(cat project-id)\"\necho \"E2E mounted-settings=$(cat $HOME/.claude/settings.json)\"\nprintf settings-actor > $HOME/.claude/settings.json\nprintf actor > actor-effect\necho E2E-CLIENT-READY\nwhile [ ! -f trigger ]; do sleep 1; done\npython3 -c {}\necho \"E2E routed-rc=$?\"\necho E2E-CLIENT-PROBED\nwhile :; do sleep 1; done",
     shell_words::quote(probe),
   );
   let actor = super::super::scenarios::actor(images, cell, &script);
@@ -177,6 +188,12 @@ fn profile(images: &super::super::host::Images, cell: &Cell, source: &str) -> Va
       "tools": { "driver": "native", "runner": { "client": true } },
     },
     "commands": [{ "match": "python3 **", "to": EXECUTOR }],
+    "files": {
+      "settings": {
+        "mode": "mount", "from": format!("executor:{EXECUTOR}:{source}/settings.json"),
+        "to": "actor:~/.claude/settings.json", "writable": true
+      }
+    },
   });
   profile["actor"]["workspace"] = json!({ "path": "~/workspace", "from": format!("executor:{EXECUTOR}:{source}"), "writable": true });
   // Both logical executors use this invocation's client; routing tools must

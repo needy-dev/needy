@@ -256,7 +256,7 @@ async fn boot(container: bool) -> Result<()> {
   // Lifecycle `start` hooks run after workspace/sync mounts, copy-in, and
   // routing are active, and before the driving program starts.
   if let Err(e) = program::run_start_hooks(&stops, &config, &home).await {
-    mounts::detach(config.mounts.iter().map(|m| m.target.as_str()));
+    mounts::detach(config.mounts.iter().rev().map(|m| m.target.as_str()));
     return Err(e);
   }
 
@@ -322,7 +322,7 @@ async fn boot(container: bool) -> Result<()> {
   }
   // Detach FUSE mounts before the streams behind them close. A container
   // has none; its runtime detaches its host-side mounts.
-  mounts::detach(config.mounts.iter().map(|m| m.target.as_str()));
+  mounts::detach(config.mounts.iter().rev().map(|m| m.target.as_str()));
   Ok(())
 }
 

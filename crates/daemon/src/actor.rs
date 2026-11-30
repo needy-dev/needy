@@ -111,8 +111,8 @@ pub fn identity_findings(driver: &dyn Driver, recipe: Option<&needy_core::recipe
     .collect()
 }
 
-/// The workspace mounts of `run`: executor directories mounted into the
-/// actor over SFTP.
+/// The explicit mounts of `run`: executor directories or files presented
+/// inside the actor.
 pub fn mounts(run: &Run) -> Vec<HostMount> {
   let mut mounts = Vec::new();
   for (name, mapping) in &run.profile.files.mappings {
@@ -135,6 +135,15 @@ pub fn mounts(run: &Run) -> Vec<HostMount> {
       sftp_command: instance.handle.sftp.clone(),
     });
   }
+  mounts
+}
+
+/// Mount parents before children, including Feature sync directories. A file
+/// inside a sync directory must overlay that directory, rather than be hidden
+/// when the directory is mounted later. Both host and guest mounts use this.
+pub(crate) fn mounts_with_sync(daemon: &Daemon, run: &Run) -> Vec<HostMount> {
+  let mut mounts: Vec<_> = mounts(run).into_iter().chain(crate::sync::mounts(daemon, run)).collect();
+  mounts.sort_by_key(|m| std::path::Path::new(&m.target).components().count());
   mounts
 }
 
@@ -172,7 +181,7 @@ pub async fn start(daemon: &Daemon, run: &Arc<Run>) -> Result<()> {
     Side::Guest => Vec::new(),
     Side::Host => {
       crate::workspace::warn_contains_mounts(&run.id, &run.profile, &mounts_dir);
-      mounts(run).into_iter().chain(crate::sync::mounts(daemon, run)).collect()
+      mounts_with_sync(daemon, run)
     }
   };
   let boot = run.boot();

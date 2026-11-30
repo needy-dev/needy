@@ -58,6 +58,14 @@ const PREFETCH_FALLBACK_MAX_DIRS: usize = 256;
 /// with zero remote `open`/`read`/`release` round trips.
 const LOCAL_CACHE_FH_BIT: u64 = 1 << 63;
 
+// Source: https://github.com/torvalds/linux/blob/v6.18/include/uapi/linux/fuse.h
+// Reference: FUSE_OPEN reply flags, FOPEN_DIRECT_IO. fuse3 0.10 does not
+// re-export this flag. File roots bypass kernel i_size/page caching so their
+// initial read and executor-side replacements use the served file's contents.
+// NOTICE: mmap is intentionally outside this config-file slice because direct
+// I/O disables mapping; revisit its FUSE negotiation if a caller needs mmap.
+const FOPEN_DIRECT_IO: u32 = 1;
+
 /// Directory names skipped during background metadata prefetch to avoid
 /// warming huge dependency trees. (`.git` top-level is allowed and its heavy
 /// internal subtrees are filtered on the executor.)
@@ -800,6 +808,7 @@ pub struct NeedyFs {
   attr_cache: Arc<AttrCache>,
   prefetch_gate: Arc<PrefetchGate>,
   local_locks: LocalLockTable,
+  file_root: bool,
 }
 
 impl NeedyFs {
@@ -821,6 +830,7 @@ impl NeedyFs {
       attr_cache: Arc::new(AttrCache::new()),
       prefetch_gate: Arc::new(PrefetchGate::new()),
       local_locks: LocalLockTable::default(),
+      file_root: false,
     }
   }
 
@@ -902,15 +912,19 @@ fn proto_lock_type_to_posix(kind: i32) -> u32 {
 
 impl Filesystem for NeedyFs {
   async fn init(&self, _req: Request) -> FuseResult<ReplyInit> {
-    spawn_metadata_prefetch(
-      Arc::clone(&self.client),
-      Arc::clone(&self.dir_cache),
-      Arc::clone(&self.small_files),
-      Arc::clone(&self.attr_cache),
-      Arc::clone(&self.prefetch_gate),
-      self.config.case_insensitive,
-      self.config.entry_ttl,
-    );
+    if self.file_root {
+      self.prefetch_gate.finish();
+    } else {
+      spawn_metadata_prefetch(
+        Arc::clone(&self.client),
+        Arc::clone(&self.dir_cache),
+        Arc::clone(&self.small_files),
+        Arc::clone(&self.attr_cache),
+        Arc::clone(&self.prefetch_gate),
+        self.config.case_insensitive,
+        self.config.entry_ttl,
+      );
+    }
     let mut reply = ReplyInit::new(NonZeroU32::new(MAX_WRITE_BYTES).expect("non-zero"));
     reply.max_background = Some(MAX_BACKGROUND_REQUESTS);
     reply.congestion_threshold = Some(CONGESTION_THRESHOLD);
@@ -1096,7 +1110,7 @@ impl Filesystem for NeedyFs {
       self.attr_cache.invalidate(inode).await;
     }
 
-    let opened = self.client.open(inode, flags, self.config.writable).await.map_err(Errno::from)?;
+    let opened = self.client.open(inode, flags, self.config.writable && !self.file_root).await.map_err(Errno::from)?;
     // NOTICE: `ReplyOpen.flags` carries FUSE kernel `FOPEN_*` flags
     // (Reference: Linux `include/uapi/linux/fuse.h`, `FOPEN_DIRECT_IO`..`FOPEN_PASSTHROUGH`),
     // NOT POSIX `O_*` open(2) flags. Forwarding `opened.open_flags` (which holds
@@ -1105,7 +1119,7 @@ impl Filesystem for NeedyFs {
     // (1 << 7), causing Linux 6.9+ kernels to reject the open with `EIO`.
     Ok(ReplyOpen {
       fh: opened.fh,
-      flags: 0,
+      flags: if self.file_root { FOPEN_DIRECT_IO } else { 0 },
     })
   }
 
@@ -1432,17 +1446,30 @@ impl MountGuard {
   }
 }
 
-fn build_mount_options(config: &MountConfig, allow_other: bool) -> MountOptions {
+fn build_mount_options(config: &MountConfig, allow_other: bool, kind: FsFileType) -> MountOptions {
   let mut opts = MountOptions::default();
   opts
     .fs_name("needy-fs")
-    .write_back(config.writable)
+    .write_back(config.writable && kind == FsFileType::Directory)
     .force_readdir_plus(true)
     .default_permissions(true)
     .allow_other(allow_other)
     .uid(config.uid)
     .gid(config.gid)
-    .read_only(!config.writable);
+    .read_only(!config.writable)
+    // NOTICE: fuse3's default empty check calls read_dir even for a regular
+    // file, failing with ENOTDIR before mount(2). Skip it for file targets.
+    // Source: https://docs.rs/fuse3/0.10.0/src/fuse3/raw/session.rs.html
+    .nonempty(kind == FsFileType::Regular)
+    // NOTICE: fuse3 0.10 formats this integer as decimal text, while Linux
+    // parses rootmode as octal. Pass octal digits, not libc::S_IFREG.
+    // Source: https://docs.rs/fuse3/0.10.0/src/fuse3/mount_options.rs.html
+    // Reference: https://github.com/torvalds/linux/blob/v6.18/fs/fuse/inode.c
+    .rootmode(if kind == FsFileType::Regular {
+      100000
+    } else {
+      40000
+    });
   opts
 }
 
@@ -1450,8 +1477,6 @@ fn build_mount_options(config: &MountConfig, allow_other: bool) -> MountOptions 
 /// `FsMount` handshake and monitoring `client.cancelled()` for automatic
 /// unmount on disconnect or `FsForceUnmount`.
 pub async fn spawn_mount(client: Arc<FsRpcClient>, mut config: MountConfig) -> Result<MountGuard> {
-  crate::sshfs::create_mount_target(Path::new(&config.target), config.uid, config.gid)?;
-
   let mounted = client
     .mount(FsMount {
       executor: config.executor.clone(),
@@ -1463,6 +1488,16 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mut config: MountConfig) -> R
     .await
     .map_err(|errno| anyhow::anyhow!("FsMount failed with errno {errno}"))?;
 
+  let root = mounted.root.as_ref().context("FsMount did not return root attributes")?;
+  let kind = FsFileType::try_from(root.kind).context("FsMount returned an unknown root type")?;
+  super::target::prepare(Path::new(&config.target), kind, config.uid, config.gid)?;
+  if kind == FsFileType::Regular {
+    // Revalidate a config file on each open so executor-side edits can be
+    // observed without a directory mount's metadata/prefetch cache window.
+    config.attr_ttl = Duration::ZERO;
+    config.entry_ttl = Duration::ZERO;
+  }
+
   config.writable = mounted.writable;
   config.case_insensitive = mounted.case_insensitive;
   if let Ok(mode) = FsLockMode::try_from(mounted.lock_mode)
@@ -1472,20 +1507,25 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mut config: MountConfig) -> R
   }
 
   let target = config.target.clone();
+  let new_fs = || {
+    let mut fs = NeedyFs::new(Arc::clone(&client), config.clone());
+    fs.file_root = kind == FsFileType::Regular;
+    fs
+  };
   let is_root = nix::unistd::geteuid().is_root();
   let mount_handle = if is_root {
-    let fs = NeedyFs::new(Arc::clone(&client), config.clone());
-    let opts = build_mount_options(&config, true);
+    let fs = new_fs();
+    let opts = build_mount_options(&config, true, kind);
     Session::new(opts).mount(fs, &target).await.with_context(|| format!("failed to mount FUSE3 at {target}"))?
   } else {
-    let fs = NeedyFs::new(Arc::clone(&client), config.clone());
-    let opts = build_mount_options(&config, true);
+    let fs = new_fs();
+    let opts = build_mount_options(&config, true, kind);
     match Session::new(opts).mount_with_unprivileged(fs, &target).await {
       Ok(handle) => handle,
       Err(err) => {
         tracing::warn!("unprivileged FUSE3 mount with allow_other failed at {target} ({err}); retrying without allow_other");
-        let fs = NeedyFs::new(Arc::clone(&client), config.clone());
-        let opts = build_mount_options(&config, false);
+        let fs = new_fs();
+        let opts = build_mount_options(&config, false, kind);
         Session::new(opts)
           .mount_with_unprivileged(fs, &target)
           .await
@@ -1608,7 +1648,7 @@ mod tests {
 
     let client = FsRpcClient::from_stream(req_tx, ReceiverStream::new(resp_rx));
     let config = MountConfig::new("/tmp/mnt", "build", "/src", true, 1000, 1000);
-    let fs = NeedyFs::new(client, config);
+    let mut fs = NeedyFs::new(client, config);
     let req = Request {
       unique: 1,
       uid: 1000,
@@ -1626,6 +1666,11 @@ mod tests {
     let opened = fs.open(req, 2, (libc::O_RDWR | libc::O_EXCL) as u32).await.expect("open should succeed");
     assert_eq!(opened.fh, 12);
     assert_eq!(opened.flags, 0);
+
+    fs.file_root = true;
+    let opened = fs.open(req, 1, libc::O_RDONLY as u32).await.expect("open file root should succeed");
+    assert_eq!(opened.fh, 12);
+    assert_eq!(opened.flags, FOPEN_DIRECT_IO, "a regular root must bypass the kernel's initially zero/stale size");
 
     drop(fs);
     let _ = server.await;

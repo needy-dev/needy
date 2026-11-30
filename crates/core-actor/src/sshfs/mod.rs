@@ -77,13 +77,14 @@ mod linux {
 
   use super::{create_mount_target, stream};
 
-  /// An executor directory to mount.
+  /// An executor path to mount. The native FUSE3 backend also accepts a
+  /// regular file; the legacy SSHFS backend requires a directory.
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct Mount {
     /// Where it is mounted on this machine.
     pub target: String,
     pub executor: String,
-    /// The directory on the executor.
+    /// The directory (or regular file for FUSE3) on the executor.
     pub source: String,
     pub writable: bool,
     /// The executor's `sftp-server` command.

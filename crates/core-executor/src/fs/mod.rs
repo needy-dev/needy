@@ -1,7 +1,7 @@
 //! Executor-side workspace filesystem server (`HostFs`).
 //!
 //! Serves typed `FsService` (`SessionRequest` / `SessionResponse`) RPCs rooted
-//! at a workspace directory on the executor host. Platform backends:
+//! at a directory or a single regular file on the executor host. Platform backends:
 //! - Linux: `virtiofsd`-style `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`
 //!   with `O_PATH` inode pinning and `F_OFD_*` per-handle locks.
 //! - macOS / BSD: `openat` + `O_NOFOLLOW` + `(dev, ino)` inode table with
@@ -463,6 +463,9 @@ type PlatformFs = windows::WindowsFs;
 
 struct HostFsInner {
   backend: PlatformFs,
+  // A file is resolved through its private parent backend, but only this inode
+  // is addressable by the peer. The parent's root must never reach dispatch.
+  file_root: Option<v1::FsAttr>,
   writable: bool,
   lock_mode: v1::FsLockMode,
   generation: u64,
@@ -479,9 +482,22 @@ pub struct HostFs {
 }
 
 impl HostFs {
-  /// Open a workspace root directory for serving `FsService` RPCs.
+  /// Open a directory or regular file for serving `FsService` RPCs.
   pub fn open(root: impl AsRef<Path>, writable: bool, lock_mode: v1::FsLockMode) -> Result<Self, v1::FsError> {
-    let backend = PlatformFs::open(root.as_ref())?;
+    let root = root.as_ref();
+    let metadata = std::fs::symlink_metadata(root).map_err(io_to_fs_err)?;
+    let (backend, file_root) = if metadata.is_file() {
+      let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+      let name = root.file_name().and_then(|s| s.to_str()).ok_or_else(|| fs_err(errno::EINVAL, "non-UTF-8 mount filename"))?;
+      let backend = PlatformFs::open(parent)?;
+      let attr = backend.lookup(ROOT_INO, FileName::parse(name)?)?;
+      if attr.kind != v1::FsFileType::Regular as i32 {
+        return Err(fs_err(errno::EINVAL, "mount source must be a regular file"));
+      }
+      (backend, Some(attr))
+    } else {
+      (PlatformFs::open(root)?, None)
+    };
     let case_insensitive = backend.case_insensitive();
     let effective_lock_mode = match lock_mode {
       v1::FsLockMode::Unspecified => v1::FsLockMode::Local,
@@ -490,6 +506,7 @@ impl HostFs {
     Ok(Self {
       inner: Arc::new(HostFsInner {
         backend,
+        file_root,
         writable,
         lock_mode: effective_lock_mode,
         generation: 1,
@@ -500,7 +517,9 @@ impl HostFs {
 
   /// Attributes of the mounted workspace root (`ino = 1`).
   pub fn root_attr(&self) -> v1::FsAttr {
-    self.inner.backend.root_attr()
+    let mut attr = self.inner.file_root.unwrap_or_else(|| self.inner.backend.root_attr());
+    attr.ino = ROOT_INO;
+    attr
   }
 
   /// True when the backing workspace filesystem is case-insensitive.
@@ -651,7 +670,69 @@ fn require_writable(inner: &HostFsInner) -> Result<(), v1::FsError> {
   Ok(())
 }
 
-fn dispatch_sync(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::session_response::Body, v1::FsError> {
+fn dispatch_sync(inner: &HostFsInner, mut body: v1::session_request::Body) -> Result<v1::session_response::Body, v1::FsError> {
+  if let Some(root) = &inner.file_root {
+    file_root_request(&mut body, root.ino)?;
+  }
+  let mut reply = dispatch(inner, body)?;
+  if inner.file_root.is_some()
+    && let v1::session_response::Body::Attr(r) = &mut reply
+    && let Some(attr) = &mut r.attr
+  {
+    if attr.kind != v1::FsFileType::Regular as i32 {
+      return Err(fs_err(errno::ESTALE, "single-file mount source is no longer a regular file"));
+    }
+    attr.ino = ROOT_INO;
+  }
+  Ok(reply)
+}
+
+/// Translate the sole public inode into the private backend's file inode.
+/// Reject namespace operations before dispatch so even a forged inode cannot
+/// expose, modify, enumerate, or forget the source's parent or siblings.
+fn file_root_request(body: &mut v1::session_request::Body, file_ino: u64) -> Result<(), v1::FsError> {
+  use v1::session_request::Body as Req;
+  let ino = match body {
+    Req::Getattr(r) => &mut r.ino,
+    Req::Setattr(r) => &mut r.ino,
+    Req::Open(r) => &mut r.ino,
+    Req::Read(r) => &mut r.ino,
+    Req::Write(r) => &mut r.ino,
+    Req::Flush(r) => &mut r.ino,
+    Req::Fsync(r) => &mut r.ino,
+    Req::Release(r) => &mut r.ino,
+    Req::Statfs(r) => &mut r.ino,
+    Req::Getlock(r) => &mut r.ino,
+    Req::Setlock(r) => &mut r.ino,
+    Req::Forget(r) => {
+      // FUSE's root remains live for the entire session.
+      r.items.clear();
+      return Ok(());
+    }
+    Req::Readlink(_) => return Err(fs_err(errno::EINVAL, "single-file mount is not a symlink")),
+    Req::Mount(_) | Req::Ping(_) => unreachable!("handled on async fast path"),
+    Req::Lookup(_)
+    | Req::Readdirplus(_)
+    | Req::Create(_)
+    | Req::CreateAndWrite(_)
+    | Req::Mkdir(_)
+    | Req::Unlink(_)
+    | Req::Rmdir(_)
+    | Req::Rename(_)
+    | Req::Symlink(_)
+    | Req::Link(_)
+    | Req::PrefetchTree(_) => {
+      return Err(fs_err(errno::ENOTDIR, "single-file mount has no children"));
+    }
+  };
+  if *ino != ROOT_INO {
+    return Err(fs_err(errno::ENOENT, "inode outside single-file mount"));
+  }
+  *ino = file_ino;
+  Ok(())
+}
+
+fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::session_response::Body, v1::FsError> {
   use v1::session_request::Body as Req;
   use v1::session_response::Body as Resp;
 

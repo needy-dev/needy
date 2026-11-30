@@ -433,7 +433,12 @@ fn undo(points: &[PathBuf], mounts_dir: &Path) {
 /// shows the workspace, and is left, with the directory, for reconcile.
 fn remove_points(points: &[PathBuf], mounts_dir: &Path) {
   for dir in points.iter().map(PathBuf::as_path).chain([mounts_dir]) {
-    match std::fs::remove_dir(dir) {
+    let removed = if dir.is_file() {
+      std::fs::remove_file(dir)
+    } else {
+      std::fs::remove_dir(dir)
+    };
+    match removed {
       Ok(()) => {}
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
       Err(e) => tracing::warn!("cannot remove the mount point {}: {e}", dir.display()),
