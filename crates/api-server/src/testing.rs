@@ -269,7 +269,7 @@ impl Processes for Fake {
         match item {
           ExecInput::Stdin(bytes) => echoed.extend(bytes),
           ExecInput::Eof => break,
-          ExecInput::Signal(_) | ExecInput::Resize(_) | ExecInput::Detach => {}
+          ExecInput::Signal(_) | ExecInput::Resize(_) | ExecInput::Detach | ExecInput::ClipboardResponse(_) | ExecInput::StageFile(_) => {}
         }
       }
       echoed
@@ -322,6 +322,7 @@ fn async_stream(process: String, executor: String, echo: impl Future<Output = Ve
       pid: 42,
       argv: Vec::new(),
       cwd: String::new(),
+      supports_stage_file: false,
     });
     // The test reading the stream may have left; nothing waits for these.
     let _ = tx.send(Ok(started)).await;

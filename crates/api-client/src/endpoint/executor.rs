@@ -309,6 +309,7 @@ impl Executor for EndpointExecutor {
           argv: start.argv.clone(),
           cwd: String::new(),
           term_fallback: None,
+          supports_stage_file: false,
         })),
       }))
       .await;

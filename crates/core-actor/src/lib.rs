@@ -29,3 +29,5 @@ pub mod image;
 pub mod sidecar;
 #[cfg(unix)]
 mod sshfs;
+#[cfg(unix)]
+pub mod terminal;

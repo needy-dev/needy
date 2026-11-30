@@ -96,8 +96,31 @@ fn stream_process(
           }
           None
         }
-        // A second start or attach on one stream has no meaning.
-        Some(exec_request::Payload::Start(_) | exec_request::Payload::LimitedStart(_) | exec_request::Payload::Attach(_)) | None => None,
+        Some(exec_request::Payload::StageFile(request)) => {
+          // Plain executor processes do not stage attachments; actor
+          // `TerminalService` intercepts `StageFile` ahead of `ExecutorService`.
+          let refused = ExecResponse {
+            diagnostic: None,
+            payload: Some(exec_response::Payload::StageFileResponse(needy_api_proto::v1::StageFileResponse {
+              id: request.id,
+              path: String::new(),
+              error: "file staging is only supported on actor terminals".into(),
+            })),
+          };
+          if ack.send(Ok(refused)).await.is_err() {
+            tracing::debug!("process {}: the client left before its stage_file refusal was sent", input_proc.id);
+          }
+          None
+        }
+        // A second start or attach, or a clipboard reply outside an actor
+        // terminal, has no meaning here.
+        Some(
+          exec_request::Payload::Start(_)
+          | exec_request::Payload::LimitedStart(_)
+          | exec_request::Payload::Attach(_)
+          | exec_request::Payload::ClipboardResponse(_),
+        )
+        | None => None,
       };
       if let Some(input) = send {
         tokio::select! {
@@ -430,6 +453,7 @@ impl ExecutorService {
             requested: f.requested.clone(),
             used: f.used.clone(),
           }),
+          supports_stage_file: false,
         };
         Ok(stream_process(&self.host, proc, client, inbound, started, subscription, start.detach || preserve))
       }
@@ -445,6 +469,7 @@ impl ExecutorService {
             requested: f.requested.clone(),
             used: f.used.clone(),
           }),
+          supports_stage_file: false,
         };
         let subscription = proc.subscribe(attach.replay, Subscriber::Viewer);
         // Joined after subscribing: the attaching client owns the size, and

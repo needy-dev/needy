@@ -42,6 +42,7 @@ oci-layer = { workspace = true, features = ["squashfs"] }
 oci-client.workspace = true
 oci-registry.workspace = true
 oci-spec.workspace = true
+prost.workspace = true
 # Imported image layers may be zstd-compressed (`image::store::import`).
 ruzstd.workspace = true
 serde.workspace = true

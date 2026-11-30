@@ -238,7 +238,9 @@ async fn inbound(
         answer_pending(&session, &replies).await;
         return;
       }
-      Ok(Some(Event::Started(_) | Event::Stderr(_) | Event::Trace(_))) => continue,
+      Ok(Some(Event::Started(_) | Event::Stderr(_) | Event::Trace(_) | Event::ClipboardRequest(_) | Event::StageFileResponse(_))) => {
+        continue;
+      }
       Ok(None) => "the stream closed".to_string(),
       Err(e) => e.to_string(),
     };

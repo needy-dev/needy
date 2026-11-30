@@ -485,6 +485,7 @@ pub enum ExecOpen {
     replay: bool,
     window: Option<WindowSize>,
     read_only: bool,
+    clipboard: bool,
   },
 }
 
@@ -528,6 +529,54 @@ pub enum ExecInput {
   Resize(WindowSize),
   /// The caller leaves without ending the process.
   Detach,
+  /// Reply to a [`ExecOutput::ClipboardRequest`].
+  ClipboardResponse(ClipboardResponse),
+  /// Client-initiated file upload to be staged in the actor's temp dir.
+  StageFile(StageFileRequest),
+}
+
+/// Request from an actor's clipboard shim to list or read the active client's
+/// clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardRequest {
+  pub id: u64,
+  pub mime_types: Vec<String>,
+  pub max_bytes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardStatus {
+  Ok,
+  Empty,
+  UnsupportedType,
+  Denied,
+  TooLarge,
+  Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardResponse {
+  pub id: u64,
+  pub status: ClipboardStatus,
+  pub available_mime_types: Vec<String>,
+  pub mime_type: String,
+  pub data: Vec<u8>,
+  pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageFileRequest {
+  pub id: u64,
+  pub filename: String,
+  pub mime_type: String,
+  pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageFileResponse {
+  pub id: u64,
+  pub path: String,
+  pub error: String,
 }
 
 /// What an exec stream carries to its caller.
@@ -551,6 +600,10 @@ pub enum ExecOutput {
   Ended(String),
   /// The executor took the caller's [`ExecInput::Detach`].
   Detached,
+  /// Request from the actor's clipboard shim for the active writable client.
+  ClipboardRequest(ClipboardRequest),
+  /// Result of a client's [`ExecInput::StageFile`].
+  StageFileResponse(StageFileResponse),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +613,7 @@ pub struct Started {
   pub pid: i64,
   pub argv: Vec<String>,
   pub cwd: String,
+  pub supports_stage_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

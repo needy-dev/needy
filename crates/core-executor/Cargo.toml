@@ -22,6 +22,7 @@ needy-api-proto.workspace = true
 needy-common.workspace = true
 needy-config.workspace = true
 portable-pty.workspace = true
+shell-words.workspace = true
 tar.workspace = true
 vt100.workspace = true
 thiserror.workspace = true
@@ -35,6 +36,10 @@ uuid = { workspace = true, features = ["v5"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["poll", "socket", "term", "user"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

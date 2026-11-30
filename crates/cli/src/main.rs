@@ -32,8 +32,17 @@ fn guest() {
   // The boot stub starts `/.needy/needy init` before /proc is mounted, so
   // argv says it; init started again as the user's program says so too.
   let mut args = std::env::args_os();
-  if args.next().as_deref() == Some(std::ffi::OsStr::new(GUEST)) && args.next().as_deref() == Some(std::ffi::OsStr::new(INIT_ARG)) {
+  let argv0 = args.next();
+  if argv0.as_deref() == Some(std::ffi::OsStr::new(GUEST)) && args.next().as_deref() == Some(std::ffi::OsStr::new(INIT_ARG)) {
     guest::init_main();
+  }
+  // Clipboard shims (`/run/needy/tools/{wl-paste,xclip}`) are direct symlinks
+  // to `/.needy/needy`.
+  if let Some(argv0) = argv0.as_deref().and_then(|v| v.to_str())
+    && let Some(tool) = needy_core_actor::terminal::ClipboardTool::from_argv0(argv0)
+    && std::fs::read_link("/proc/self/exe").ok().as_deref() == Some(std::path::Path::new(GUEST))
+  {
+    guest::clipboard_main(tool);
   }
   // SAFETY: first thing in `main`, before any thread exists.
   if let Some(stub) = unsafe { guest::Stub::take() } {

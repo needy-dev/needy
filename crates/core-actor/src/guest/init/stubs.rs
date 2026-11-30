@@ -11,27 +11,61 @@ use crate::contract::PROXY;
 
 pub(super) use crate::guest::capture::shim::SYSTEM_PATH;
 use crate::guest::capture::shim::TRAMPOLINE_DIR;
+use crate::terminal::TOOLS_DIR;
 
 /// The stubs' directory, last on the driving program's `PATH`.
 pub(in crate::guest) const STUB_DIR: &str = "/run/needy/bin";
 
 /// The driving program's `PATH`: the trampolines when init made them (in a
-/// container), the image's `PATH` (or [`SYSTEM_PATH`] when empty), then the
+/// container), needy's guest tools when present (clipboard shims on a
+/// terminal), the image's `PATH` (or [`SYSTEM_PATH`] when empty), then the
 /// stubs.
 pub(super) fn search_path(image_path: &str) -> String {
-  search_path_for(image_path, Path::new(TRAMPOLINE_DIR).is_dir())
+  search_path_for(image_path, Path::new(TRAMPOLINE_DIR).is_dir(), Path::new(TOOLS_DIR).is_dir())
 }
 
-fn search_path_for(image_path: &str, has_trampolines: bool) -> String {
+fn search_path_for(image_path: &str, has_trampolines: bool, has_tools: bool) -> String {
   let base = if image_path.is_empty() {
     SYSTEM_PATH
   } else {
     image_path
   };
+  let mut parts: Vec<&str> = Vec::with_capacity(4);
   if has_trampolines {
-    format!("{TRAMPOLINE_DIR}:{base}:{STUB_DIR}")
-  } else {
-    format!("{base}:{STUB_DIR}")
+    parts.push(TRAMPOLINE_DIR);
+  }
+  if has_tools {
+    parts.push(TOOLS_DIR);
+  }
+  parts.push(base);
+  parts.push(STUB_DIR);
+  parts.join(":")
+}
+
+/// Installs guest clipboard shims (`wl-paste`, `xclip`) in [`TOOLS_DIR`] as
+/// direct symlinks to `/.needy/needy` (no base-image change, no `/bin/sh`
+/// wrapper).
+pub(super) fn install_clipboard_tools() {
+  install_clipboard_tools_in(Path::new(TOOLS_DIR));
+}
+
+fn install_clipboard_tools_in(dir: &Path) {
+  if let Err(e) = std::fs::create_dir_all(dir) {
+    tracing::warn!("cannot create {}: {e}", dir.display());
+    return;
+  }
+  for name in ["wl-paste", "xclip"] {
+    let link = dir.join(name);
+    if link.symlink_metadata().is_ok() {
+      continue;
+    }
+    let temporary = dir.join(format!(".{name}.new"));
+    let _ = std::fs::remove_file(&temporary);
+    let created = std::os::unix::fs::symlink(crate::contract::GUEST, &temporary);
+    if let Err(e) = created.and_then(|()| std::fs::rename(&temporary, &link)) {
+      tracing::warn!("cannot create clipboard tool {}: {e}", link.display());
+      let _ = std::fs::remove_file(&temporary);
+    }
   }
 }
 

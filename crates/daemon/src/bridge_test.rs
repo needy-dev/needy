@@ -558,6 +558,7 @@ async fn an_attach_waiting_before_terminal_ready_reaches_the_remote_terminal() {
           replay: false,
           window: None,
           read_only: true,
+          clipboard: false,
         },
         Box::pin(tokio_stream::empty()),
       )
@@ -656,6 +657,7 @@ async fn an_attach_waits_for_a_remote_actor_that_is_still_preparing() {
           replay: false,
           window: None,
           read_only: true,
+          clipboard: false,
         },
         Box::pin(tokio_stream::empty()),
       )

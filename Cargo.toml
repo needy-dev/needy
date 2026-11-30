@@ -67,6 +67,10 @@ nix = { version = "0.30", features = ["signal"] }
 # ELF headers only: the daemon checks that a guest needy is a static Linux
 # executable for the actors' architecture.
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+# macOS client clipboard (`needy-core-executor` `relay::clipboard`): direct
+# `NSPasteboard` PNG/TIFF/text reads without shelling out to `osascript`.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard", "NSBitmapImageRep", "NSImageRep", "std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSString", "std"] }
 # OCI Distribution v2 client (`oci-registry`, `devcontainer-features`, the
 # layer registry), pinned to 0.15 so it stays on `reqwest` 0.12 +
 # `rustls`/`ring` without `aws-lc-sys`. `rustls-tls-native-roots` trusts the

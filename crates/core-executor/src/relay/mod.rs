@@ -4,27 +4,40 @@
 //! Output formats for tools (`needy exec --output json|ndjson`) live in the
 //! CLI; this module only relays a process to local stdio. [`terminal`] owns
 //! raw mode and the window size, [`signals`] forwards local signals and
-//! window changes, [`keys`] finds the detach keys in what the user types.
+//! window changes, [`keys`] finds the detach keys in what the user types,
+//! [`clipboard`] answers actor clipboard requests within a local `Ctrl+V`
+//! gesture window, and [`paste`] stages dragged local image files.
 
+mod clipboard;
 mod keys;
+mod paste;
 mod signals;
 mod stdin;
 mod terminal;
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use needy_api_client::exec::{Event, ExecStream, Input};
+use needy_api_proto::v1::{StageFileRequest, StageFileResponse};
 use needy_common::process::Exit;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+pub use clipboard::{ClipboardMode, ClipboardProvider, GESTURE_WINDOW, GestureClock, GestureScanner, SystemClipboard};
 pub use keys::{Invalid as InvalidDetachKeys, Scanner as DetachKeys};
+use paste::{PasteAction, PasteScanner};
 use terminal::RawMode;
 pub use terminal::{interactive, restore, window};
 
 /// The detach keys clients use unless told otherwise.
 pub const DEFAULT_DETACH_KEYS: &str = "ctrl-]";
+
+/// Timeout waiting for an actor to stage one dragged local image file.
+const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How a relay ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +60,11 @@ pub struct Options {
   pub read_only: bool,
   /// Leave the process when these are typed; `None` never leaves.
   pub detach_keys: Option<DetachKeys>,
+  /// Whether and what to answer on actor `ClipboardRequest` messages.
+  pub clipboard: ClipboardMode,
+  /// Stage dragged local image files on bracketed paste when the server
+  /// advertises `supports_stage_file`.
+  pub paste_files: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +89,36 @@ impl Error {
   }
 }
 
+/// Shared state coordinating stdin forwarding with the main event loop for
+/// clipboard gestures and dragged-image staging.
+#[derive(Clone, Default)]
+struct BridgeState {
+  gesture: GestureClock,
+  supports_stage_file: Arc<AtomicBool>,
+  next_stage_id: Arc<AtomicU64>,
+  pending_stages: Arc<Mutex<HashMap<u64, oneshot::Sender<StageFileResponse>>>>,
+}
+
+impl BridgeState {
+  fn start_stage(&self) -> (u64, oneshot::Receiver<StageFileResponse>) {
+    let id = self.next_stage_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let (tx, rx) = oneshot::channel();
+    self.pending_stages.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
+    (id, rx)
+  }
+
+  fn finish_stage(&self, response: StageFileResponse) {
+    let tx = self.pending_stages.lock().unwrap_or_else(|p| p.into_inner()).remove(&response.id);
+    if let Some(tx) = tx {
+      let _ = tx.send(response);
+    }
+  }
+
+  fn cancel_stage(&self, id: u64) {
+    self.pending_stages.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+  }
+}
+
 /// Bridges the local terminal or pipes to a remote process until it exits
 /// or the user types the detach keys. With `tty`, the local terminal is raw
 /// for the duration. A stream that ends before the process exited fails,
@@ -78,10 +126,17 @@ impl Error {
 /// [`Error::Terminated`]; the terminal is restored on every way out.
 pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Error> {
   let raw = if options.tty { RawMode::enable() } else { None };
-  let mut forward = Forward::start_with(stream.input(), &options);
+  let bridge = BridgeState::default();
+  let clipboard_mode = if options.read_only || !options.tty {
+    ClipboardMode::Off
+  } else {
+    options.clipboard
+  };
+  let mut forward = Forward::start_with_bridge(stream.input(), &options, bridge.clone());
   let mut modes = terminal::Modes::default();
   let mut stdout = tokio::io::stdout();
   let mut stderr = tokio::io::stderr();
+  let stream_input = stream.input();
   // Set once the detach keys were typed: the relay waits for the executor
   // to take the detach, so the process is not hung up as the client leaves.
   let mut leaving: Option<tokio::time::Instant> = None;
@@ -129,7 +184,28 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
       Event::Detached => break Ended::Detached { process },
       // A person at a terminal sees the command's output, not the trace
       // events of its placement.
-      Event::Started(started) => process = started.process_id,
+      Event::Started(started) => {
+        process = started.process_id;
+        bridge.supports_stage_file.store(started.supports_stage_file, Ordering::SeqCst);
+      }
+      Event::ClipboardRequest(request) => {
+        let input = stream_input.clone();
+        let last_gesture = bridge.gesture.last();
+        tokio::spawn(async move {
+          let response = tokio::task::spawn_blocking(move || {
+            clipboard::handle_request(clipboard_mode, last_gesture, Instant::now(), &SystemClipboard, &request)
+          })
+          .await;
+          if let Ok(response) = response
+            && let Err(e) = input.clipboard_response(response).await
+          {
+            tracing::debug!("relay: cannot send clipboard response: {e}");
+          }
+        });
+      }
+      Event::StageFileResponse(response) => {
+        bridge.finish_stage(response);
+      }
       Event::Trace(_) => {}
     }
   };
@@ -159,10 +235,10 @@ impl Forward {
       stdin,
       ..Options::default()
     };
-    Self::start_with(input, &options)
+    Self::start_with_bridge(input, &options, BridgeState::default())
   }
 
-  fn start_with(input: Input, options: &Options) -> Self {
+  fn start_with_bridge(input: Input, options: &Options, bridge: BridgeState) -> Self {
     let cancel = CancellationToken::new();
     let (detached_tx, detached) = mpsc::channel(1);
     let mut stop_stdin = None;
@@ -171,6 +247,9 @@ impl Forward {
         forward: options.stdin && !options.read_only,
         keys: options.detach_keys.clone(),
         detached: detached_tx,
+        paste_files: options.tty && options.paste_files && !options.read_only,
+        track_gesture: options.tty && options.clipboard.enabled() && !options.read_only,
+        bridge,
       };
       // A stdin that cannot be read ends at once, as a read error does.
       let chunks = match stdin::read() {
@@ -208,12 +287,17 @@ struct Stdin {
   forward: bool,
   keys: Option<DetachKeys>,
   detached: mpsc::Sender<()>,
+  paste_files: bool,
+  track_gesture: bool,
+  bridge: BridgeState,
 }
 
 /// Forwards local stdin to the process, then half-closes it at end of file.
 /// The detach keys are taken out; when they are typed, it asks the
 /// executor to detach and stops.
 async fn forward_stdin(input: Input, mut chunks: stdin::Chunks, mut stdin_task: Stdin, cancel: CancellationToken) {
+  let mut paste_scanner = PasteScanner::default();
+  let mut gesture_scanner = GestureScanner::default();
   loop {
     let read = tokio::select! {
       read = chunks.recv() => read,
@@ -244,7 +328,14 @@ async fn forward_stdin(input: Input, mut chunks: stdin::Chunks, mut stdin_task: 
     } else if bytes.is_empty() {
       Ok(())
     } else {
-      input.stdin(bytes).await
+      if stdin_task.track_gesture && gesture_scanner.observe(&bytes) {
+        stdin_task.bridge.gesture.record(Instant::now());
+      }
+      if stdin_task.paste_files && stdin_task.bridge.supports_stage_file.load(Ordering::SeqCst) {
+        forward_with_paste_staging(&input, &mut paste_scanner, &stdin_task.bridge, &bytes, &cancel).await
+      } else {
+        input.stdin(bytes).await
+      }
     };
     if detach {
       leave(&input, &stdin_task.detached).await;
@@ -254,6 +345,73 @@ async fn forward_stdin(input: Input, mut chunks: stdin::Chunks, mut stdin_task: 
       return;
     }
   }
+}
+
+async fn forward_with_paste_staging(
+  input: &Input,
+  scanner: &mut PasteScanner,
+  bridge: &BridgeState,
+  bytes: &[u8],
+  cancel: &CancellationToken,
+) -> needy_api_client::Result<()> {
+  for action in scanner.scan(bytes) {
+    match action {
+      PasteAction::Forward(chunk) => input.stdin(chunk).await?,
+      PasteAction::PasteComplete(content) => {
+        let raw_content = content.clone();
+        let detected = tokio::task::spawn_blocking(move || paste::detect_local_images(&content)).await.ok().flatten();
+        let Some(images) = detected else {
+          input.stdin(paste::bracketed(&raw_content)).await?;
+          continue;
+        };
+        let mut staged_paths = Vec::with_capacity(images.len());
+        let mut failed = false;
+        for image in images {
+          let (id, rx) = bridge.start_stage();
+          let req = StageFileRequest {
+            id,
+            filename: image.filename,
+            mime_type: image.mime_type.into(),
+            data: image.data,
+          };
+          if input.stage_file(req).await.is_err() {
+            bridge.cancel_stage(id);
+            return Err(needy_api_client::Error::Closed);
+          }
+          let reply = tokio::select! {
+            res = tokio::time::timeout(STAGE_TIMEOUT, rx) => res,
+            () = cancel.cancelled() => {
+              bridge.cancel_stage(id);
+              return Ok(());
+            }
+          };
+          match reply {
+            Ok(Ok(resp)) if resp.error.is_empty() && !resp.path.is_empty() => {
+              staged_paths.push(resp.path);
+            }
+            Ok(Ok(resp)) => {
+              tracing::debug!("relay: actor refused staged image: {}", resp.error);
+              failed = true;
+              break;
+            }
+            Ok(Err(_)) | Err(_) => {
+              bridge.cancel_stage(id);
+              tracing::debug!("relay: timed out staging image");
+              failed = true;
+              break;
+            }
+          }
+        }
+        if failed {
+          input.stdin(paste::bracketed(&raw_content)).await?;
+        } else {
+          let joined = staged_paths.join(" ");
+          input.stdin(paste::bracketed(joined.as_bytes())).await?;
+        }
+      }
+    }
+  }
+  Ok(())
 }
 
 /// Asks the executor to detach this client and tells the relay.

@@ -336,8 +336,8 @@ async fn events(mut stream: ExecStream, format: Output, ctx: &Context) -> Result
           line(&event_line(&event)?)?;
         }
       }
-      // These formats never send `detach`.
-      Event::Detached => {}
+      // These formats never send `detach`, clipboard replies, or staged files.
+      Event::Detached | Event::ClipboardRequest(_) | Event::StageFileResponse(_) => {}
     }
   };
   drop(stream);
