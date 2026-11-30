@@ -84,6 +84,7 @@ writing startup secrets to the filesystem.
 | `--workspace-from SIDE` | Replace its `executor:NAME:PATH` or `host:PATH` source. |
 | `--workspace-writable` | Allow writes to its source. |
 | `--env KEY=VALUE` | Set an actor environment entry; repeat for several entries. |
+| `--env-file PATH` | Read actor environment entries from a client-side file; repeat to merge files in order. Replaces automatic loading of the current directory's `.env`. |
 | `--entry-command 'PROGRAM ARGS'` | Replace the driving program; shell quoting splits its arguments. |
 
 Trailing arguments after `--` still append to the driving program.
@@ -96,6 +97,12 @@ needy --context actor-host run create -it -f ./client.yaml \
 Final profile validation precedes remote side effects. The CLI does not write
 the source file. Relative host paths in overrides use the profile directory,
 as existing profile paths do.
+
+Environment-file paths instead use the creating client's current directory.
+Without `--env-file`, creation reads only `.env` in that directory when present.
+Explicit `--env` entries override file entries, which override `actor.env` in
+the profile. See [actor environment files](../../../guides/configuration.md#actor-environment-files)
+for syntax, failure behavior, and automated evidence.
 
 ## Detach, stop, and uncertain replies
 

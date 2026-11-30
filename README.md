@@ -60,6 +60,10 @@ pull required:
 needy run create -it --profile builtin:opencode
 ```
 
+`run create` passes the current directory's `.env` to the actor when present.
+Use `--env-file PATH` to select another file, or `-e KEY=VALUE` to override an
+entry. See [actor environment files](docs/guides/configuration.md#actor-environment-files).
+
 Needy ships minimal built-in profiles (`builtin:opencode`, `builtin:codex`,
 `builtin:pi`, `builtin:herdr`) backed by OCI Dev Container features on
 `ghcr.io/needy-dev/features/*`. On the first run, needy pulls the base VM image,

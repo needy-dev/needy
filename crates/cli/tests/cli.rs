@@ -9,6 +9,9 @@ mod processes;
 #[path = "cli/lifecycle.rs"]
 mod lifecycle;
 
+#[path = "cli/env_files.rs"]
+mod env_files;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
