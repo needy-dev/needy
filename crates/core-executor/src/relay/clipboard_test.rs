@@ -40,6 +40,15 @@ fn gesture_scanner_detects_ctrl_v_encodings_and_ignores_bracketed_pastes() {
   assert!(scanner.observe(b"\x16"));
   assert!(scanner.observe(b"\x1b[118;5u"));
   assert!(scanner.observe(b"\x1b[118;5:1u"));
+  assert!(scanner.observe(b"\x1b[118;5:2u"));
+  // Kitty alternate keys and CapsLock / NumLock modifier bits.
+  assert!(scanner.observe(b"\x1b[118:86;5u"));
+  assert!(scanner.observe(b"\x1b[118::118;5u"));
+  assert!(scanner.observe(b"\x1b[118;69u"));
+  assert!(scanner.observe(b"\x1b[118;133u"));
+  // Key release event (event == 3) and Alt+Ctrl+V must not arm the gesture.
+  assert!(!scanner.observe(b"\x1b[118;5:3u"));
+  assert!(!scanner.observe(b"\x1b[118;7u"));
   assert!(scanner.observe(b"\x1b[27;5;118~"));
   // Split across reads.
   assert!(!scanner.observe(b"\x1b[118;"));

@@ -191,14 +191,24 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
       Event::ClipboardRequest(request) => {
         let input = stream_input.clone();
         let last_gesture = bridge.gesture.last();
+        let request_id = request.id;
         tokio::spawn(async move {
-          let response = tokio::task::spawn_blocking(move || {
+          let response = match tokio::task::spawn_blocking(move || {
             clipboard::handle_request(clipboard_mode, last_gesture, Instant::now(), &SystemClipboard, &request)
           })
-          .await;
-          if let Ok(response) = response
-            && let Err(e) = input.clipboard_response(response).await
+          .await
           {
+            Ok(response) => response,
+            Err(err) => needy_api_proto::v1::ClipboardResponse {
+              id: request_id,
+              status: needy_api_proto::v1::ClipboardStatus::Error.into(),
+              available_mime_types: Vec::new(),
+              mime_type: String::new(),
+              data: Vec::new(),
+              error: format!("clipboard reader failed: {err}"),
+            },
+          };
+          if let Err(e) = input.clipboard_response(response).await {
             tracing::debug!("relay: cannot send clipboard response: {e}");
           }
         });

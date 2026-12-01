@@ -48,6 +48,8 @@ pub enum Action {
   EmptySelection,
   /// Write invocation (`xclip -i` / default xclip without `-o`).
   UnsupportedWrite,
+  /// Print version banner and exit 0 (`wl-paste --version` / `xclip -version`).
+  Version(&'static str),
 }
 
 /// Parses CLI arguments after `argv[0]` for `tool`.
@@ -80,13 +82,16 @@ fn parse_wl_paste(args: &[String]) -> Result<Action, String> {
       _ if arg.starts_with("--type=") => {
         mime = Some(arg.trim_start_matches("--type=").to_string());
       }
+      _ if arg.len() > 2 && arg.starts_with("-t") => {
+        mime = Some(arg[2..].to_string());
+      }
       // Flags that carry no meaning for one-shot reads or have an ignored value.
       "-w" | "--watch" => return Err("wl-paste: --watch is not supported".into()),
       "-s" | "--seat" => {
         i += 1;
       }
       _ if arg.starts_with("--seat=") => {}
-      "-v" | "--version" => return Err("wl-paste (needy clipboard bridge)".into()),
+      "-v" | "--version" => return Ok(Action::Version("wl-paste (needy clipboard bridge)")),
       _ => {}
     }
     i += 1;
@@ -137,6 +142,7 @@ fn parse_xclip(args: &[String]) -> Result<Action, String> {
       "-d" | "-display" | "-l" | "-loops" => {
         i += 1;
       }
+      "-version" | "--version" => return Ok(Action::Version("xclip (needy clipboard bridge)")),
       _ => {}
     }
     i += 1;
@@ -174,6 +180,11 @@ pub fn run(tool: Tool, args: &[String], socket_path: &Path, stdout: &mut impl Wr
     }
   };
   match action {
+    Action::Version(banner) => {
+      let _ = writeln!(stdout, "{banner}");
+      let _ = stdout.flush();
+      0
+    }
     Action::UnsupportedWrite => {
       let _ = writeln!(stderr, "needy clipboard bridge supports reads only; use OSC 52 to write");
       1
@@ -251,7 +262,7 @@ pub fn run(tool: Tool, args: &[String], socket_path: &Path, stdout: &mut impl Wr
 /// Sends one synchronous IPC request over `socket_path` and decodes the reply.
 pub fn query_socket(socket_path: &Path, mime_types: Vec<String>, max_bytes: u32) -> Result<ClipboardResponse, String> {
   let mut stream = UnixStream::connect(socket_path).map_err(|e| format!("cannot connect to clipboard bridge: {e}"))?;
-  let timeout = Some(Duration::from_secs(5));
+  let timeout = Some(Duration::from_secs(12));
   let _ = stream.set_read_timeout(timeout);
   let _ = stream.set_write_timeout(timeout);
   let req = ClipboardRequest {

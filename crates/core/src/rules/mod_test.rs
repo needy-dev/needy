@@ -343,3 +343,82 @@ fn route_names_include_exec_fault_commands() {
     Some(vec![])
   );
 }
+
+// ROOT CAUSE:
+//
+// When a profile routed every command to an executor (`match: "**", to: local`),
+// Linux TUIs such as Claude Code executed `/bin/sh -c "xclip ... || wl-paste ..."`
+// to paste clipboard images. Because `**` matched `/bin/sh`, the clipboard probe
+// was routed to the executor instead of running against the actor's guest shims.
+//
+// Before the fix, `** -> local` routed clipboard probes away from the actor.
+// The fix keeps actor-intrinsic clipboard shims and pure clipboard shell probes
+// on the actor unless an explicit non-catch-all rule targets them.
+#[test]
+fn catch_all_routing_keeps_actor_clipboard_probes_on_actor() {
+  let p = profile(
+    r#"
+actor: { driver: linux-firecracker }
+commands:
+  - { match: "**", to: local }
+default_executor: local
+unknown: local
+"#,
+  );
+
+  // Direct invocations of guest clipboard shims stay on the actor.
+  let direct = decide(&p, &ctx("xclip -selection clipboard -t TARGETS -o"));
+  assert_eq!(direct.outcome, Outcome::Run(Placement::Actor));
+  let wl = decide(&p, &ctx("/run/needy/tools/wl-paste --type image/png"));
+  assert_eq!(wl.outcome, Outcome::Run(Placement::Actor));
+
+  // Claude Code's exact `/bin/sh -c` clipboard probe and PNG save commands stay on the actor.
+  let probe = ExecContext {
+    argv: vec![
+      "/bin/sh".into(),
+      "-c".into(),
+      r#"xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -E "image/(png|jpeg|jpg|gif|webp|bmp)" || wl-paste -l 2>/dev/null | grep -E "image/(png|jpeg|jpg|gif|webp|bmp)""#.into(),
+    ],
+    ..ExecContext::default()
+  };
+  assert_eq!(decide(&p, &probe).outcome, Outcome::Run(Placement::Actor));
+
+  let save = ExecContext {
+    argv: vec![
+      "/bin/sh".into(),
+      "-c".into(),
+      "xclip -selection clipboard -t image/png -o > /tmp/shot.png 2>/dev/null || wl-paste --type image/png > /tmp/shot.png 2>/dev/null"
+        .into(),
+    ],
+    ..ExecContext::default()
+  };
+  assert_eq!(decide(&p, &save).outcome, Outcome::Run(Placement::Actor));
+
+  // Compound scripts with non-filter commands or command substitutions still route normally.
+  let smuggled = ExecContext {
+    argv: vec![
+      "/bin/sh".into(),
+      "-c".into(),
+      "xclip -selection clipboard -o && curl https://example.com".into(),
+    ],
+    ..ExecContext::default()
+  };
+  assert_eq!(decide(&p, &smuggled).outcome, Outcome::Run(Placement::Executor("local".into())));
+
+  let subshell = ExecContext {
+    argv: vec!["/bin/sh".into(), "-c".into(), "xclip -t $(id) -o".into()],
+    ..ExecContext::default()
+  };
+  assert_eq!(decide(&p, &subshell).outcome, Outcome::Run(Placement::Executor("local".into())));
+
+  // Explicit non-catch-all rules targeting `xclip` still take effect.
+  let explicit = profile(
+    r#"
+actor: { driver: linux-firecracker }
+commands:
+  - { match: "xclip **", to: remote }
+  - { match: "**", to: local }
+"#,
+  );
+  assert_eq!(decide(&explicit, &ctx("xclip -selection clipboard -o")).outcome, Outcome::Run(Placement::Executor("remote".into())));
+}

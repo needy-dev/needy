@@ -11,8 +11,8 @@ pub const MAX_CLIPBOARD_BYTES: usize = 20 * 1024 * 1024;
 
 /// How long after a local `Ctrl+V` keystroke the client permits clipboard
 /// reads from the actor. One `Ctrl+V` typically triggers `list_types` followed
-/// by `read`, so the window stays open for both within this bound.
-pub const GESTURE_WINDOW: Duration = Duration::from_secs(3);
+/// by `read`, so the window stays open for both across remote WAN hops.
+pub const GESTURE_WINDOW: Duration = Duration::from_secs(5);
 
 /// Client clipboard bridge policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,10 +57,65 @@ impl GestureClock {
 
 // Source: https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L1185
 // (bracketed paste) and https://github.com/kovidgoyal/kitty/blob/v0.50.0/docs/keyboard-protocol.rst?plain=1#L79-L130
-// (`CSI 118 ; 5 u` for Ctrl+V, 'v' = 118).
+// (`CSI 118[:shifted[:base]] ; mods[:event] u` for Ctrl+V, 'v' = 118, Ctrl bit = 4,
+// CapsLock bit = 64, NumLock bit = 128).
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
-const CTRL_V_SEQUENCES: &[&[u8]] = &[b"\x16", b"\x1b[118;5u", b"\x1b[118;5:1u", b"\x1b[27;5;118~"];
+const CTRL_V_SEQUENCES: &[&[u8]] = &[b"\x16", b"\x1b[27;5;118~"];
+
+/// Returns `true` when `tail` ends with a Kitty keyboard protocol `CSI ... u`
+/// encoding of `Ctrl+V` (including alternate-key subparameters, CapsLock/NumLock
+/// modifier bits, and press/repeat event types, excluding release `event == 3`).
+fn ends_with_kitty_ctrl_v(tail: &[u8]) -> bool {
+  if !tail.ends_with(b"u") {
+    return false;
+  }
+  // Find the nearest CSI opener `\x1b[` within the tail buffer.
+  let Some(esc_pos) = tail.windows(2).rposition(|w| w == b"\x1b[") else {
+    return false;
+  };
+  let body = &tail[esc_pos + 2..tail.len() - 1];
+  let Ok(body) = std::str::from_utf8(body) else {
+    return false;
+  };
+  let mut parts = body.split(';');
+  let Some(key_part) = parts.next() else {
+    return false;
+  };
+  let Some(mod_part) = parts.next() else {
+    return false;
+  };
+  if parts.next().is_some() {
+    return false;
+  }
+  // Primary unicode codepoint or base-layout key must be 'v' (118) or 'V' (86).
+  let mut key_fields = key_part.split(':');
+  let primary = key_fields.next().and_then(|s| s.parse::<u32>().ok());
+  let _shifted = key_fields.next();
+  let base = key_fields.next().and_then(|s| s.parse::<u32>().ok());
+  if !matches!(primary, Some(118 | 86)) && base != Some(118) {
+    return false;
+  }
+  // Modifiers are `1 + bitmask` where Ctrl = 4, Shift = 1, Alt = 2, Super = 8,
+  // CapsLock = 64, NumLock = 128. Require Ctrl without Alt/Super; allow lock bits.
+  let mut mod_fields = mod_part.split(':');
+  let Some(raw_mods) = mod_fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+    return false;
+  };
+  if raw_mods == 0 {
+    return false;
+  }
+  let mask = raw_mods - 1;
+  let ctrl_only = (mask & !(64 | 128)) == 4;
+  if !ctrl_only {
+    return false;
+  }
+  // Event type: absent or 1 (press) or 2 (repeat); ignore 3 (release).
+  match mod_fields.next() {
+    None | Some("1" | "2") => true,
+    Some(_) => false,
+  }
+}
 
 /// Watches forwarded stdin bytes for local `Ctrl+V` keystrokes outside
 /// bracketed pastes.
@@ -77,7 +132,7 @@ impl GestureScanner {
     let mut saw_ctrl_v = false;
     for &byte in bytes {
       self.tail.push(byte);
-      if self.tail.len() > 16 {
+      if self.tail.len() > 32 {
         self.tail.remove(0);
       }
       if self.in_paste {
@@ -90,7 +145,7 @@ impl GestureScanner {
         self.in_paste = true;
         continue;
       }
-      if CTRL_V_SEQUENCES.iter().any(|seq| self.tail.ends_with(seq)) {
+      if CTRL_V_SEQUENCES.iter().any(|seq| self.tail.ends_with(seq)) || ends_with_kitty_ctrl_v(&self.tail) {
         saw_ctrl_v = true;
       }
     }
