@@ -90,6 +90,62 @@ async fn a_run_mounts_a_per_run_copy_of_its_store_from_the_control_host() {
 }
 
 #[tokio::test]
+async fn an_inherited_local_home_seeds_and_merges_feature_state_at_its_original_source() {
+  use needy_core::image::FeatureSyncFile;
+
+  let started = testing::daemon().await;
+  // A disposable directory, not any installed program's real state.
+  let source = tempfile::tempdir_in(needy_core_executor::driver::home()).unwrap();
+  write(source.path(), "memory/project.txt", "existing memory");
+  let leaf = source.path().file_name().unwrap().to_str().unwrap();
+  let target = format!("/home/agent/{leaf}");
+  let mut request =
+    new_run("actor: { driver: linux-firecracker }\nexecutors:\n  here: { driver: native }\ndefault_executor: here\n", started.dir.path());
+  request.client_dir = started.dir.path().display().to_string();
+  request.on_control_host = true;
+  let created = Runs::create(&started.daemon, request).await.unwrap();
+  let run = started.daemon.runs.find(&created.id).unwrap();
+  let mut boot = run.boot();
+  boot.sync_files.push(FeatureSyncFile {
+    name: "state".into(),
+    store: "state".into(),
+    path: target.clone(),
+    filter: vec![],
+    on_conflict: vec![],
+    feature: "example.com/features/tool:1".into(),
+  });
+  run.set_boot(boot);
+  super::check(&started.daemon, &run).unwrap();
+  super::seed(&started.daemon, &run).await.unwrap();
+
+  let cfg = Guest::config(&started.daemon, &created.id).await.unwrap();
+  let mount = cfg.mounts.iter().find(|m| m.target == target).unwrap();
+  let run_copy = Path::new(&mount.source);
+  assert_eq!(read(run_copy, "memory/project.txt").as_deref(), Some("existing memory"));
+  assert_ne!(run_copy, source.path(), "mutable runtime state stays in a per-run copy");
+  let source_alias =
+    cfg.mounts.iter().find(|m| m.target == source.path().to_str().unwrap()).expect("the real-path alias also uses the private copy");
+  assert_eq!(source_alias.source, mount.source);
+  let route = Runs::decide(
+    &started.daemon,
+    &created.id,
+    needy_core::intercept::exec::ExecContext {
+      argv: vec!["python3".into(), format!("{target}/memory/project.txt")],
+      cwd: started.dir.path().display().to_string(),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(route.argv[1], run_copy.join("memory/project.txt").display().to_string());
+  write(run_copy, "memory/project.txt", "updated memory");
+  write(source.path(), "sessions/native.txt", "native session");
+  stop(&started.daemon, &created.id).await;
+  assert_eq!(read(source.path(), "memory/project.txt").as_deref(), Some("updated memory"));
+  assert_eq!(read(source.path(), "sessions/native.txt").as_deref(), Some("native session"));
+}
+
+#[tokio::test]
 async fn a_file_mount_overlays_its_enclosing_sync_directory() {
   let started = testing::daemon().await;
   let dir = started.dir.path();

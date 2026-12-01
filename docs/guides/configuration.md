@@ -43,13 +43,82 @@ in the actor, the control host's home on `host:`, and the executor's own home on
 an executor side.
 
 Without `actor.workspace`, the workspace is the folder `needy run create` runs
-in, mounted live at `~/workspace`, when the executor that runs the commands
+in, when the executor that runs the commands
 (`default_executor`, else the only one) can reach it: a native executor of the
 creating client (`runner: { client: true }`), or a native or `linux-container`
 executor on the control host when the CLI runs there too (it reaches the daemon
 over a Unix socket). Any other executor fails the create and asks for
 `workspace.from`. A profile without executors keeps the actor's home.
 `run create` prints where the workspace is.
+
+For a reachable native executor with POSIX source paths, an implicit workspace keeps its source path
+inside the actor. When no `host_fs` was written, needy also projects the source
+filesystem and inherits its home (`home: inherit`, `exclude_preset: minimal`).
+This makes sibling projects and user configuration available without registering
+each project. Writes use the source account's permissions; leaving the workspace
+does not make a projected path read-only. A `linux-container` executor still
+binds its workspace at `~/workspace`.
+
+Windows drive paths retain the existing `~/workspace` namespace; automatic
+drive-path identity projection is deferred until its Linux actor namespace is
+defined. This change does not claim Windows client runtime verification.
+
+Written workspaces, `host_fs` settings, home file mappings, and home path maps
+keep their explicit meaning. Profiles without executors still use a private
+actor home. These defaults are implemented by the
+[workspace policy](../../crates/daemon/src/workspace.rs); behavioral coverage is
+in its [daemon tests](../../crates/daemon/src/workspace_test.rs). This is automated
+control-plane evidence, not a live actor support claim.
+
+### Source filesystem and user configuration
+
+`host_fs` projects executor directories at their original paths. For example:
+
+```yaml
+executors:
+  local: { driver: native }
+host_fs:
+  from: local
+  home: inherit
+  exclude_preset: minimal
+  read_only: ["~/reference"]
+  exclude: ["~/private"]
+```
+
+The workspace determines the starting directory; the filesystem projection
+determines which other paths are visible. `writable` defaults to true, and
+`read_only` and `exclude` can restrict individual subtrees. `roots` can select
+the projected roots explicitly. Linux actor system directories remain its own.
+
+`home: inherit` also presents the source account's home at the actor user's
+home, so programs can find configuration through `$HOME`. Its home path map
+routes references to those same source files. Explicit file mounts and sync
+copies overlay their own targets. A written `host_fs` defaults to `home: actor`,
+which keeps the previous private actor home; `cwd: workspace` keeps the
+workspace's configured actor path instead of choosing its identity path.
+
+Exclusion presets are `default` (credentials, caches and tool state), `minimal`
+(OS keychains), and `none` (only explicit exclusions). The implicit local
+projection uses `minimal`; it does not automatically classify ordinary home
+files as read-only. Control-host FUSE mount points are hidden from that view to
+prevent recursive traversal into the mount itself.
+
+For an unrestricted inherited home backed by a native executor on the control
+host, Feature sync mappings under that home use the original account directory
+as their store, creating it if missing. Each run still receives its own copy
+and merges it back at the end, with the Feature's filters and conflict rules.
+Explicit profile file mappings take precedence. Client/runner sources and
+projections with exclusions or read-only rules retain the existing managed
+Feature store; automatic inheritance of those state sources is deferred until
+executor-backed, policy-aware sync is available. The report names the store
+actually used. See the [sync regression test](../../crates/daemon/src/sync_test.rs)
+for source-state seeding, merge-back and preservation of native session changes.
+
+Existing managed stores are retained when the new local defaults select an
+account directory. They are not automatically merged into it: historical state
+may identify projects by the old actor workspace path. Select the old store
+through an explicit `files` mapping to continue using it; migration between
+those origins is a separate decision.
 
 ## Files
 

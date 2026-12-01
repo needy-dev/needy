@@ -240,12 +240,19 @@ impl LinuxContainer {
     // VM's is.
     // Reference: https://docs.docker.com/engine/storage/tmpfs/ (no versioned
     // page; read 2026-11-11).
-    let tmpfs = HashMap::from([
+    let mut tmpfs = HashMap::from([
       ("/tmp".to_string(), "rw,exec,nosuid,nodev,mode=1777".to_string()),
       ("/var/tmp".to_string(), "rw,exec,nosuid,nodev,mode=1777".to_string()),
       ("/run".to_string(), "rw,exec,nosuid,nodev,mode=755".to_string()),
       (home, format!("rw,exec,nosuid,nodev,mode=755,uid={},gid={}", user.uid, user.gid)),
     ]);
+    // A projected home or /tmp replaces the private tmpfs at the same target;
+    // Docker rejects duplicate mount destinations.
+    for bind in &binds {
+      if let Some(target) = bind.split(':').nth(1) {
+        tmpfs.remove(target);
+      }
+    }
     // The guest needy goes in read-only over the base image's placeholder.
     let mut all_binds = vec![
       format!("{}:{CHANNELS}", channels_dir(start.dir).display()),
@@ -358,7 +365,12 @@ impl LinuxContainer {
   /// Mounts each of `mounts` on this machine in `mounts_dir`, for user
   /// `uid`:`gid`, through the guest channel of the actor in `dir`, and
   /// returns the mount points with their binds into the container.
-  async fn mount(dir: &Path, mounts_dir: &Path, mounts: &[HostMount], uid: u32, gid: u32) -> Result<Vec<(PathBuf, String)>, Error> {
+  async fn mount(
+    dir: &Path,
+    mounts_dir: &Path,
+    mounts: &[HostMount],
+    user: &needy_config::profile::User,
+  ) -> Result<Vec<(PathBuf, String)>, Error> {
     if mounts.is_empty() {
       return Ok(Vec::new());
     }
@@ -391,7 +403,14 @@ impl LinuxContainer {
           lazy: m.lazy,
           hybrid_tmp: m.hybrid_tmp,
         };
-        if let Err(source) = crate::fs::mount_workspace(&client, &mount, uid, gid).await {
+        if let Err(source) = crate::fs::mount_workspace(&client, &mount, &m.target, user.uid, user.gid).await {
+          if m.lazy
+            && m.target != user.home()
+            && source.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+          {
+            tracing::debug!("optional host_fs root {} is absent: {source:#}", m.source);
+            continue;
+          }
           let mut points: Vec<PathBuf> = made.into_iter().map(|(point, _)| point).collect();
           for made in &points {
             if let Err(e) = detach(made) {
@@ -413,7 +432,7 @@ impl LinuxContainer {
     }
     #[cfg(not(target_os = "linux"))]
     {
-      let _ = (dir, mounts_dir, uid, gid);
+      let _ = (dir, mounts_dir, user);
       Err(Error::Unsupported("a container actor's workspace mounts need Linux (sshfs on the daemon's machine)".into()))
     }
   }
@@ -589,7 +608,7 @@ impl Driver for LinuxContainer {
         .map_err(engine_error)?
     };
     binds.extend(accounts);
-    let mounts = Self::mount(start.dir, start.mounts_dir, start.mounts, user.uid, user.gid).await?;
+    let mounts = Self::mount(start.dir, start.mounts_dir, start.mounts, user).await?;
     binds.extend(mounts.iter().map(|(_, bind)| bind.clone()));
     let launch = self.launch(start, binds);
     let points: Vec<PathBuf> = mounts.into_iter().map(|(point, _)| point).collect();

@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use needy_api_client::proto::v1::FsMount;
-use needy_config::profile::{FileMode, HostFsCwdMode, HostFsTmpMode, Side as FileSide, is_protected_actor_root};
+use needy_config::profile::{FileMode, HostFsCwdMode, HostFsHomeMode, HostFsTmpMode, Side as FileSide, is_protected_actor_root};
 use needy_core_actor::driver::HostMount;
 
 use crate::pool::Instance;
@@ -105,7 +105,8 @@ pub(crate) fn mounts(run: &Run) -> Vec<HostMount> {
   let mut push_mount = |target: String, source: String, hybrid_tmp: bool| {
     let target = trim_root(&target);
     let source = trim_root(&source);
-    if target == actor_home || is_protected_actor_root(&target) {
+    let inherited_home = host_fs.home == HostFsHomeMode::Inherit && target == actor_home;
+    if (target == actor_home || is_protected_actor_root(&target)) && !inherited_home {
       return;
     }
     if explicit.contains(&target) || !seen.insert(target.clone()) {
@@ -163,6 +164,10 @@ pub(crate) fn mounts(run: &Run) -> Vec<HostMount> {
     }
   }
 
+  if host_fs.home == HostFsHomeMode::Inherit && !instance.home.is_empty() {
+    push_mount(actor_home.clone(), instance.home.clone(), false);
+  }
+
   out
 }
 
@@ -196,24 +201,37 @@ pub(crate) fn identity_cwd(run: &Run) -> Option<String> {
 /// Returns `(exclude, read_only)` patterns to inject into `mount` when `mount`
 /// belongs to `run.profile.host_fs`. Explicit `files:` mounts (such as an
 /// isolated `actor:/home/agent/.claude/` config mount) are unaffected.
-pub(crate) fn mount_policy(run: &Run, mount: &FsMount) -> Option<(Vec<String>, Vec<String>)> {
+pub(crate) fn mount_policy(daemon: &crate::Daemon, run: &Run, mount: &FsMount) -> Option<(bool, Vec<String>, Vec<String>)> {
   let host_fs = run.profile.host_fs.as_ref()?;
   if mount.executor != host_fs.executor_name() {
     return None;
   }
   let target = trim_root(&mount.target);
-  if explicit_mount_targets(run).contains(&target) {
+  let instance = run.executor(host_fs.executor_name())?;
+  let workspace = run.profile.actor.workspace.as_ref().is_some_and(|workspace| {
+    workspace.path == target
+      && matches!(
+        &workspace.from,
+        Some(FileSide::Executor { name, path }) if name == &mount.executor && instance.expand_home(path) == mount.source
+      )
+  });
+  if explicit_mount_targets(run).contains(&target) && !workspace {
     return None;
   }
   let source = trim_root(&mount.source);
   let projected = mounts(run);
-  if !projected.iter().any(|m| m.target == target || m.source == source) {
+  if !workspace && !projected.iter().any(|m| m.target == target && m.source == source) {
     return None;
   }
-  let instance = run.executor(host_fs.executor_name())?;
-  let excludes = expand_list(&instance, &host_fs.effective_excludes());
+  let mut excludes = expand_list(&instance, &host_fs.effective_excludes());
+  if instance.handle.driver == "native" || instance.on_runner().is_some_and(|name| daemon.is_local(name)) {
+    // A broad inherited home can contain the control host's FUSE mount
+    // points. Hiding that implementation directory prevents a tree walk
+    // from entering its own mount recursively (see Run::run_mounts_dir).
+    excludes.push(daemon.config.runtime_dir.join("mounts").display().to_string());
+  }
   let read_only = expand_list(&instance, &host_fs.read_only);
-  Some((excludes, read_only))
+  Some((host_fs.writable, excludes, read_only))
 }
 
 /// True when `path` lies inside one of `run`'s `host_fs` projected roots on

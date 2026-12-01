@@ -35,7 +35,7 @@ pub(super) use stubs::STUB_DIR;
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use needy_api_proto::v1::{GetConfigRequest, GetConfigResponse, ReportExitRequest, UpperLayer};
 
 /// Resolved session settings from `GetConfigResponse.session`. An unset
@@ -169,7 +169,10 @@ async fn boot(container: bool) -> Result<()> {
   // Stack layer disks (or a writable overlay over the base alone when the
   // session keeps its upper layer) before setting up home, account, and
   // identity so they apply to the new root.
-  let stacked = if !container && (!config.layers.is_empty() || session.keep_upper) {
+  // Identity-path mounts need mount points such as /Users or /srv/project,
+  // which a bare read-only base may not contain. Reuse the disposable upper
+  // layer even without image layers so creating those paths never changes it.
+  let stacked = if !container && (!config.layers.is_empty() || session.keep_upper || !config.mounts.is_empty()) {
     Some(layers::stack(&config.layers)?)
   } else {
     None
@@ -215,12 +218,15 @@ async fn boot(container: bool) -> Result<()> {
       lazy: m.lazy,
       hybrid_tmp: m.hybrid_tmp,
     };
-    if let Err(e) = crate::fs::mount_workspace(&client, &mount, user.uid, user.gid).await {
-      if m.lazy {
-        tracing::debug!("skipping optional host_fs mount {}: {e:#}", m.target);
-      } else {
-        tracing::warn!("mount {}: {e:#}", m.target);
+    if let Err(e) = crate::fs::mount_workspace(&client, &mount, &m.target, user.uid, user.gid).await {
+      if m.lazy
+        && m.target != home
+        && e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+      {
+        tracing::debug!("optional host_fs root {} is absent: {e:#}", m.source);
+        continue;
       }
+      return Err(e).with_context(|| format!("cannot mount required actor path {}", m.target));
     }
   }
   let gateway = if container {

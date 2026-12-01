@@ -39,13 +39,14 @@ async fn a_run_without_a_workspace_works_live_in_the_folder_it_was_created_in() 
   let created = Runs::create(&started.daemon, from_here(NATIVE, started.dir.path(), &folder)).await.unwrap();
 
   let config = Guest::config(&started.daemon, &created.id).await.unwrap();
-  assert_eq!(config.cwd, "/home/agent/workspace");
-  let mounts: Vec<_> = config.mounts.iter().map(|m| (m.target.as_str(), m.source.as_str(), m.writable)).collect();
-  assert_eq!(mounts, [("/home/agent/workspace", folder.to_str().unwrap(), true)]);
+  assert_eq!(config.cwd, folder.display().to_string());
+  let mount = config.mounts.iter().find(|m| m.target == folder.to_str().unwrap()).unwrap();
+  assert_eq!(mount.source, folder.display().to_string());
+  assert!(mount.writable);
   // Routed commands run on the same files, through the derived path map.
   let ctx = ExecContext {
-    argv: vec!["python3".into(), "/home/agent/workspace/a.py".into()],
-    cwd: "/home/agent/workspace/sub".into(),
+    argv: vec!["python3".into(), folder.join("a.py").display().to_string()],
+    cwd: folder.join("sub").display().to_string(),
     ..ExecContext::default()
   };
   let route = Runs::decide(&started.daemon, &created.id, ctx).await.unwrap();
@@ -59,10 +60,133 @@ async fn a_run_without_a_workspace_works_live_in_the_folder_it_was_created_in() 
   assert_eq!(route.cwd, folder.join("sub").display().to_string());
   // The run names its workspace.
   let workspace = created.workspace.expect("the run names its workspace");
-  assert_eq!(workspace.path, "/home/agent/workspace");
+  assert_eq!(workspace.path, folder.display().to_string());
   assert_eq!(workspace.executor, "here");
   assert_eq!(workspace.source, folder.display().to_string());
   assert!(workspace.writable);
+}
+
+// ROOT CAUSE:
+//
+// Native projects all appeared at ~/workspace, so programs using their cwd
+// as project identity mixed otherwise unrelated projects. Only the one
+// workspace was visible; the actor's fresh home also hid user configuration.
+#[tokio::test]
+async fn an_implicit_native_workspace_keeps_its_project_path_and_inherits_home() {
+  let started = testing::daemon().await;
+  let folder = started.dir.path().join("project");
+  std::fs::create_dir(&folder).unwrap();
+
+  let created = Runs::create(&started.daemon, from_here(NATIVE, started.dir.path(), &folder)).await.unwrap();
+  let config = Guest::config(&started.daemon, &created.id).await.unwrap();
+
+  assert_eq!(config.cwd, folder.display().to_string());
+  let home = config.mounts.iter().find(|mount| mount.target == "/home/agent").expect("the source home is visible at the actor's home");
+  assert_eq!(home.source, needy_core_executor::driver::home());
+  assert!(home.writable);
+  let workspace = created.workspace.unwrap();
+  assert_eq!(workspace.path, folder.display().to_string());
+  assert_eq!(workspace.source, folder.display().to_string());
+  let route = Runs::decide(
+    &started.daemon,
+    &created.id,
+    ExecContext {
+      argv: vec![
+        "python3".into(),
+        "/home/agent/.config/tool/settings.py".into(),
+      ],
+      cwd: folder.display().to_string(),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    route.argv[1],
+    std::path::PathBuf::from(needy_core_executor::driver::home()).join(".config/tool/settings.py").display().to_string()
+  );
+}
+
+#[tokio::test]
+async fn an_implicit_workspace_preserves_an_explicit_home_path_map() {
+  let started = testing::daemon().await;
+  let folder = started.dir.path().join("project");
+  std::fs::create_dir(&folder).unwrap();
+  let profile = NATIVE.replace("here: { driver: native }", "here: { driver: native, path_map: { '~': /srv/custom-home } }");
+  let created = Runs::create(&started.daemon, from_here(&profile, started.dir.path(), &folder)).await.unwrap();
+  let config = Guest::config(&started.daemon, &created.id).await.unwrap();
+  assert!(!config.mounts.iter().any(|m| m.target == "/home/agent"));
+  let route = Runs::decide(
+    &started.daemon,
+    &created.id,
+    ExecContext {
+      argv: vec!["python3".into(), "/home/agent/settings.py".into()],
+      cwd: folder.display().to_string(),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(route.argv[1], "/srv/custom-home/settings.py");
+}
+
+#[tokio::test]
+async fn an_implicit_workspaces_identity_and_home_survive_control_restart() {
+  let started = testing::daemon().await;
+  let folder = started.dir.path().join("project");
+  std::fs::create_dir(&folder).unwrap();
+  let created = Runs::create(&started.daemon, from_here(NATIVE, started.dir.path(), &folder)).await.unwrap();
+  let before = Guest::config(&started.daemon, &created.id).await.unwrap();
+  let started = testing::restart(started).await;
+  let after = Guest::config(&started.daemon, &created.id).await.unwrap();
+  assert_eq!(after.cwd, before.cwd);
+  let home = after.mounts.iter().find(|m| m.target == "/home/agent").expect("inherited home survives recovery");
+  assert_eq!(home.source, needy_core_executor::driver::home());
+  assert_eq!(Runs::get(&started.daemon, &created.id).await.unwrap().workspace.unwrap().path, folder.display().to_string());
+}
+
+#[test]
+fn a_native_workspace_cannot_replace_actor_system_subdirectories() {
+  let source = needy_config::Source::text(NATIVE, "/base");
+  for folder in ["/usr/local/project", "/etc/tool"] {
+    let mut profile = needy_config::profile::load(&source).unwrap();
+    super::default(&mut profile, folder, true, &source).unwrap();
+    assert_eq!(profile.actor.workspace.unwrap().path, "/home/agent/workspace");
+  }
+  let mut profile = needy_config::profile::load(&source).unwrap();
+  super::default(&mut profile, "/usr-project", true, &source).unwrap();
+  assert_eq!(profile.actor.workspace.unwrap().path, "/usr-project");
+}
+
+#[test]
+fn a_native_workspace_at_the_actor_home_does_not_conflict_with_its_home_map() {
+  let source = needy_config::Source::text(NATIVE, "/base");
+  let mut profile = needy_config::profile::load(&source).unwrap();
+  super::default(&mut profile, "/home/agent", true, &source).unwrap();
+  assert_eq!(profile.actor.workspace.unwrap().path, "/home/agent");
+}
+
+#[test]
+fn a_windows_source_directory_keeps_its_existing_actor_workspace_namespace() {
+  let source =
+    needy_config::Source::text(NATIVE.replace("here: { driver: native }", "here: { driver: native, runner: { client: true } }"), "/base");
+  let mut profile = needy_config::profile::load(&source).unwrap();
+  super::default(&mut profile, r"C:\Users\user\project", false, &source).unwrap();
+  assert_eq!(profile.actor.workspace.unwrap().path, "/home/agent/workspace");
+  assert!(profile.host_fs.is_none(), "Windows drives need a separate actor path namespace before automatic identity projection");
+}
+
+#[tokio::test]
+async fn existing_copy_in_keeps_a_private_home_instead_of_overwriting_source_configuration() {
+  let started = testing::daemon().await;
+  let store = started.dir.path().join("settings");
+  std::fs::create_dir(&store).unwrap();
+  let profile =
+    format!("{NATIVE}files:\n  settings:\n    mode: copy-in\n    from: host:{}\n    to: actor:~/.config/tool\n", store.display());
+  let created = Runs::create(&started.daemon, from_here(&profile, started.dir.path(), started.dir.path())).await.unwrap();
+  let config = Guest::config(&started.daemon, &created.id).await.unwrap();
+  assert!(!config.mounts.iter().any(|m| m.target == "/home/agent"));
+  assert!(config.copy_in.iter().any(|m| m.path == "/home/agent/.config/tool"));
 }
 
 #[tokio::test]
@@ -213,8 +337,9 @@ async fn a_client_executor_reaches_the_folder_from_another_machine() {
   let created = Runs::create(daemon, request).await.unwrap();
 
   let config = Guest::config(daemon, &created.id).await.unwrap();
-  let mounts: Vec<_> = config.mounts.iter().map(|m| (m.target.as_str(), m.source.as_str())).collect();
-  assert_eq!(mounts, [("/home/agent/workspace", folder.to_str().unwrap())]);
+  assert_eq!(config.cwd, folder.display().to_string());
+  assert!(config.mounts.iter().any(|m| m.target == folder.to_str().unwrap() && m.source == folder.to_str().unwrap()));
+  assert!(config.mounts.iter().any(|m| m.target == "/home/agent" && m.source == needy_core_executor::driver::home()));
   Runs::stop(daemon, &created.id, needy_core::types::Principal::Operator, needy_api_server::control::StopMode::Now).await.unwrap();
 }
 

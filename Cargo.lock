@@ -5675,6 +5675,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "shell-words",
+ "tempfile",
  "tokio",
  "vt100 0.18.1",
  "vte",
