@@ -1,7 +1,10 @@
 //! Opt-in identity-path projection of an executor's filesystem into the actor
 //! (`host_fs:`), with layered exclusions and read-only subtrees.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use super::Profile;
+use crate::{Error, Kind, Source};
 
 /// Linux actor system roots that `host_fs.roots` must never shadow, so the
 /// actor OS, kernel interfaces, and Needy's own runtime remain intact.
@@ -38,7 +41,7 @@ pub const MINIMAL_EXCLUDES: &[&str] = &["~/Library/Keychains"];
 
 /// Opt-in projection of an executor's filesystem into the actor at identical
 /// paths.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFs {
   /// Executor name (`local`) or `executor:<name>` (`executor:local`) whose
@@ -57,6 +60,10 @@ pub struct HostFs {
   /// `workspace` keeps `actor.workspace.path`).
   #[serde(default)]
   pub cwd: HostFsCwdMode,
+  /// Whether the executor's home also appears at the actor user's home.
+  /// Existing explicit projections keep a private actor home by default.
+  #[serde(default)]
+  pub home: HostFsHomeMode,
   /// Explicit executor root directories to project; empty auto-selects
   /// non-OS roots for the executor's platform.
   #[serde(default)]
@@ -99,7 +106,7 @@ impl HostFs {
 }
 
 /// How executor paths are projected into the actor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostFsMode {
   /// Mount non-OS executor roots at identical paths inside the actor.
@@ -108,7 +115,7 @@ pub enum HostFsMode {
 }
 
 /// How `/tmp` and macOS `/private/tmp` are projected into the actor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostFsTmpMode {
   /// Ordinary files under `/tmp` and `/private/tmp` go to the executor's
@@ -122,7 +129,7 @@ pub enum HostFsTmpMode {
 }
 
 /// How the driving program's working directory is chosen under `host_fs`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostFsCwdMode {
   /// Use the executor's real workspace path (e.g. `/Users/<user>/repo`).
@@ -132,8 +139,78 @@ pub enum HostFsCwdMode {
   Workspace,
 }
 
+/// Where programs that look up configuration through `$HOME` read it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostFsHomeMode {
+  /// Keep the actor's private home; explicit file mappings provide its data.
+  #[default]
+  Actor,
+  /// Present the source account's home, with explicit mounts and sync copies
+  /// overlaying their targets inside it.
+  Inherit,
+}
+
+/// Derives the home path map alongside an inherited home mount. The source
+/// account's `~` is expanded only after the executor has been acquired.
+pub(super) fn derive(profile: &mut Profile, source: &Source) -> Result<(), Error> {
+  let Some(fs) = &profile.host_fs else {
+    return Ok(());
+  };
+  if fs.home != HostFsHomeMode::Inherit {
+    return Ok(());
+  }
+  let Some(executor) = profile.executors.get_mut(fs.executor_name()) else {
+    return Ok(()); // `validate` reports an unknown executor.
+  };
+  let home = profile.user.home();
+  if profile.files.mappings.values().any(|mapping| {
+    mapping.mode == super::FileMode::CopyIn
+      && matches!(&mapping.to, super::Side::Actor(path) if std::path::Path::new(path).starts_with(&home))
+  }) {
+    return Err(Error::Invalid {
+      kind: Kind::Profile, origin: source.to_string(), path: "host_fs.home".into(),
+      message: "home: inherit conflicts with copy-in into the actor's home, which would overwrite source configuration; use home: actor or an explicit mount".into(),
+    });
+  }
+  if let Some(written) = executor.path_map.get(&home)
+    && written != "~"
+    && !(written == &home && profile.actor.workspace.as_ref().is_some_and(|w| w.path == home))
+  {
+    return Err(Error::Invalid {
+      kind: Kind::Profile,
+      origin: source.to_string(),
+      path: format!("executors.{}.path_map", fs.executor_name()),
+      message: format!(
+        "maps {home} to {written}, but host_fs.home: inherit maps it to the source account's home; remove the conflicting entry"
+      ),
+    });
+  }
+  executor.path_map.entry(home.clone()).or_insert_with(|| "~".into());
+  // A declared file mount overlays the inherited home. Routed operands use
+  // that same source rather than the broader home prefix underneath it.
+  for (name, mapping) in &profile.files.mappings {
+    if mapping.mode != super::FileMode::Mount || (!profile.run_files.is_empty() && !profile.run_files.contains(name)) {
+      continue;
+    }
+    if let (super::Side::Executor { name, path }, super::Side::Actor(target)) = (&mapping.from, &mapping.to)
+      && name == fs.executor_name()
+      && std::path::Path::new(target).starts_with(&home)
+    {
+      executor.path_map.entry(target.clone()).or_insert_with(|| path.clone());
+    }
+  }
+  Ok(())
+}
+
+/// Sets a run's implicit local projection and derives its home path map.
+pub fn set(profile: &mut Profile, fs: HostFs, source: &Source) -> Result<(), Error> {
+  profile.host_fs = Some(fs);
+  derive(profile, source)
+}
+
 /// Built-in sensitive and conflict-isolation exclusion presets.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExcludePreset {
   /// Exclude credentials (`~/.ssh`, Keychains, `~/.aws`, `~/.gnupg`, `~/.kube`),
@@ -152,7 +229,13 @@ pub enum ExcludePreset {
 pub fn is_protected_actor_root(path: &str) -> bool {
   let trimmed = path.trim().trim_end_matches('/');
   let norm = if trimmed.is_empty() { "/" } else { trimmed };
-  PROTECTED_ACTOR_ROOTS.contains(&norm)
+  PROTECTED_ACTOR_ROOTS.iter().any(|root| {
+    if *root == "/" {
+      norm == "/"
+    } else {
+      std::path::Path::new(norm).starts_with(root)
+    }
+  })
 }
 
 #[cfg(test)]

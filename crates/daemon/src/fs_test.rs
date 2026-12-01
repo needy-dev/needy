@@ -1277,6 +1277,69 @@ files:
   started.daemon.shutdown().await;
 }
 
+// A derived workspace is part of the inherited view, not an explicit
+// exception to its read-only policy.
+#[tokio::test]
+async fn an_implicit_workspace_cannot_bypass_host_fs_read_only_rules() {
+  use futures_util::StreamExt as _;
+  use needy_api_server::control::{Caller, Fs, Guest, Runs};
+  use tokio_stream::wrappers::ReceiverStream;
+
+  let started = testing::daemon().await;
+  let root = tempfile::tempdir().unwrap();
+  let project = root.path().join("project");
+  std::fs::create_dir(&project).unwrap();
+  let profile = format!(
+    "actor: {{ driver: linux-firecracker }}\nexecutors:\n  here: {{ driver: native }}\nhost_fs:\n  from: here\n  roots: [{}]\n  read_only: [{}]\n",
+    root.path().display(),
+    project.display()
+  );
+  let mut request = testing::new_run(&profile, started.dir.path());
+  request.client_dir = project.display().to_string();
+  request.on_control_host = true;
+  let created = Runs::create(&started.daemon, request).await.unwrap();
+  let config = Guest::config(&started.daemon, &created.id).await.unwrap();
+  let mount = config.mounts.iter().find(|m| m.target == project.to_str().unwrap()).unwrap();
+  let (tx, incoming) = tokio::sync::mpsc::channel(8);
+  let mut rx = Fs::session(
+    &started.daemon,
+    Caller::Actor {
+      run: created.id.clone(),
+    },
+    Box::pin(ReceiverStream::new(incoming).map(Ok::<_, tonic::Status>)),
+  )
+  .await
+  .unwrap();
+  let mounted = trait_rpc(
+    &tx,
+    &mut rx,
+    1,
+    session_request::Body::Mount(FsMount {
+      executor: mount.executor.clone(),
+      source: mount.source.clone(),
+      target: mount.target.clone(),
+      writable: true,
+      ..Default::default()
+    }),
+  )
+  .await;
+  assert!(matches!(mounted, session_response::Body::Mounted(_)), "{mounted:?}");
+  let result = trait_rpc(
+    &tx,
+    &mut rx,
+    2,
+    session_request::Body::CreateAndWrite(FsCreateAndWrite {
+      parent: ROOT_INO,
+      name: "forbidden.txt".into(),
+      mode: 0o600,
+      data: b"blocked".to_vec(),
+    }),
+  )
+  .await;
+  assert!(matches!(result, session_response::Body::Error(ref e) if e.errno == errno::EROFS), "{result:?}");
+  assert!(!project.join("forbidden.txt").exists());
+}
+
 #[tokio::test]
 async fn host_fs_daemon_injects_policy_on_projected_mount_not_explicit_files() {
   use futures_util::StreamExt as _;

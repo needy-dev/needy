@@ -482,13 +482,14 @@ impl Daemon {
 
     if let Some(run) = &run
       && let Some(session_request::Body::Mount(mount)) = &mut first.body
-      && let Some((exclude, read_only)) = crate::host_fs::mount_policy(run, mount)
+      && let Some((writable, exclude, read_only)) = crate::host_fs::mount_policy(&self, run, mount)
     {
       // Inject daemon-enforced host_fs path policy before forwarding to any
       // local, runner, or container executor backend so the guest cannot weaken
       // exclusions or read-only rules.
       mount.exclude = exclude;
       mount.read_only = read_only;
+      mount.writable &= writable;
     }
 
     let Some(session_request::Body::Mount(ref mount)) = first.body else {

@@ -206,6 +206,25 @@ fn the_home_directory_is_a_tmpfs_the_user_owns_where_programs_may_run() {
 }
 
 #[test]
+fn inherited_home_and_tmp_binds_replace_the_private_tmpfs_at_the_same_target() {
+  let (container, _) = runtime(Fake::default(), OciRuntime::Runc);
+  let user = User::default();
+  let launch = container.launch(
+    &start(Path::new("/r"), &user, None),
+    vec![
+      "/mounts/0:/home/agent:rw".into(),
+      "/mounts/1:/tmp:rw".into(),
+    ],
+  );
+  let host = launch.body.host_config.unwrap();
+  let tmpfs = host.tmpfs.unwrap();
+  assert!(!tmpfs.contains_key("/home/agent"));
+  assert!(!tmpfs.contains_key("/tmp"));
+  assert!(tmpfs.contains_key("/run"));
+  assert_eq!(host.binds.unwrap().iter().filter(|bind| bind.contains(":/home/agent:")).count(), 1);
+}
+
+#[test]
 fn a_recipe_sets_the_hostname_and_the_memory_limit() {
   let (container, _) = runtime(Fake::default(), OciRuntime::Runc);
   let recipe = gce();

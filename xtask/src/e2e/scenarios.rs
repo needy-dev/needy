@@ -557,6 +557,7 @@ exit 0"#
         checks.eq("native workspace: n/e/s/t/f.txt on the host", Some("nested".into()), read("n/e/s/t/f.txt"));
         let uid = std::fs::metadata(host.join("a.txt")).map(|m| m.uid()).ok();
         checks.eq("native workspace: a.txt owned by the executor's user on the host", Some(env.ctx.host.euid), uid);
+        inherited_workspace(env, cell, checks)?;
       }
     }
     Workspace::Host => {
@@ -575,6 +576,42 @@ exit 0"#
       owned_by(checks, &console, "stat", &format!("{ws}/deep"), &owner);
     }
   }
+  Ok(())
+}
+
+/// The native workspace cell also exercises the implicit local context using
+/// disposable configuration and a sibling project, never real user settings.
+fn inherited_workspace(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
+  let mut settings = tempfile::NamedTempFile::new_in(needy_core_executor::driver::home())?;
+  settings.write_all(b"settings-seed")?;
+  let name = settings.path().file_name().context("temporary settings name")?.to_str().context("UTF-8 settings name")?;
+  let peer = tempfile::tempdir_in(env.dir.parent().context("cell parent")?)?;
+  let peer = peer.path().canonicalize()?;
+  std::fs::write(peer.join("project.txt"), "peer-project")?;
+  let script = format!(
+    "echo \"E2E identity-pwd=$(pwd)\"\necho \"E2E inherited-settings=$(cat \"$HOME/{name}\")\"\nprintf settings-updated > \"$HOME/{name}\"\necho \"E2E peer-project=$(cat {peer}/project.txt)\"\nprintf actor-update > {peer}/actor.txt\npython3 -c 'import sys; print(\"E2E routed-settings=\"+open(sys.argv[1]).read())' \"$HOME/{name}\"\necho \"E2E routed-settings-rc=$?\"\nexit 0",
+    peer = shell_words::quote(peer.to_str().context("UTF-8 peer path")?),
+  );
+  let profile = json!({
+    "user": user(cell), "actor": actor(&env.ctx.host.image_names, cell, &script),
+    "executors": { X: { "driver": "native" } },
+    "commands": [{ "match": "python3 **", "to": X }],
+  });
+  let profile = env.profile(&profile)?;
+  let id = runs::create(env, &profile, &[])?;
+  let (row, console) = end_run(env, &id, End::Exit, checks, env.ctx.timeout)?;
+  check_ended(checks, End::Exit, &row, 0);
+  checks.value(&console, "identity-pwd", &env.dir.canonicalize()?.display().to_string());
+  checks.value(&console, "inherited-settings", "settings-seed");
+  checks.value(&console, "peer-project", "peer-project");
+  checks.value(&console, "routed-settings", "settings-updated");
+  checks.value(&console, "routed-settings-rc", "0");
+  checks.eq(
+    "inherited configuration writes reach the source account",
+    "settings-updated".to_string(),
+    std::fs::read_to_string(settings.path())?,
+  );
+  checks.eq("implicit context can modify a sibling project", "actor-update".to_string(), std::fs::read_to_string(peer.join("actor.txt"))?);
   Ok(())
 }
 

@@ -448,7 +448,9 @@ impl Processes for Daemon {
     // covers keeps the actor's directory.
     let unmapped_cwd = match (&run, &upstream) {
       (Some(run), Upstream::Start(spec))
-        if routing::unmapped(&relay.instance, &spec.cwd) && !crate::host_fs::covers_path(run, &relay.instance.name, &spec.cwd) =>
+        if routing::unmapped(&relay.instance, &spec.cwd)
+          && !crate::host_fs::covers_path(run, &relay.instance.name, &spec.cwd)
+          && !crate::sync::covers_path(run, &relay.instance, &spec.cwd) =>
       {
         Some(spec.cwd.clone())
       }

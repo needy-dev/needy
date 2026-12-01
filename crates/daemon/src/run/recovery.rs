@@ -23,6 +23,12 @@ use crate::{Daemon, actor, pool, store};
 #[serde(deny_unknown_fields)]
 struct Snapshot {
   version: u32,
+  /// Version 3 saves derived local context. Version 2 keeps its original
+  /// submitted-profile behavior; it has no reliable client-directory fact.
+  #[serde(default)]
+  effective_profile_yaml: Option<String>,
+  #[serde(default)]
+  sync_paths: crate::sync::Paths,
   holder: String,
   command: Vec<String>,
   tty: Option<(u32, u32)>,
@@ -215,7 +221,9 @@ impl Daemon {
   pub(crate) async fn snapshot_run(&self, run: &Run) -> Result<()> {
     let boot = run.boot();
     let snapshot = Snapshot {
-      version: 2,
+      version: 3,
+      effective_profile_yaml: Some(crate::workspace::effective(&run.profile, &run.profile_yaml)?),
+      sync_paths: needy_common::sync::lock(&run.sync_paths).clone(),
       holder: self.holder.id().into(),
       command: run.actor_command.clone(),
       tty: run.tty.map(|tty| (tty.rows, tty.cols)),
@@ -244,9 +252,11 @@ impl Daemon {
         Err(error) => return Err(error.into()),
       };
     let snapshot: Snapshot = serde_json::from_reader(file)?;
-    if snapshot.version != 2 {
-      bail!("unsupported control snapshot version");
-    }
+    let effective = match (snapshot.version, snapshot.effective_profile_yaml.as_deref()) {
+      (3, Some(profile)) => profile,
+      (2, _) => &record.profile_yaml,
+      _ => bail!("unsupported or incomplete control snapshot version {}", snapshot.version),
+    };
     let runtime = match self.holder.adopt(&record.id, &snapshot.holder).await {
       Ok(runtime) => runtime,
       Err(error) => {
@@ -254,7 +264,7 @@ impl Daemon {
         return Ok(None);
       }
     };
-    let profile = needy_config::profile::load(&needy_config::Source::text(record.profile_yaml.clone(), std::path::PathBuf::new()))?;
+    let profile = needy_config::profile::load(&needy_config::Source::text(effective, std::path::PathBuf::new()))?;
     let events = self.load_run_events(&record.id).await?;
     let next_seq = events.last().map_or(0, |event| event.seq + 1);
     let trace = self.run_trace_at(&record.id, Some(&profile.trace), next_seq);
@@ -313,6 +323,7 @@ impl Daemon {
       group: record.group.clone(),
       profile_name: record.profile_name.clone(),
       profile,
+      sync_paths: Mutex::new(snapshot.sync_paths),
       profile_yaml: record.profile_yaml.clone(),
       created_ms: record.created_ms,
       last_activity_ms: std::sync::atomic::AtomicI64::new(record.updated_ms.max(record.created_ms)),

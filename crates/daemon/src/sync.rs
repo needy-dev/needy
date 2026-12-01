@@ -16,8 +16,8 @@
 //! the same store is seeded. A seed and a per-run copy are removed once
 //! merged.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use needy_api_server::control::{ControlError, ExecSpec, GuestSession, UpperLayer};
 use needy_common::merge::{self, Choice, DriverClaim, Policy, Trees};
 use needy_common::process::Exit;
-use needy_config::profile::{ActorDriver, FileMode, OnConflict, Side, User};
+use needy_config::profile::{ActorDriver, ExcludePreset, FileMode, HostFsHomeMode, OnConflict, Side, User};
 use needy_core::event::{Event, FilesMerge, FilesMergePending, FilesSync, Store};
 use needy_core::image::Digest;
 use needy_core::types::Origin;
@@ -161,6 +161,20 @@ struct SyncMapping {
   target: String,
   filter: Vec<String>,
   on_conflict: Vec<(String, OnConflict)>,
+  inherited: bool,
+}
+
+/// Run-private file views. Native executors on this control host can reach
+/// their copies directly; other executors must not map them to source state.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Paths {
+  pub private: BTreeSet<String>,
+  pub local: BTreeMap<String, String>,
+  pub local_executors: BTreeSet<String>,
+}
+
+fn on_control_host(daemon: &Daemon, instance: &Instance) -> bool {
+  instance.handle.driver == "native" || instance.on_runner().is_some_and(|name| daemon.is_local(name))
 }
 
 /// `path` without trailing slashes, except the root.
@@ -194,6 +208,7 @@ fn mappings(daemon: &Daemon, run: &Run) -> Vec<SyncMapping> {
         target: target.clone(),
         filter: mapping.filter.clone(),
         on_conflict: mapping.on_conflict.clone(),
+        inherited: false,
       }),
       _ => None,
     })
@@ -223,15 +238,76 @@ fn mappings(daemon: &Daemon, run: &Run) -> Vec<SyncMapping> {
     if profile_claimed_paths.contains(&norm) {
       continue;
     }
+    // NOTICE: selecting the account's source does not migrate or delete the
+    // old managed store: its workspace identities may belong to other projects.
+    // See 2026-12-02-local-work-context-design.md, historical-state deferral.
+    let inherited = inherited_store(daemon, run, &feature_file.path);
     out.push(SyncMapping {
       name: feature_file.name,
-      store: daemon.config.data_dir.join("files").join(&feature_file.store),
+      inherited: inherited.is_some(),
+      store: inherited.unwrap_or_else(|| daemon.config.data_dir.join("files").join(&feature_file.store)),
       target: feature_file.path,
       filter: feature_file.filter,
       on_conflict: feature_file.on_conflict,
     });
   }
   out
+}
+
+/// A feature state directory in an inherited account remains its store;
+/// the actor still works on a per-run copy, never a shared database.
+fn inherited_store(daemon: &Daemon, run: &Run, target: &str) -> Option<PathBuf> {
+  let fs = run.profile.host_fs.as_ref()?;
+  if fs.home != HostFsHomeMode::Inherit {
+    return None;
+  }
+  // TODO(inherited-state-policy): constrained projections retain the feature's
+  // managed store. Automatically merging back into the source would bypass
+  // subtree exclusions/read-only rules. A policy-aware executor sync store is
+  // needed before constrained or remote sources can be inherited automatically;
+  // explicit files mappings remain the way to select a separate state source.
+  if !fs.writable || !fs.read_only.is_empty() || !fs.exclude.is_empty() || fs.exclude_preset == ExcludePreset::Default {
+    return None;
+  }
+  let instance = run.executor(fs.executor_name())?;
+  // TODO(client-sync): executor-backed sync stores need a transfer and merge
+  // protocol before they can be used here. Keep the existing managed store for
+  // remote/client executors; never interpret their home as a control-host path.
+  // See 2026-12-02-local-work-context-design.md, state-source boundary.
+  if !on_control_host(daemon, &instance) {
+    return None;
+  }
+  let home = run.profile.user.home();
+  let relative = Path::new(target).strip_prefix(&home).ok()?;
+  if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)) {
+    return None;
+  }
+  let source = Path::new(&instance.home).join(relative);
+  // Minimal still excludes OS keychains. A sync directory must neither be
+  // inside an excluded path nor contain it, since seeding walks the store.
+  if fs.effective_excludes().iter().any(|rule| {
+    let excluded = PathBuf::from(instance.expand_home(rule));
+    let resolved_source = resolve_existing_parent(&source);
+    let resolved_excluded = resolve_existing_parent(&excluded);
+    source.starts_with(&excluded)
+      || excluded.starts_with(&source)
+      || resolved_source.starts_with(&resolved_excluded)
+      || resolved_excluded.starts_with(&resolved_source)
+  }) {
+    return None;
+  }
+  Some(source)
+}
+
+/// Compare store roots through existing symlink parents even when the final
+/// directory is about to be created, so an alias cannot inherit excluded data.
+fn resolve_existing_parent(path: &Path) -> PathBuf {
+  for parent in path.ancestors() {
+    if let Ok(resolved) = parent.canonicalize() {
+      return resolved.join(path.strip_prefix(parent).expect("ancestor prefix"));
+    }
+  }
+  path.to_path_buf()
 }
 
 fn runs_dir(daemon: &Daemon) -> PathBuf {
@@ -292,7 +368,7 @@ pub fn check(daemon: &Daemon, run: &Run) -> Result<()> {
   for mapping in mappings(daemon, run) {
     let name = &mapping.name;
     let store = &mapping.store;
-    if store.starts_with(&daemon.config.data_dir) {
+    if mapping.inherited || store.starts_with(&daemon.config.data_dir) {
       needy_api_server::create_private_dir(store).with_context(|| format!("sync {name}: create the store {}", store.display()))?;
     }
     if !store.is_dir() {
@@ -310,6 +386,9 @@ pub fn check(daemon: &Daemon, run: &Run) -> Result<()> {
 /// then copies the store, through the mapping's filter, into the run's seed
 /// and per-run copy, under the store's lock.
 pub async fn seed(daemon: &Daemon, run: &Run) -> Result<()> {
+  // Executors have now been acquired, so inherited local stores can be
+  // resolved and created. The earlier check also covers image-only stores.
+  check(daemon, run)?;
   for mapping in mappings(daemon, run) {
     let name = &mapping.name;
     let store = &mapping.store;
@@ -356,6 +435,18 @@ pub async fn seed(daemon: &Daemon, run: &Run) -> Result<()> {
       },
       entries: entries as u64,
     }));
+    let copy = copy_dir(daemon, &run.id, name).display().to_string();
+    let mut paths = needy_common::sync::lock(&run.sync_paths);
+    paths
+      .local_executors
+      .extend(run.executors().values().filter(|instance| on_control_host(daemon, instance)).map(|instance| instance.name.clone()));
+    paths.private.insert(mapping.target.clone());
+    paths.local.insert(mapping.target.clone(), copy.clone());
+    if mapping.inherited {
+      let alias = mapping.store.display().to_string();
+      paths.private.insert(alias.clone());
+      paths.local.insert(alias, copy);
+    }
   }
   Ok(())
 }
@@ -365,19 +456,36 @@ pub async fn seed(daemon: &Daemon, run: &Run) -> Result<()> {
 pub fn mounts(daemon: &Daemon, run: &Run) -> Vec<HostMount> {
   mappings(daemon, run)
     .into_iter()
-    .filter_map(|mapping| {
+    .flat_map(|mapping| {
       let copy = copy_dir(daemon, &run.id, &mapping.name);
-      copy.is_dir().then(|| HostMount {
-        target: mapping.target,
+      let mut mounts = Vec::new();
+      if !copy.is_dir() {
+        return mounts;
+      }
+      let mount = HostMount {
+        target: mapping.target.clone(),
         executor: EXECUTOR.into(),
         source: copy.display().to_string(),
         writable: true,
         sftp_command: daemon.local.handle.sftp.clone(),
         lazy: false,
         hybrid_tmp: false,
-      })
+      };
+      mounts.push(mount.clone());
+      if mapping.inherited && mapping.store.to_str() != Some(mapping.target.as_str()) {
+        mounts.push(HostMount {
+          target: mapping.store.display().to_string(),
+          ..mount
+        });
+      }
+      mounts
     })
     .collect()
+}
+
+pub(crate) fn covers_path(run: &Run, instance: &Instance, path: &str) -> bool {
+  let paths = needy_common::sync::lock(&run.sync_paths);
+  paths.local_executors.contains(&instance.name) && paths.local.values().any(|root| Path::new(path).starts_with(root))
 }
 
 /// The instance an exec of `run` that names [`EXECUTOR`] runs on: this

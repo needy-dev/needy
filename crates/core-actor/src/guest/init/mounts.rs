@@ -66,6 +66,14 @@ pub(super) fn chown_home_ancestors(home: &str, uid: u32, gid: u32) {
   use std::os::unix::fs::MetadataExt as _;
 
   let root = std::path::Path::new(home);
+  match nix::sys::statfs::statfs(root) {
+    Ok(fs) if fs.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC => {}
+    Ok(_) => return, // An inherited/bound home belongs to its source account.
+    Err(error) => {
+      tracing::warn!("cannot inspect home filesystem {home}: {error}");
+      return;
+    }
+  }
   let Ok(home_meta) = std::fs::symlink_metadata(root) else {
     return;
   };

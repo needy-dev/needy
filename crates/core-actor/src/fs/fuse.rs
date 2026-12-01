@@ -1685,9 +1685,11 @@ fn build_mount_options(config: &MountConfig, allow_other: bool, kind: FsFileType
     .gid(config.gid)
     .read_only(!config.writable)
     // NOTICE: fuse3's default empty check calls read_dir even for a regular
-    // file, failing with ENOTDIR before mount(2). Skip it for file targets.
+    // file, failing with ENOTDIR before mount(2). Declared directory overlays
+    // likewise cover populated homes and sync targets without changing their
+    // underlying contents, so neither kind requires an empty target.
     // Source: https://docs.rs/fuse3/0.10.0/src/fuse3/raw/session.rs.html
-    .nonempty(kind == FsFileType::Regular)
+    .nonempty(true)
     // NOTICE: fuse3 0.10 formats this integer as decimal text, while Linux
     // parses rootmode as octal. Pass octal digits, not libc::S_IFREG.
     // Source: https://docs.rs/fuse3/0.10.0/src/fuse3/mount_options.rs.html
@@ -1708,14 +1710,15 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mut config: MountConfig) -> R
     .mount(FsMount {
       executor: config.executor.clone(),
       source: config.source.clone(),
-      target: config.target.clone(),
+      target: config.actor_target.clone(),
       writable: config.writable,
       lock_mode: config.lock_mode.into(),
       exclude: Vec::new(),
       read_only: Vec::new(),
     })
     .await
-    .map_err(|errno| anyhow::anyhow!("FsMount failed with errno {errno}"))?;
+    .map_err(std::io::Error::from_raw_os_error)
+    .context("FsMount failed")?;
 
   let root = mounted.root.as_ref().context("FsMount did not return root attributes")?;
   let kind = FsFileType::try_from(root.kind).context("FsMount returned an unknown root type")?;

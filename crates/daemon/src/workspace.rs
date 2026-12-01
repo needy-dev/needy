@@ -7,7 +7,10 @@
 use anyhow::{Result, bail};
 use needy_api_server::control::RunWorkspace;
 use needy_config::Source;
-use needy_config::profile::{ExecutorDriver, Profile, RunnerSelector, Side, Workspace};
+use needy_config::profile::{
+  ExcludePreset, ExecutorDriver, HostFs, HostFsCwdMode, HostFsHomeMode, HostFsMode, HostFsTmpMode, Profile, RunnerSelector, Side, Workspace,
+  is_protected_actor_root,
+};
 
 /// Where the default workspace appears in the actor.
 const PATH: &str = "~/workspace";
@@ -79,13 +82,52 @@ pub(crate) fn default(profile: &mut Profile, folder: &str, on_control_host: bool
       PATH.to_string()
     }
   };
+  // TODO(host-fs-windows): identity projection needs an actor namespace for
+  // Windows drive paths. Preserve the existing workspace-only view until that
+  // contract is defined; a drive path cannot be a Linux mount target.
+  if executor.driver == ExecutorDriver::Native && on_executor.starts_with('/') && profile.host_fs.is_none() {
+    let home = profile.user.home();
+    let explicit_home = executor.path_map.contains_key(&home)
+      || profile.files.mappings.values().any(|mapping| matches!(&mapping.to, Side::Actor(path)
+        if path.trim_end_matches('/') == home || (mapping.mode == needy_config::profile::FileMode::CopyIn && std::path::Path::new(path).starts_with(&home))));
+    // Local implicit workspaces preserve the source filesystem and account
+    // configuration. Written workspaces and host_fs policies remain explicit.
+    // Source: docs/ai/references/architecture/2026-12-02-local-work-context-design.md
+    needy_config::profile::set_host_fs(
+      profile,
+      HostFs {
+        from: name.clone(),
+        mode: HostFsMode::Identity,
+        writable: true,
+        tmp: HostFsTmpMode::Hybrid,
+        cwd: HostFsCwdMode::Identity,
+        home: if explicit_home {
+          HostFsHomeMode::Actor
+        } else {
+          HostFsHomeMode::Inherit
+        },
+        roots: Vec::new(),
+        read_only: Vec::new(),
+        exclude_preset: ExcludePreset::Minimal,
+        exclude: Vec::new(),
+      },
+      source,
+    )?;
+  }
+  let identity = profile.host_fs.as_ref().is_some_and(|fs| fs.executor_name() == name && fs.cwd == HostFsCwdMode::Identity);
+  let path = if identity && on_executor.starts_with('/') && !is_protected_actor_root(&on_executor) {
+    on_executor.clone()
+  } else {
+    PATH.into()
+  };
+  let writable = profile.host_fs.as_ref().is_none_or(|fs| fs.executor_name() != name || fs.writable);
   let workspace = Workspace {
-    path: PATH.into(),
+    path,
     from: Some(Side::Executor {
       name,
       path: on_executor,
     }),
-    writable: true,
+    writable,
   };
   needy_config::profile::set_workspace(profile, workspace, source)
     .map_err(|error| anyhow::anyhow!("cannot make the folder `needy run create` runs in ({folder}) the workspace: {error}"))
@@ -110,6 +152,29 @@ pub(crate) fn describe(profile: &Profile) -> Option<RunWorkspace> {
     source,
     writable: workspace.writable,
   })
+}
+
+/// The effective filesystem context in a protected control snapshot. Loading
+/// it reproduces creation-time defaults without guessing the original client's
+/// directory or account after a restart; the submitted profile stays intact.
+pub(crate) fn effective(profile: &Profile, submitted: &str) -> Result<String> {
+  let mut document: serde_yaml::Value = serde_yaml::from_str(submitted)?;
+  if let Some(workspace) = &profile.actor.workspace {
+    document["actor"]["workspace"] = serde_yaml::to_value(serde_json::json!({
+      "path": workspace.path,
+      "from": workspace.from.as_ref().map(ToString::to_string),
+      "writable": workspace.writable,
+    }))?;
+  }
+  if let Some(fs) = &profile.host_fs {
+    document["host_fs"] = serde_yaml::to_value(fs)?;
+  }
+  for (name, executor) in &profile.executors {
+    if let Some(workspace) = &executor.workspace {
+      document["executors"][name]["workspace"] = workspace.clone().into();
+    }
+  }
+  Ok(serde_yaml::to_string(&document)?)
 }
 
 /// Warns, and says so, when `mounts`, where run `id`'s actor mounts

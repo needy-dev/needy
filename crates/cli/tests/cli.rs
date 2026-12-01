@@ -341,8 +341,7 @@ fn run_create_on_the_control_host_works_in_its_folder_and_names_it() {
   // `/private/var` on macOS).
   let folder = folder.canonicalize().unwrap();
   assert!(
-    stderr(&output)
-      .contains(&format!("workspace /home/agent/workspace: live from {} on the control host (executor here)", folder.display())),
+    stderr(&output).contains(&format!("workspace {}: live from {} on the control host (executor here)", folder.display(), folder.display())),
     "{}",
     stderr(&output)
   );

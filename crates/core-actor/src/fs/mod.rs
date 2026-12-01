@@ -91,6 +91,9 @@ pub(crate) fn is_unimplemented(err: &anyhow::Error) -> bool {
 pub struct MountConfig {
   /// Mount target path on this machine.
   pub target: String,
+  /// Actor path carried on the wire, independent of a container host's
+  /// local FUSE mount point, for policy and file-domain faults.
+  pub actor_target: String,
   /// Executor name in the run's profile.
   pub executor: String,
   /// Directory or regular file path on the executor.
@@ -125,8 +128,10 @@ impl MountConfig {
   /// Creates a `MountConfig` with default 15-second attribute/entry TTLs and
   /// local kernel VFS locking.
   pub fn new(target: impl Into<String>, executor: impl Into<String>, source: impl Into<String>, writable: bool, uid: u32, gid: u32) -> Self {
+    let target = target.into();
     Self {
-      target: target.into(),
+      actor_target: target.clone(),
+      target,
       executor: executor.into(),
       source: source.into(),
       writable,
@@ -181,7 +186,7 @@ pub async fn mount(client: &needy_api_client::Client, config: MountConfig) -> an
   let mount_req = needy_api_proto::v1::FsMount {
     executor: config.executor.clone(),
     source: config.source.clone(),
-    target: config.target.clone(),
+    target: config.actor_target.clone(),
     writable: config.writable,
     lock_mode: config.lock_mode.into(),
     exclude: Vec::new(),
@@ -215,14 +220,22 @@ pub async fn mount(_client: &needy_api_client::Client, config: MountConfig) -> a
 /// is unset (or not explicitly `"fuse3"`) and the server returns
 /// `UNIMPLEMENTED`, this falls back to `sshfs` automatically.
 #[cfg(target_os = "linux")]
-pub async fn mount_workspace(client: &needy_api_client::Client, m: &crate::sshfs::Mount, uid: u32, gid: u32) -> anyhow::Result<()> {
+pub async fn mount_workspace(
+  client: &needy_api_client::Client,
+  m: &crate::sshfs::Mount,
+  actor_target: &str,
+  uid: u32,
+  gid: u32,
+) -> anyhow::Result<()> {
   let backend = FsBackend::from_env();
   if backend == FsBackend::Sshfs {
+    anyhow::ensure!(!m.lazy, "host_fs projections require native FUSE3 to enforce path policy");
     tracing::debug!("mount {}: using sshfs ({FS_BACKEND_ENV}=sshfs)", m.target);
     return crate::sshfs::mount(client, m, uid, gid).await;
   }
 
   let mut config = MountConfig::new(m.target.clone(), m.executor.clone(), m.source.clone(), m.writable, uid, gid);
+  config.actor_target = actor_target.to_string();
   config.lazy = m.lazy;
   config.hybrid_tmp = m.hybrid_tmp;
   if let Some(ttl) = parse_ttl_secs(std::env::var(FS_TTL_ENV).ok().as_deref()) {
@@ -231,7 +244,7 @@ pub async fn mount_workspace(client: &needy_api_client::Client, m: &crate::sshfs
   }
   match mount(client, config).await {
     Ok(()) => Ok(()),
-    Err(err) if backend == FsBackend::Auto && is_unimplemented(&err) => {
+    Err(err) if backend == FsBackend::Auto && !m.lazy && is_unimplemented(&err) => {
       tracing::info!("mount {}: FsService unimplemented on server, falling back to sshfs", m.target);
       crate::sshfs::mount(client, m, uid, gid).await
     }

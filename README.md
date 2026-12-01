@@ -71,6 +71,11 @@ caches the feature layers, and mounts a persistent sync store for login and
 session state. Extend a profile (or reference the OCI feature directly) to
 attach an executor, mount your workspace, or tighten network egress.
 
+With a reachable native executor and no explicit workspace or filesystem
+settings, local runs keep the project's source path and inherit user
+configuration through the source home. See
+[local workspace defaults and their automated evidence](docs/guides/configuration.md#workspace).
+
 <details>
 <summary><b>Apple silicon Mac</b> (<code>macos-vz</code> actor + <code>native</code> executor)</summary>
 

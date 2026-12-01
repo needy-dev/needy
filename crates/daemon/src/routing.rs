@@ -69,7 +69,6 @@ fn record(run: &Run, ctx: &ExecContext, decision: &Decision, origin: Origin, out
 /// Routes a command the actor's proxy asks about.
 pub async fn route(run: &Run, ctx: ExecContext) -> Route {
   let decision = decide(run, &ctx, None).await;
-  record(run, &ctx, &decision, Origin::ActorProxy, decision.outcome.clone());
   // A refusal is what the proxy prints, worded like `needy exec`'s.
   let (target, instance) = match &decision.outcome {
     Outcome::Run(Placement::Actor) => (Target::Actor, None),
@@ -80,7 +79,21 @@ pub async fn route(run: &Run, ctx: ExecContext) -> Route {
       None => (Target::Refused(format!("fault {name} has no effect")), None),
     },
   };
-  let command = executor_command(instance.as_deref(), &decision);
+  let command = match executor_command(run, instance.as_deref(), &decision) {
+    Ok(command) => command,
+    Err(message) => {
+      record(run, &ctx, &decision, Origin::ActorProxy, Outcome::Deny(message.clone()));
+      return Route {
+        target: Target::Refused(message),
+        argv: decision.argv,
+        cwd: decision.cwd,
+        env: HashMap::new(),
+        clear_env: false,
+        search_path_if_missing: false,
+      };
+    }
+  };
+  record(run, &ctx, &decision, Origin::ActorProxy, decision.outcome.clone());
   Route {
     target,
     argv: command.argv,
@@ -145,7 +158,7 @@ pub async fn place(run: &Run, spec: &mut ExecSpec) -> Result<(Placed, Vec<Event>
     .cloned()
     .ok_or_else(|| ControlError::NotFound("the run has no executor".into()))?;
   if let (None, Some((decision, ctx))) = (&explicit, &decision) {
-    let command = executor_command(Some(&instance), decision);
+    let command = executor_command(run, Some(&instance), decision).map_err(ControlError::denied)?;
     spec.argv = command.argv;
     spec.cwd = command.cwd;
     spec.search_path_if_missing = command.search_path_if_missing;
@@ -181,23 +194,35 @@ struct ExecutorCommand {
 /// runs from the mapped path; any other absolute program keeps the actor's
 /// path, and the executor falls back to its own PATH when that path is
 /// missing there (the actor's `/usr/bin/python3` may live elsewhere).
-fn executor_command(instance: Option<&Instance>, decision: &Decision) -> ExecutorCommand {
+fn executor_command(run: &Run, instance: Option<&Instance>, decision: &Decision) -> Result<ExecutorCommand, String> {
   let mut argv = decision.argv.clone();
   let mut cwd = decision.cwd.clone();
   let mut search_path_if_missing = false;
   if let Some(instance) = instance {
-    cwd = map_path(&instance.path_map, &cwd);
-    argv = argv.iter().map(|a| map_path(&instance.path_map, a)).collect();
+    let synced = needy_common::sync::lock(&run.sync_paths);
+    if !synced.local_executors.contains(&instance.name)
+      && std::iter::once(&cwd)
+        .chain(argv.iter())
+        .any(|value| synced.private.iter().any(|root| std::path::Path::new(value).starts_with(root)))
+    {
+      return Err("this command references run-private synced files that its executor cannot reach; keep the operation on the actor".into());
+    }
+    let mut paths = instance.path_map.clone();
+    if synced.local_executors.contains(&instance.name) {
+      paths.extend(synced.local.clone());
+    }
+    cwd = map_path(&paths, &cwd);
+    argv = argv.iter().map(|a| map_path(&paths, a)).collect();
     search_path_if_missing = match (argv.first(), decision.argv.first()) {
       (Some(program), Some(asked)) => program == asked && program.starts_with('/'),
       _ => false,
     };
   }
-  ExecutorCommand {
+  Ok(ExecutorCommand {
     argv,
     cwd,
     search_path_if_missing,
-  }
+  })
 }
 
 /// The variables a decision sets or changes relative to `asked`; all of them

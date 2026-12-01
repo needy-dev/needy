@@ -71,6 +71,7 @@ pub struct Run {
   pub group: String,
   pub profile_name: String,
   pub profile: Profile,
+  pub(crate) sync_paths: Mutex<crate::sync::Paths>,
   /// The profile as the client resolved it, kept in `state.db`.
   pub(crate) profile_yaml: String,
   pub created_ms: i64,
@@ -758,6 +759,7 @@ impl Daemon {
       injector: Arc::new(Injector::new(&profile.chaos)),
       routes,
       profile,
+      sync_paths: Mutex::default(),
       profile_yaml: request.profile_yaml.clone(),
       created_ms,
       last_activity_ms: AtomicI64::new(created_ms),
@@ -933,6 +935,14 @@ impl Daemon {
       let instance = self.pool.acquire(spec, &site).await.with_context(|| format!("executor {exec_name}"))?;
       self.start_instance(&executor_record(run, &instance, &site)).await;
       run.lock_executors().insert(exec_name.clone(), instance);
+    }
+    if let Some(fs) = &run.profile.host_fs
+      && fs.home == needy_config::profile::HostFsHomeMode::Inherit
+    {
+      // TODO(endpoint-home): endpoints must report an account home before
+      // they can inherit it; never silently substitute the actor's empty home.
+      let source = run.executor(fs.executor_name()).context("home source executor was not acquired")?;
+      anyhow::ensure!(!source.home.is_empty(), "host_fs.home: inherit requires executor {} to report its account home", fs.executor_name());
     }
     run.emit(&Event::RunCreate(RunCreate {
       name: run.name.clone(),

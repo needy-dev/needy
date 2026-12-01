@@ -56,6 +56,7 @@ serde_json.workspace = true
 serde_yaml = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 shell-words.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, optional = true }
 vt100 = { workspace = true, optional = true }
 vte = { workspace = true, optional = true }

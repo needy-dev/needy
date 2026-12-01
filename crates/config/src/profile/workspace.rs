@@ -66,7 +66,9 @@ pub(super) fn derive(profile: &mut Profile, source: &Source) -> Result<(), Error
         return Err(invalid("actor.workspace.from", format!("names unknown executor {name:?}")));
       };
       let on_executor = trim(on_executor);
-      if let Some(written) = executor.path_map.get(&path) {
+      if let Some(written) = executor.path_map.get(&path)
+        && !(path == home && on_executor == path && written == "~")
+      {
         return Err(invalid(
           &format!("executors.{name}.path_map"),
           format!(
