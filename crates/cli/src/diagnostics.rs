@@ -288,18 +288,40 @@ pub fn render_in(error: &anyhow::Error, format: Format, context: Option<&crate::
       Err(_) => eprintln!("{{\"version\":1,\"reason\":\"internal.render_failed\",\"summary\":\"Cannot render diagnostic\"}}"),
     },
     Format::Human => {
-      crate::output::error(format_args!("{} [{}]", diagnostic.summary, diagnostic.reason));
-      for (key, value) in &diagnostic.facts {
-        eprintln!("  {key}: {value}");
-      }
-      for check in &diagnostic.checks {
-        eprintln!("  Check: {}", check.summary);
-        if !check.argv.is_empty() {
-          eprintln!("    {}: {}", check.location, crate::output::command(&check.argv));
-        }
+      let (head, rest) = human(&diagnostic);
+      crate::output::error(head);
+      for line in rest {
+        eprintln!("{line}");
       }
     }
   }
+}
+
+/// The human rendering after `error: `: the summary's first line with the
+/// reason, then the summary's other lines, the facts and the checks. A line
+/// that continues a multi-line text is indented under it, so the text reads
+/// as one block and the reason stays where a reader looks first.
+fn human(diagnostic: &Diagnostic) -> (String, Vec<String>) {
+  let mut lines = diagnostic.summary.lines();
+  let head = format!("{} [{}]", lines.next().unwrap_or_default(), diagnostic.reason);
+  let mut rest: Vec<String> = lines.map(|line| format!("    {line}")).collect();
+  for (key, value) in &diagnostic.facts {
+    block(&mut rest, &format!("  {key}: "), value);
+  }
+  for check in &diagnostic.checks {
+    block(&mut rest, "  Check: ", &check.summary);
+    if !check.argv.is_empty() {
+      rest.push(format!("    {}: {}", check.location, crate::output::command(&check.argv)));
+    }
+  }
+  (head, rest)
+}
+
+/// Appends `text` after `label`, its later lines indented under it.
+fn block(rest: &mut Vec<String>, label: &str, text: &str) {
+  let mut lines = text.lines();
+  rest.push(format!("{label}{}", lines.next().unwrap_or_default()));
+  rest.extend(lines.map(|line| format!("    {line}")));
 }
 
 fn check(summary: &str) -> Check {
@@ -311,7 +333,10 @@ fn check(summary: &str) -> Check {
 }
 
 /// Keep terminal control bytes inert and redact recognized URL userinfo even
-/// when a peer embeds an address inside a longer error description.
+/// when a peer embeds an address inside a longer error description. Line
+/// breaks and tabs stay: they only move to the next line or column, and a
+/// failure that carries a program's output, such as an image build step's
+/// console, reads only with its lines.
 fn safe(text: &str) -> String {
   let mut text = text.to_owned();
   for word in text.split_whitespace().map(str::to_owned).collect::<Vec<_>>() {
@@ -324,7 +349,7 @@ fn safe(text: &str) -> String {
   text
     .chars()
     .flat_map(|character| {
-      if character.is_control() {
+      if character.is_control() && !matches!(character, '\n' | '\t') {
         character.escape_default().collect::<Vec<_>>()
       } else {
         vec![character]
@@ -366,3 +391,7 @@ fn advice(reason: &str) -> Option<&'static str> {
     _ => return None,
   })
 }
+
+#[cfg(test)]
+#[path = "diagnostics_test.rs"]
+mod tests;
