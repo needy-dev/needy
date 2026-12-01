@@ -79,7 +79,7 @@ impl Instance {
   }
 
   /// A connected runner's own machine, for commands outside any run
-  /// (`needy exec --runner`). It is never pooled and never destroyed.
+  /// (`needy proc exec --runner`). It is never pooled and never destroyed.
   pub fn runner(runner: &str, links: &Arc<Links>) -> Arc<Self> {
     Arc::new(Self {
       name: runner.to_string(),

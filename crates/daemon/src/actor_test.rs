@@ -262,8 +262,14 @@ async fn an_actor_on_a_host_without_kvm_fails_the_create_at_once() {
   assert!(message.contains(&format!("this host has no usable KVM: cannot open {}", kvm.display())), "{message}");
   // A user with only the binary is told what works without KVM, not
   // pointed at a design note in the repository.
+  let advice = if cfg!(target_os = "macos") {
+    "On macOS, use a macos-vz actor (`actor: { driver: macos-vz }`"
+  } else {
+    "Without KVM, use a linux-container actor (`actor: { driver: linux-container, container: { oci_runtime: runsc } }`)"
+  };
+  assert!(message.contains(advice), "{message}");
   assert!(
-    message.contains("Without KVM, use a linux-container actor (`actor: { driver: linux-container, container: { oci_runtime: runsc } }`); commands outside runs also work: `needy exec --runner`, `ps`, `attach`, `kill` and `fs cp`"),
+    message.contains("commands outside runs also work: `needy proc exec --runner`, `proc ls`, `proc attach`, `proc kill` and `fs cp`"),
     "{message}"
   );
   assert!(!message.contains("docs/"), "{message}");
