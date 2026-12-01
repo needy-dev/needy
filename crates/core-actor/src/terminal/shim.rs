@@ -11,7 +11,7 @@ use needy_api_proto::v1::{ClipboardRequest, ClipboardResponse, ClipboardStatus};
 use prost::Message as _;
 
 use super::attachments::MAX_ATTACHMENT_BYTES;
-use super::clipboard::MAX_IPC_FRAME;
+use super::clipboard::{CLIPBOARD_TIMEOUT, MAX_IPC_FRAME};
 
 /// Which standard Linux clipboard CLI the guest shim is impersonating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,7 +262,7 @@ pub fn run(tool: Tool, args: &[String], socket_path: &Path, stdout: &mut impl Wr
 /// Sends one synchronous IPC request over `socket_path` and decodes the reply.
 pub fn query_socket(socket_path: &Path, mime_types: Vec<String>, max_bytes: u32) -> Result<ClipboardResponse, String> {
   let mut stream = UnixStream::connect(socket_path).map_err(|e| format!("cannot connect to clipboard bridge: {e}"))?;
-  let timeout = Some(Duration::from_secs(12));
+  let timeout = Some(CLIPBOARD_TIMEOUT + Duration::from_secs(2));
   let _ = stream.set_read_timeout(timeout);
   let _ = stream.set_write_timeout(timeout);
   let req = ClipboardRequest {

@@ -24,8 +24,9 @@ use super::attachments::MAX_ATTACHMENT_BYTES;
 
 /// How long a guest shim waits for the active client to answer a clipboard
 /// request before failing cleanly. Accommodates macOS Retina TIFF-to-PNG
-/// encoding and multi-megabyte uploads over remote SSH/WAN links.
-pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
+/// encoding and multi-megabyte uploads (up to 20 MiB) over remote SSH/WAN
+/// links.
+pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum IPC frame accepted over `/run/needy/clipboard.sock` (payload cap +
 /// protobuf overhead).
