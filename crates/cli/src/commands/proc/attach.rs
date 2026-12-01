@@ -13,10 +13,10 @@ use crate::output;
 /// CLI value for `--clipboard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ClipboardArg {
-  /// Answer `image/*` clipboard reads within 3 s of a local `Ctrl+V`.
+  /// Answer `image/*` clipboard reads within 5 s of a local `Ctrl+V`.
   #[default]
   Images,
-  /// Answer `image/*` and `text/*` clipboard reads within 3 s of a local `Ctrl+V`.
+  /// Answer `image/*` and `text/*` clipboard reads within 5 s of a local `Ctrl+V`.
   All,
   /// Disable the clipboard bridge completely.
   Off,

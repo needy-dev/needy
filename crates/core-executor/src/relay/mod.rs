@@ -37,7 +37,9 @@ pub use terminal::{interactive, restore, window};
 pub const DEFAULT_DETACH_KEYS: &str = "ctrl-]";
 
 /// Timeout waiting for an actor to stage one dragged local image file.
-const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Allows multi-megabyte screenshots (up to 20 MiB) to finish uploading over
+/// slower remote SSH/WAN links.
+const STAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How a relay ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
