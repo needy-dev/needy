@@ -85,7 +85,7 @@ impl PathPolicy {
         abs.strip_prefix(&format!("{root}/"))
       };
       if let Some(rel) = rel
-        && self.exclude.iter().any(|rule| !rule.starts_with('/') && match_rel_rule(rule, rel))
+        && self.exclude.iter().any(|rule| !is_absolute_rule(rule) && match_rel_rule(rule, rel))
       {
         return true;
       }
@@ -140,7 +140,7 @@ impl PathPolicy {
     }
     let rel = rel_path.trim_matches('/');
     for rule in rules {
-      if rule.starts_with('/') {
+      if is_absolute_rule(rule) {
         for root in &self.roots {
           let abs = join_abs(root, rel);
           if match_abs_rule(rule, &abs) {
@@ -246,15 +246,29 @@ pub(crate) fn join_rel(parent: &str, name: &str) -> String {
 fn expand_rule(rule: &str, home: &str) -> String {
   let replaced = rule.replace('\\', "/");
   let expanded = if replaced == "~" || replaced.starts_with("~/") {
-    crate::driver::expand_home(&replaced, home)
+    // A Windows home directory brings its own backslashes back.
+    crate::driver::expand_home(&replaced, home).replace('\\', "/")
   } else {
     replaced
   };
-  if expanded.starts_with('/') {
+  if is_absolute_rule(&expanded) {
     normalize_abs(&expanded)
   } else {
     expanded.trim_end_matches('/').to_string()
   }
+}
+
+/// Whether a rule, with `/` separators, names an absolute path: a Unix path
+/// (`/...`, which also covers UNC `//server/...` and verbatim `//?/C:/...`
+/// paths) or a Windows drive path (`C:` or `C:/...`). Any other rule is
+/// relative to the mount root.
+// TODO(host-fs-windows): rules compare case-sensitively, while NTFS paths
+// are case-insensitive, so `c:/users/me/.ssh` does not hide `C:/Users/me/.ssh`.
+// Deferred until a Windows executor needs case-insensitive rules.
+fn is_absolute_rule(rule: &str) -> bool {
+  let bytes = rule.as_bytes();
+  let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes.len() == 2 || bytes[2] == b'/');
+  rule.starts_with('/') || drive
 }
 
 fn normalize_abs(path: &str) -> String {
@@ -357,6 +371,33 @@ mod tests {
     assert!(policy.is_read_only("alice/readonly"));
     assert!(policy.is_read_only("alice/readonly/file.txt"));
     assert!(!policy.is_read_only("alice/repo/file.txt"));
+  }
+
+  // ROOT CAUSE:
+  //
+  // If a Windows executor's mount named an exclude or read-only path with a
+  // drive letter (`C:\Users\alice\.ssh`), the policy took the rule for a
+  // relative one, because only rules starting with `/` were absolute.
+  //
+  // Before the fix, such rules hid and protected nothing (seen on the
+  // windows-2025 CI runner in `host_fs_path_policy_enforces_excludes_symlinks_and_read_only`).
+  // The fix treats drive paths as absolute rules anchored at the mount root.
+  #[test]
+  fn windows_drive_paths_are_absolute_rules() {
+    let policy = PathPolicy::new(
+      Path::new(r"C:\Users"),
+      vec![
+        r"C:\Users\alice\.ssh".into(),
+        "C:/Users/alice/.claude.json".into(),
+      ],
+      vec![r"C:\Users\alice\readonly\".into()],
+    );
+    assert!(policy.is_excluded("alice/.ssh"));
+    assert!(policy.is_excluded("alice/.ssh/id_ed25519"));
+    assert!(policy.is_excluded("alice/.claude.json"));
+    assert!(!policy.is_excluded("alice/repo"));
+    assert!(policy.is_read_only("alice/readonly/tool"));
+    assert!(!policy.is_read_only("alice/repo/main.rs"));
   }
 
   #[test]

@@ -131,6 +131,11 @@ pub fn detect_local_images(raw: &[u8]) -> Option<Vec<LocalImage>> {
   if text.is_empty() {
     return None;
   }
+  // TODO(paste-windows): a Windows terminal drops a path with backslashes
+  // and double quotes, and POSIX shell words read each backslash as an
+  // escape, so such a path never resolves and its paste passes through
+  // unchanged. Staging from a Windows client is deferred, like its clipboard
+  // reads (`TODO(clipboard-windows)`), until Windows terminal support lands.
   let tokens = shell_words::split(text).ok()?;
   if tokens.is_empty() {
     return None;
