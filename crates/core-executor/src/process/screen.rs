@@ -14,6 +14,8 @@ use std::num::NonZeroU16;
 /// A process's terminal, fed with the same bytes as its replay buffer.
 pub(super) struct Screen {
   parser: vt100::Parser<Extras>,
+  /// Whether the program has written anything.
+  written: bool,
 }
 
 /// What the model tracks beside `vt100`.
@@ -186,13 +188,22 @@ impl Screen {
     let (rows, cols) = dimensions(rows, cols);
     Self {
       parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Extras::default()),
+      written: false,
     }
+  }
+
+  /// Whether the program has written anything. Until it has, there is no
+  /// screen to draw: a redraw would only reset and erase the client's
+  /// terminal.
+  pub(super) fn written(&self) -> bool {
+    self.written
   }
 
   /// Follows `bytes` and returns the answers a terminal would send to the
   /// queries in them the model can answer: the cursor position (DSR 6), the
   /// status (DSR 5) and the primary device attributes (DA1).
   pub(super) fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
+    self.written |= !bytes.is_empty();
     self.parser.process(bytes);
     std::mem::take(&mut self.parser.callbacks_mut().answers)
   }

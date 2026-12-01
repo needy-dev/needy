@@ -394,9 +394,9 @@ impl Proc {
   }
 
   /// Subscribes to output. With `replay`, what came before comes first: for
-  /// a viewer of a terminal, the screen drawn from the model; otherwise the
-  /// buffered output, which the owner, subscribing as the process starts,
-  /// gets whole. A process has one [`Subscriber::Owner`]; a later one
+  /// a viewer of a terminal, the screen drawn from the model once the
+  /// program has written something; otherwise the buffered output, which the
+  /// owner, subscribing as the process starts, gets whole. A process has one [`Subscriber::Owner`]; a later one
   /// replaces it.
   pub fn subscribe(&self, replay: bool, subscriber: Subscriber) -> Subscription {
     let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE);
@@ -405,7 +405,10 @@ impl Proc {
     let mut fanout = lock(&self.fanout);
     let mut past: Vec<Output> = match (&fanout.screen, replay, subscriber) {
       (_, false, _) => Vec::new(),
-      (Some(screen), true, Subscriber::Viewer) => vec![Output::Stdout(Bytes::from(screen.redraw()))],
+      // A program that has written nothing has no screen to draw, and its
+      // redraw would only erase the client's own screen. `run create -it`
+      // attaches so, before init's start gate lets the program run.
+      (Some(screen), true, Subscriber::Viewer) if screen.written() => vec![Output::Stdout(Bytes::from(screen.redraw()))],
       (_, true, _) => fanout.events.iter().cloned().collect(),
     };
     if let Some(exit) = &fanout.finished {

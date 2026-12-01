@@ -553,6 +553,47 @@ async fn a_client_attaching_to_a_full_screen_program_sees_the_programs_screen() 
   proc.send(Input::Signal("SIGKILL".into()));
 }
 
+// ROOT CAUSE:
+//
+// If a client attached to a terminal program that had written nothing yet,
+// it got a redraw of the model's empty screen: a terminal reset, cursor home
+// and erase. `needy run create -it` always attaches so, because the driving
+// program waits at init's start gate until that attach subscribes; each call
+// cleared the user's screen, and `needy shell` makes one call per typed
+// command. `needy proc exec -t` starts its process as the owner and never
+// cleared it.
+//
+// Before the fix, the attaching client's own screen was erased.
+// The fix draws nothing until the program has written something, so the
+// client keeps its screen and the program's first output follows it.
+#[tokio::test]
+async fn a_client_attaching_before_the_program_writes_keeps_its_screen() {
+  let (proc, _ends) = terminal_proc(6, 30);
+  let mut attached = proc.subscribe(true, Subscriber::Viewer);
+  let mut client = terminal(6, 30);
+  client.process(b"the client's own prompt$ ");
+  for event in std::mem::take(&mut attached.past) {
+    if let Output::Stdout(bytes) = event {
+      client.process(&bytes);
+    }
+  }
+  assert_eq!(client.screen().contents(), "the client's own prompt$ ");
+
+  emit_now(&proc, "hello");
+  assert_eq!(next_now(&mut attached).expect("the program's output"), "hello".as_bytes());
+
+  // Once the program has written, a client that attaches gets its screen.
+  let later = proc.subscribe(true, Subscriber::Viewer);
+  let mut other = terminal(6, 30);
+  other.process(b"another prompt$ ");
+  for event in later.past {
+    if let Output::Stdout(bytes) = event {
+      other.process(&bytes);
+    }
+  }
+  assert_eq!(other.screen().contents(), "hello");
+}
+
 // A terminal viewer that falls behind skips output and is drawn the screen
 // again once it reads, instead of being dropped (G5, then G1). Here the
 // redraw comes with the next output, which finds room in the viewer's queue
