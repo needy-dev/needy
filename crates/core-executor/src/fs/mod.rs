@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod policy;
 #[cfg(all(unix, not(target_os = "linux")))]
 mod unix;
 #[cfg(windows)]
@@ -19,12 +20,12 @@ mod windows;
 #[cfg(test)]
 mod mod_test;
 
+pub use policy::PathPolicy;
+
 #[cfg(not(target_os = "linux"))]
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-#[cfg(not(target_os = "linux"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures_util::{Stream, StreamExt};
 use needy_api_proto::v1;
@@ -470,6 +471,8 @@ struct HostFsInner {
   lock_mode: v1::FsLockMode,
   generation: u64,
   case_insensitive: bool,
+  policy: Option<PathPolicy>,
+  paths: Mutex<policy::InodePaths>,
 }
 
 /// Executor-side workspace filesystem server.
@@ -484,7 +487,30 @@ pub struct HostFs {
 impl HostFs {
   /// Open a directory or regular file for serving `FsService` RPCs.
   pub fn open(root: impl AsRef<Path>, writable: bool, lock_mode: v1::FsLockMode) -> Result<Self, v1::FsError> {
+    Self::open_with_policy(root, writable, lock_mode, None)
+  }
+
+  /// Open a mount from its wire [`v1::FsMount`] request, applying any
+  /// daemon-supplied `exclude` and `read_only` path rules.
+  pub fn open_mount(mount: &v1::FsMount) -> Result<Self, v1::FsError> {
+    let lock_mode = v1::FsLockMode::try_from(mount.lock_mode).unwrap_or(v1::FsLockMode::Local);
+    let policy = if mount.exclude.is_empty() && mount.read_only.is_empty() {
+      None
+    } else {
+      Some(PathPolicy::new(Path::new(&mount.source), mount.exclude.clone(), mount.read_only.clone()))
+    };
+    Self::open_with_policy(&mount.source, mount.writable, lock_mode, policy)
+  }
+
+  /// Open a directory or regular file with an optional [`PathPolicy`].
+  pub fn open_with_policy(
+    root: impl AsRef<Path>,
+    writable: bool,
+    lock_mode: v1::FsLockMode,
+    policy: Option<PathPolicy>,
+  ) -> Result<Self, v1::FsError> {
     let root = root.as_ref();
+    let policy = policy.filter(|p| !p.is_empty());
     let metadata = std::fs::symlink_metadata(root).map_err(io_to_fs_err)?;
     let (backend, file_root) = if metadata.is_file() {
       let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -511,6 +537,8 @@ impl HostFs {
         lock_mode: effective_lock_mode,
         generation: 1,
         case_insensitive,
+        policy,
+        paths: Mutex::new(policy::InodePaths::default()),
       }),
     })
   }
@@ -670,6 +698,54 @@ fn require_writable(inner: &HostFsInner) -> Result<(), v1::FsError> {
   Ok(())
 }
 
+fn rel_of(inner: &HostFsInner, ino: u64) -> Option<String> {
+  inner.policy.as_ref()?;
+  inner.paths.lock().unwrap_or_else(|e| e.into_inner()).get(ino).map(str::to_string)
+}
+
+fn child_rel_of(inner: &HostFsInner, parent: u64, name: &str) -> Option<String> {
+  let parent_rel = rel_of(inner, parent)?;
+  Some(policy::join_rel(&parent_rel, name))
+}
+
+fn check_accessible(inner: &HostFsInner, rel: Option<&str>) -> Result<(), v1::FsError> {
+  if let (Some(pol), Some(rel)) = (&inner.policy, rel)
+    && pol.is_excluded(rel)
+  {
+    return Err(fs_err(errno::ENOENT, "path excluded by host_fs policy"));
+  }
+  Ok(())
+}
+
+fn check_writable_rel(inner: &HostFsInner, rel: Option<&str>) -> Result<(), v1::FsError> {
+  require_writable(inner)?;
+  check_accessible(inner, rel)?;
+  if let (Some(pol), Some(rel)) = (&inner.policy, rel)
+    && pol.is_read_only(rel)
+  {
+    return Err(fs_err(errno::EROFS, "read-only path"));
+  }
+  Ok(())
+}
+
+fn record_path(inner: &HostFsInner, ino: u64, rel: Option<String>) {
+  if inner.policy.is_some()
+    && let Some(rel) = rel
+  {
+    inner.paths.lock().unwrap_or_else(|e| e.into_inner()).record(ino, rel);
+  }
+}
+
+fn symlink_excluded(inner: &HostFsInner, ino: u64, kind: i32, rel: Option<&str>) -> bool {
+  let (Some(pol), Some(rel)) = (&inner.policy, rel) else {
+    return false;
+  };
+  if kind != v1::FsFileType::Symlink as i32 {
+    return false;
+  }
+  inner.backend.readlink(ino).is_ok_and(|target| pol.symlink_targets_excluded(rel, &target))
+}
+
 fn dispatch_sync(inner: &HostFsInner, mut body: v1::session_request::Body) -> Result<v1::session_response::Body, v1::FsError> {
   if let Some(root) = &inner.file_root {
     file_root_request(&mut body, root.ino)?;
@@ -743,33 +819,75 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
     Req::Mount(_) | Req::Ping(_) => unreachable!("handled on async fast path"),
     Req::Lookup(r) => {
       let name = FileName::parse(&r.name)?;
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_accessible(inner, child_rel.as_deref())?;
       let attr = b.lookup(r.parent, name)?;
+      if symlink_excluded(inner, attr.ino, attr.kind, child_rel.as_deref()) {
+        b.forget(&[v1::FsForgetItem {
+          ino: attr.ino,
+          nlookup: 1,
+        }]);
+        return Err(fs_err(errno::ENOENT, "symlink target excluded by host_fs policy"));
+      }
+      record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
         generation,
       }))
     }
     Req::Getattr(r) => {
+      let rel = rel_of(inner, r.ino);
+      check_accessible(inner, rel.as_deref())?;
       let attr = b.getattr(r.ino, r.fh)?;
       Ok(Resp::Attr(v1::FsAttrReply { attr: Some(attr) }))
     }
     Req::Setattr(r) => {
-      require_writable(inner)?;
+      let rel = rel_of(inner, r.ino);
+      check_writable_rel(inner, rel.as_deref())?;
       let attr = b.setattr(&r)?;
       Ok(Resp::Attr(v1::FsAttrReply { attr: Some(attr) }))
     }
     Req::Readdirplus(r) => {
+      let dir_rel = rel_of(inner, r.ino);
+      check_accessible(inner, dir_rel.as_deref())?;
       let max_entries = if r.max_entries == 0 {
         DEFAULT_READDIR_MAX
       } else {
         r.max_entries as usize
       };
-      let (entries, eof) = b.readdirplus(r.ino, r.offset, max_entries, generation)?;
+      let (mut entries, eof) = b.readdirplus(r.ino, r.offset, max_entries, generation)?;
+      if inner.policy.is_some()
+        && let Some(parent_rel) = dir_rel
+      {
+        let mut forgotten = Vec::new();
+        entries.retain(|entry| {
+          let child_rel = policy::join_rel(&parent_rel, &entry.name);
+          let kind = entry.attr.as_ref().map_or(0, |a| a.kind);
+          let hidden =
+            inner.policy.as_ref().is_some_and(|p| p.is_excluded(&child_rel)) || symlink_excluded(inner, entry.ino, kind, Some(&child_rel));
+          if hidden {
+            forgotten.push(v1::FsForgetItem {
+              ino: entry.ino,
+              nlookup: 1,
+            });
+            false
+          } else {
+            record_path(inner, entry.ino, Some(child_rel));
+            true
+          }
+        });
+        if !forgotten.is_empty() {
+          b.forget(&forgotten);
+        }
+      }
       Ok(Resp::Readdirplus(v1::FsReadDirPlusReply { entries, eof }))
     }
     Req::Open(r) => {
+      let rel = rel_of(inner, r.ino);
       if open_flags_request_write(r.flags) {
-        require_writable(inner)?;
+        check_writable_rel(inner, rel.as_deref())?;
+      } else {
+        check_accessible(inner, rel.as_deref())?;
       }
       let (fh, open_flags) = b.open_file(r.ino, r.flags, r.writeback)?;
       Ok(Resp::Opened(v1::FsOpened { fh, open_flags }))
@@ -780,7 +898,8 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       Ok(Resp::Data(v1::FsData { data, eof }))
     }
     Req::Write(r) => {
-      require_writable(inner)?;
+      let rel = rel_of(inner, r.ino);
+      check_writable_rel(inner, rel.as_deref())?;
       let written = b.write(r.ino, r.fh, r.offset, &r.data)?;
       Ok(Resp::Written(v1::FsWritten { written }))
     }
@@ -797,9 +916,11 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       Ok(Resp::Ok(v1::FsOk {}))
     }
     Req::Create(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_writable_rel(inner, child_rel.as_deref())?;
       let (attr, fh, open_flags) = b.create(r.parent, name, r.mode, r.flags, r.writeback)?;
+      record_path(inner, attr.ino, child_rel);
       Ok(Resp::Created(v1::FsCreated {
         attr: Some(attr),
         generation,
@@ -808,62 +929,93 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       }))
     }
     Req::CreateAndWrite(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_writable_rel(inner, child_rel.as_deref())?;
       let attr = b.create_and_write(r.parent, name, r.mode, &r.data)?;
+      record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
         generation,
       }))
     }
     Req::Mkdir(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_writable_rel(inner, child_rel.as_deref())?;
       let attr = b.mkdir(r.parent, name, r.mode)?;
+      record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
         generation,
       }))
     }
     Req::Unlink(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_writable_rel(inner, child_rel.as_deref())?;
       b.unlink(r.parent, name)?;
       Ok(Resp::Ok(v1::FsOk {}))
     }
     Req::Rmdir(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_writable_rel(inner, child_rel.as_deref())?;
       b.rmdir(r.parent, name)?;
       Ok(Resp::Ok(v1::FsOk {}))
     }
     Req::Rename(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
       let new_name = FileName::parse(&r.new_name)?;
+      let old_rel = child_rel_of(inner, r.parent, name.as_str());
+      let new_rel = child_rel_of(inner, r.new_parent, new_name.as_str());
+      check_writable_rel(inner, old_rel.as_deref())?;
+      check_writable_rel(inner, new_rel.as_deref())?;
       b.rename(r.parent, name, r.new_parent, new_name, r.flags)?;
+      if let (Some(old_rel), Some(new_rel)) = (old_rel, new_rel) {
+        let exchange = (r.flags & linux_flags::RENAME_EXCHANGE) != 0;
+        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).apply_rename(&old_rel, &new_rel, exchange);
+      }
       Ok(Resp::Ok(v1::FsOk {}))
     }
     Req::Symlink(r) => {
-      require_writable(inner)?;
       let name = FileName::parse(&r.name)?;
       if r.link_target.contains('\0') {
         return Err(fs_err(errno::EINVAL, "symlink target contains NUL"));
       }
+      let child_rel = child_rel_of(inner, r.parent, name.as_str());
+      check_writable_rel(inner, child_rel.as_deref())?;
+      if let (Some(pol), Some(rel)) = (&inner.policy, child_rel.as_deref())
+        && pol.symlink_targets_excluded(rel, &r.link_target)
+      {
+        return Err(fs_err(errno::EACCES, "symlink target excluded by host_fs policy"));
+      }
       let attr = b.symlink(r.parent, name, &r.link_target)?;
+      record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
         generation,
       }))
     }
     Req::Readlink(r) => {
+      let rel = rel_of(inner, r.ino);
+      check_accessible(inner, rel.as_deref())?;
       let target = b.readlink(r.ino)?;
+      if let (Some(pol), Some(rel)) = (&inner.policy, rel.as_deref())
+        && pol.symlink_targets_excluded(rel, &target)
+      {
+        return Err(fs_err(errno::ENOENT, "symlink target excluded by host_fs policy"));
+      }
       Ok(Resp::LinkTarget(v1::FsLinkTarget { target }))
     }
     Req::Link(r) => {
-      require_writable(inner)?;
       let new_name = FileName::parse(&r.new_name)?;
+      let src_rel = rel_of(inner, r.ino);
+      let dst_rel = child_rel_of(inner, r.new_parent, new_name.as_str());
+      check_accessible(inner, src_rel.as_deref())?;
+      check_writable_rel(inner, dst_rel.as_deref())?;
       let attr = b.link(r.ino, r.new_parent, new_name)?;
+      record_path(inner, attr.ino, dst_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
         generation,
@@ -874,6 +1026,9 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       Ok(Resp::Statfs(reply))
     }
     Req::Forget(r) => {
+      if inner.policy.is_some() {
+        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).forget(&r.items);
+      }
       b.forget(&r.items);
       Ok(Resp::Ok(v1::FsOk {}))
     }
@@ -938,6 +1093,28 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
         }
         if failed {
           continue;
+        }
+        if inner.policy.is_some() {
+          let mut forgotten = Vec::new();
+          all_entries.retain(|entry| {
+            let child_rel = policy::join_rel(&rel_dir, &entry.name);
+            let kind = entry.attr.as_ref().map_or(0, |a| a.kind);
+            let hidden =
+              inner.policy.as_ref().is_some_and(|p| p.is_excluded(&child_rel)) || symlink_excluded(inner, entry.ino, kind, Some(&child_rel));
+            if hidden {
+              forgotten.push(v1::FsForgetItem {
+                ino: entry.ino,
+                nlookup: 1,
+              });
+              false
+            } else {
+              record_path(inner, entry.ino, Some(child_rel));
+              true
+            }
+          });
+          if !forgotten.is_empty() {
+            b.forget(&forgotten);
+          }
         }
         let in_git = rel_dir == ".git" || rel_dir.starts_with(".git/");
         let in_agent_meta =

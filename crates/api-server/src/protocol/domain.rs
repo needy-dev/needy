@@ -969,6 +969,8 @@ impl From<GuestMount> for v1::GuestMount {
       source: m.source,
       writable: m.writable,
       sftp_command: m.sftp_command,
+      lazy: m.lazy,
+      hybrid_tmp: m.hybrid_tmp,
     }
   }
 }

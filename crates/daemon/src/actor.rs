@@ -133,16 +133,20 @@ pub fn mounts(run: &Run) -> Vec<HostMount> {
       source: instance.expand_home(path),
       writable: mapping.writable,
       sftp_command: instance.handle.sftp.clone(),
+      lazy: false,
+      hybrid_tmp: false,
     });
   }
   mounts
 }
 
-/// Mount parents before children, including Feature sync directories. A file
-/// inside a sync directory must overlay that directory, rather than be hidden
-/// when the directory is mounted later. Both host and guest mounts use this.
+/// Mount parents before children, including `host_fs` projections and Feature
+/// sync directories. A file inside a sync directory or an explicit `files:`
+/// override under a `host_fs` root must overlay the parent mount, rather than
+/// be hidden when the parent is mounted later. Both host and guest mounts use
+/// this.
 pub(crate) fn mounts_with_sync(daemon: &Daemon, run: &Run) -> Vec<HostMount> {
-  let mut mounts: Vec<_> = mounts(run).into_iter().chain(crate::sync::mounts(daemon, run)).collect();
+  let mut mounts: Vec<_> = crate::host_fs::mounts(run).into_iter().chain(mounts(run)).chain(crate::sync::mounts(daemon, run)).collect();
   mounts.sort_by_key(|m| std::path::Path::new(&m.target).components().count());
   mounts
 }

@@ -373,6 +373,8 @@ pub fn mounts(daemon: &Daemon, run: &Run) -> Vec<HostMount> {
         source: copy.display().to_string(),
         writable: true,
         sftp_command: daemon.local.handle.sftp.clone(),
+        lazy: false,
+        hybrid_tmp: false,
       })
     })
     .collect()

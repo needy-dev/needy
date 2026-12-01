@@ -42,6 +42,7 @@ async fn local_fs_session_roundtrip() {
       target: "/workspace".into(),
       writable: true,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await;
@@ -192,6 +193,7 @@ async fn remote_runner_fs_task_roundtrip() {
       target: "/workspace".into(),
       writable: true,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await
@@ -415,6 +417,7 @@ chaos:
       target: "/workspace".into(),
       writable: true,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await
@@ -621,6 +624,7 @@ chaos:
       target: "/workspace".into(),
       writable: true,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await
@@ -765,6 +769,7 @@ async fn executor_server_serves_fs_session_roundtrip() {
       target: "/workspace".into(),
       writable: true,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await
@@ -1062,6 +1067,7 @@ async fn linux_container_executor_fs_session_forwards_to_executor_server() {
       target: "/workspace".into(),
       writable: true,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await
@@ -1188,6 +1194,7 @@ async fn linux_container_executor_fs_session_forwards_to_executor_server() {
       target: "/workspace".into(),
       writable: false,
       lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
     }),
   )
   .await
@@ -1203,4 +1210,279 @@ async fn linux_container_executor_fs_session_forwards_to_executor_server() {
 
   Runs::stop(&daemon, &run_info.id, Principal::Operator, StopMode::Now).await.unwrap();
   daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_fs_guest_config_projects_identity_mounts_cwd_and_explicit_overrides() {
+  use needy_api_server::control::{Guest, Runs};
+
+  let started = testing::daemon().await;
+  let root = tempfile::tempdir().unwrap();
+  let repo = root.path().join("repo");
+  let claude_isolated = root.path().join("claude-isolated");
+  std::fs::create_dir_all(&repo).unwrap();
+  std::fs::create_dir_all(&claude_isolated).unwrap();
+
+  let root_str = root.path().to_string_lossy();
+  let repo_str = repo.to_string_lossy();
+  let claude_str = claude_isolated.to_string_lossy();
+
+  let profile = format!(
+    r#"
+actor:
+  driver: linux-firecracker
+  workspace:
+    path: ~/workspace
+    from: executor:here:{repo_str}
+user:
+  name: agent
+executors:
+  here: {{ driver: native }}
+host_fs:
+  from: executor:here
+  roots: ["{root_str}", "/tmp"]
+  tmp: hybrid
+  cwd: identity
+  read_only: ["{root_str}/ro"]
+files:
+  claude_cfg:
+    from: executor:here:{claude_str}
+    to: actor:/home/agent/.claude
+    mode: mount
+"#
+  );
+
+  let created = Runs::create(&started.daemon, testing::new_run(&profile, started.dir.path())).await.unwrap();
+  let cfg = Guest::config(&started.daemon, &created.id).await.unwrap();
+
+  // `cwd` resolves to the real executor path while the actor user/home stay independent.
+  assert_eq!(cfg.cwd, repo_str);
+  assert_eq!(cfg.user.name, "agent");
+
+  // Projected `host_fs` root is marked lazy; `/tmp` is marked both lazy and hybrid_tmp.
+  let root_mount = cfg.mounts.iter().find(|m| m.target == root_str.as_ref()).expect("projected root mount");
+  assert!(root_mount.lazy);
+  assert!(!root_mount.hybrid_tmp);
+  assert!(root_mount.writable);
+
+  let tmp_mount = cfg.mounts.iter().find(|m| m.target == "/tmp").expect("hybrid /tmp mount");
+  assert!(tmp_mount.lazy);
+  assert!(tmp_mount.hybrid_tmp);
+
+  // Explicit `files:` mount stays eager (not lazy) and targets `/home/agent/.claude`.
+  let claude_mount = cfg.mounts.iter().find(|m| m.target == "/home/agent/.claude").expect("explicit files mount");
+  assert!(!claude_mount.lazy);
+  assert!(!claude_mount.hybrid_tmp);
+
+  started.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_fs_daemon_injects_policy_on_projected_mount_not_explicit_files() {
+  use futures_util::StreamExt as _;
+  use needy_api_client::proto::v1::FsCreateAndWrite;
+  use needy_api_server::control::{Caller, Fs, Runs};
+  use tokio_stream::wrappers::ReceiverStream;
+
+  let started = testing::daemon().await;
+  let root = tempfile::tempdir().unwrap();
+  let ro_dir = root.path().join("readonly");
+  let claude_dir = root.path().join("claude-isolated");
+  std::fs::create_dir_all(&ro_dir).unwrap();
+  std::fs::create_dir_all(&claude_dir).unwrap();
+  std::fs::write(root.path().join("visible.txt"), b"ok").unwrap();
+  std::fs::write(root.path().join("secret.txt"), b"top-secret").unwrap();
+  std::fs::write(ro_dir.join("locked.txt"), b"locked").unwrap();
+  std::fs::write(claude_dir.join("settings.json"), b"{}").unwrap();
+
+  let root_str = root.path().to_string_lossy();
+  let ro_str = ro_dir.to_string_lossy();
+  let claude_str = claude_dir.to_string_lossy();
+
+  let profile = format!(
+    r#"
+actor: {{ driver: linux-firecracker }}
+user: {{ name: agent }}
+executors:
+  here: {{ driver: native }}
+host_fs:
+  from: executor:here
+  roots: ["{root_str}"]
+  exclude_preset: none
+  exclude: ["{root_str}/secret.txt", "{claude_str}"]
+  read_only: ["{ro_str}"]
+files:
+  claude_cfg:
+    from: executor:here:{claude_str}
+    to: actor:/home/agent/.claude
+    mode: mount
+"#
+  );
+
+  let created = Runs::create(&started.daemon, testing::new_run(&profile, started.dir.path())).await.unwrap();
+
+  // Session A: projected `host_fs` mount. Even though the guest sends empty
+  // `exclude`/`read_only`, the daemon injects the run's `host_fs` policy.
+  let (req_tx, req_rx) = tokio::sync::mpsc::channel::<SessionRequest>(32);
+  let incoming = Box::pin(ReceiverStream::new(req_rx).map(Ok::<_, tonic::Status>));
+  let mut rx = Fs::session(
+    &started.daemon,
+    Caller::Actor {
+      run: created.id.clone(),
+    },
+    incoming,
+  )
+  .await
+  .unwrap();
+
+  match trait_rpc(
+    &req_tx,
+    &mut rx,
+    1,
+    session_request::Body::Mount(FsMount {
+      executor: "here".into(),
+      source: root_str.to_string(),
+      target: root_str.to_string(),
+      writable: true,
+      lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
+    }),
+  )
+  .await
+  {
+    session_response::Body::Mounted(_) => {}
+    other => panic!("expected Mounted, got {other:?}"),
+  }
+
+  // Visible file succeeds.
+  match trait_rpc(
+    &req_tx,
+    &mut rx,
+    2,
+    session_request::Body::Lookup(FsLookup {
+      parent: ROOT_INO,
+      name: "visible.txt".into(),
+    }),
+  )
+  .await
+  {
+    session_response::Body::Entry(_) => {}
+    other => panic!("expected visible.txt Entry, got {other:?}"),
+  }
+
+  // Excluded file and excluded directory return ENOENT.
+  match trait_rpc(
+    &req_tx,
+    &mut rx,
+    3,
+    session_request::Body::Lookup(FsLookup {
+      parent: ROOT_INO,
+      name: "secret.txt".into(),
+    }),
+  )
+  .await
+  {
+    session_response::Body::Error(e) => assert_eq!(e.errno, errno::ENOENT),
+    other => panic!("expected ENOENT for secret.txt, got {other:?}"),
+  }
+
+  match trait_rpc(
+    &req_tx,
+    &mut rx,
+    4,
+    session_request::Body::Lookup(FsLookup {
+      parent: ROOT_INO,
+      name: "claude-isolated".into(),
+    }),
+  )
+  .await
+  {
+    session_response::Body::Error(e) => assert_eq!(e.errno, errno::ENOENT),
+    other => panic!("expected ENOENT for claude-isolated, got {other:?}"),
+  }
+
+  // Read-only subtree allows lookup, rejects writes with EROFS.
+  let ro_ino = match trait_rpc(
+    &req_tx,
+    &mut rx,
+    5,
+    session_request::Body::Lookup(FsLookup {
+      parent: ROOT_INO,
+      name: "readonly".into(),
+    }),
+  )
+  .await
+  {
+    session_response::Body::Entry(e) => e.attr.unwrap().ino,
+    other => panic!("expected readonly Entry, got {other:?}"),
+  };
+
+  match trait_rpc(
+    &req_tx,
+    &mut rx,
+    6,
+    session_request::Body::CreateAndWrite(FsCreateAndWrite {
+      parent: ro_ino,
+      name: "nope.txt".into(),
+      mode: 0o644,
+      data: b"x".to_vec(),
+    }),
+  )
+  .await
+  {
+    session_response::Body::Error(e) => assert_eq!(e.errno, errno::EROFS),
+    other => panic!("expected EROFS inside read_only subtree, got {other:?}"),
+  }
+  drop(req_tx);
+
+  // Session B: explicit `files:` mount at `/home/agent/.claude` is NOT blocked
+  // by `host_fs.exclude`.
+  let (req_tx2, req_rx2) = tokio::sync::mpsc::channel::<SessionRequest>(32);
+  let incoming2 = Box::pin(ReceiverStream::new(req_rx2).map(Ok::<_, tonic::Status>));
+  let mut rx2 = Fs::session(
+    &started.daemon,
+    Caller::Actor {
+      run: created.id.clone(),
+    },
+    incoming2,
+  )
+  .await
+  .unwrap();
+
+  match trait_rpc(
+    &req_tx2,
+    &mut rx2,
+    1,
+    session_request::Body::Mount(FsMount {
+      executor: "here".into(),
+      source: claude_str.to_string(),
+      target: "/home/agent/.claude".into(),
+      writable: true,
+      lock_mode: FsLockMode::Local as i32,
+      ..Default::default()
+    }),
+  )
+  .await
+  {
+    session_response::Body::Mounted(_) => {}
+    other => panic!("expected Mounted for explicit files mount, got {other:?}"),
+  }
+
+  match trait_rpc(
+    &req_tx2,
+    &mut rx2,
+    2,
+    session_request::Body::Lookup(FsLookup {
+      parent: ROOT_INO,
+      name: "settings.json".into(),
+    }),
+  )
+  .await
+  {
+    session_response::Body::Entry(_) => {}
+    other => panic!("expected settings.json Entry on explicit files mount, got {other:?}"),
+  }
+  drop(req_tx2);
+
+  started.daemon.shutdown().await;
 }

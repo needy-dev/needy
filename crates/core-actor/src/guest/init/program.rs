@@ -215,7 +215,11 @@ pub(super) async fn run_on_terminal(
   // the user. Only an immediately attached create waits; `-t` without
   // `-i` starts normally even when no client ever attaches.
   let gate = if config.wait_for_attach {
-    let path = std::env::temp_dir().join(format!("needy-driver-{}.sock", std::process::id()));
+    // Keep init's own gate socket under `/run/needy` rather than `/tmp` so a
+    // hybrid `/tmp` FUSE mount never interacts with it.
+    let dir = std::path::Path::new("/run/needy");
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join(format!("driver-{}.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&path).context("cannot bind the driving program's start gate")?;
     Some((path, listener))
   } else {
