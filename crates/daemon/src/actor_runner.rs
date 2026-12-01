@@ -946,11 +946,20 @@ async fn handle_terminal_task(
       let forward_in = tasks.spawn(async move {
         let _ = forward_stop
           .run_until_cancelled(async move {
-            while let Ok(Some(msg)) = from_control.message().await {
-              if let Some(exec) = msg.exec
-                && to_local_tx.send(exec).await.is_err()
-              {
-                break;
+            loop {
+              match from_control.message().await {
+                Ok(Some(msg)) => {
+                  if let Some(exec) = msg.exec
+                    && to_local_tx.send(exec).await.is_err()
+                  {
+                    break;
+                  }
+                }
+                Ok(None) => break,
+                Err(status) => {
+                  tracing::warn!("bridge terminal task {id}: inbound stream error: {status}");
+                  break;
+                }
               }
             }
           })

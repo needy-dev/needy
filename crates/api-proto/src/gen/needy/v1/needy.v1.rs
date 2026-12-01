@@ -213,6 +213,15 @@ pub struct FsMount {
     pub writable: bool,
     #[prost(enumeration="FsLockMode", tag="5")]
     pub lock_mode: i32,
+    /// Executor-side path patterns (`~` expanded) hidden from lookup, readdir,
+    /// prefetch, and symlink resolution on this mount. Populated by the control
+    /// daemon from the run's `host_fs` policy.
+    #[prost(string, repeated, tag="6")]
+    pub exclude: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Executor-side path patterns (`~` expanded) that reject mutating
+    /// operations with EROFS even when `writable` is true.
+    #[prost(string, repeated, tag="7")]
+    pub read_only: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FsMounted {
@@ -2080,6 +2089,15 @@ pub struct GuestMount {
     /// Command that serves SFTP on stdin and stdout on the executor.
     #[prost(string, repeated, tag="5")]
     pub sftp_command: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Skip eager background `PrefetchTree` warming on mount (set for broad
+    /// `host_fs` root projections such as `/Users` or `/Applications`).
+    #[prost(bool, tag="6")]
+    pub lazy: bool,
+    /// Keep actor-local Unix domain sockets and actor-private prefixes
+    /// (`cc-socks`, `needy-*`) on local tmpfs while forwarding ordinary files
+    /// to the executor (used for hybrid `/tmp`).
+    #[prost(bool, tag="7")]
+    pub hybrid_tmp: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GuestSensor {

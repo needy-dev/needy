@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::client::FsRpcClient;
+use super::hybrid_tmp::{DEFAULT_BACKING_DIR, HybridTmpOverlay, LocalAttr, LocalKind, S_IFIFO, S_IFMT, S_IFSOCK};
 use super::neg_cache::{DEFAULT_CAPACITY, NegativeCache};
 use super::prefetch::Prefetcher;
 use super::write_behind::WriteBehind;
@@ -808,6 +809,7 @@ pub struct NeedyFs {
   attr_cache: Arc<AttrCache>,
   prefetch_gate: Arc<PrefetchGate>,
   local_locks: LocalLockTable,
+  hybrid_tmp: Option<HybridTmpOverlay>,
   file_root: bool,
 }
 
@@ -818,6 +820,7 @@ impl NeedyFs {
     let prefetcher = Prefetcher::new(Arc::clone(&client));
     let write_behind = WriteBehind::new(Arc::clone(&client));
     let neg_cache = NegativeCache::with_case_sensitivity(DEFAULT_CAPACITY, config.entry_ttl, config.case_insensitive);
+    let hybrid_tmp = config.hybrid_tmp.then(|| HybridTmpOverlay::new(PathBuf::from(DEFAULT_BACKING_DIR), config.uid, config.gid));
     Self {
       client,
       config,
@@ -830,6 +833,7 @@ impl NeedyFs {
       attr_cache: Arc::new(AttrCache::new()),
       prefetch_gate: Arc::new(PrefetchGate::new()),
       local_locks: LocalLockTable::default(),
+      hybrid_tmp,
       file_root: false,
     }
   }
@@ -880,6 +884,31 @@ impl NeedyFs {
     }
   }
 
+  fn local_to_file_attr(&self, attr: &LocalAttr) -> FileAttr {
+    let kind = match attr.kind {
+      LocalKind::Regular => FileType::RegularFile,
+      LocalKind::Directory => FileType::Directory,
+      LocalKind::Symlink => FileType::Symlink,
+      LocalKind::Socket => FileType::Socket,
+      LocalKind::NamedPipe => FileType::NamedPipe,
+    };
+    FileAttr {
+      ino: attr.ino,
+      size: attr.size,
+      blocks: attr.blocks,
+      atime: Timestamp::new(attr.atime_sec, attr.atime_nsec),
+      mtime: Timestamp::new(attr.mtime_sec, attr.mtime_nsec),
+      ctime: Timestamp::new(attr.ctime_sec, attr.ctime_nsec),
+      kind,
+      perm: attr.perm,
+      nlink: attr.nlink,
+      uid: attr.uid,
+      gid: attr.gid,
+      rdev: 0,
+      blksize: attr.blksize,
+    }
+  }
+
   async fn invalidate_dir(&self, parent: u64) {
     self.dir_cache.invalidate_dir(&self.client, parent).await;
   }
@@ -912,7 +941,7 @@ fn proto_lock_type_to_posix(kind: i32) -> u32 {
 
 impl Filesystem for NeedyFs {
   async fn init(&self, _req: Request) -> FuseResult<ReplyInit> {
-    if self.file_root {
+    if self.file_root || self.config.lazy {
       self.prefetch_gate.finish();
     } else {
       spawn_metadata_prefetch(
@@ -944,6 +973,19 @@ impl Filesystem for NeedyFs {
     self.sync_epoch().await;
     self.prefetch_gate.wait_briefly().await;
     let name = os_str_to_string(name)?;
+    if let Some(hybrid) = &self.hybrid_tmp {
+      match hybrid.lookup(parent, &name) {
+        Ok(Some(attr)) => {
+          return Ok(ReplyEntry {
+            ttl: self.config.entry_ttl,
+            attr: self.local_to_file_attr(&attr),
+            generation: 0,
+          });
+        }
+        Err(errno) => return Err(Errno::from(errno)),
+        Ok(None) => {}
+      }
+    }
     if self.neg_cache.contains(parent, &name)
       || self.dir_cache.definitely_missing(parent, &name, self.config.case_insensitive, self.config.entry_ttl).await
     {
@@ -979,6 +1021,9 @@ impl Filesystem for NeedyFs {
   }
 
   async fn forget(&self, _req: Request, inode: Inode, nlookup: u64) {
+    if HybridTmpOverlay::is_local_ino(inode) {
+      return;
+    }
     let _ = self
       .client
       .forget(vec![FsForgetItem {
@@ -989,13 +1034,25 @@ impl Filesystem for NeedyFs {
   }
 
   async fn batch_forget(&self, _req: Request, inodes: &[(Inode, u64)]) {
-    let items = inodes.iter().map(|&(ino, nlookup)| FsForgetItem { ino, nlookup }).collect();
-    let _ = self.client.forget(items).await;
+    let items: Vec<FsForgetItem> =
+      inodes.iter().filter(|&&(ino, _)| !HybridTmpOverlay::is_local_ino(ino)).map(|&(ino, nlookup)| FsForgetItem { ino, nlookup }).collect();
+    if !items.is_empty() {
+      let _ = self.client.forget(items).await;
+    }
   }
 
   async fn getattr(&self, _req: Request, inode: Inode, fh: Option<u64>, _flags: u32) -> FuseResult<ReplyAttr> {
+    if HybridTmpOverlay::is_local_ino(inode)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let attr = hybrid.getattr(inode).map_err(Errno::from)?;
+      return Ok(ReplyAttr {
+        ttl: self.config.attr_ttl,
+        attr: self.local_to_file_attr(&attr),
+      });
+    }
     self.sync_epoch().await;
-    let remote_fh = fh.filter(|&h| !SmallFileCache::is_local_fh(h));
+    let remote_fh = fh.filter(|&h| !SmallFileCache::is_local_fh(h) && !HybridTmpOverlay::is_local_fh(h));
     let mut flushed = false;
     if let Some(fh) = remote_fh
       && self.write_behind.has_written(fh).await
@@ -1018,7 +1075,18 @@ impl Filesystem for NeedyFs {
   }
 
   async fn setattr(&self, _req: Request, inode: Inode, fh: Option<u64>, set_attr: SetAttr) -> FuseResult<ReplyAttr> {
-    let remote_fh = fh.filter(|&h| !SmallFileCache::is_local_fh(h));
+    if HybridTmpOverlay::is_local_ino(inode)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let attr = hybrid
+        .setattr(inode, set_attr.mode, set_attr.size, set_attr.atime.map(|t| (t.sec, t.nsec)), set_attr.mtime.map(|t| (t.sec, t.nsec)))
+        .map_err(Errno::from)?;
+      return Ok(ReplyAttr {
+        ttl: self.config.attr_ttl,
+        attr: self.local_to_file_attr(&attr),
+      });
+    }
+    let remote_fh = fh.filter(|&h| !SmallFileCache::is_local_fh(h) && !HybridTmpOverlay::is_local_fh(h));
     self.attr_cache.invalidate(inode).await;
     if set_attr.size.is_some() {
       if let Some(fh) = remote_fh {
@@ -1061,13 +1129,47 @@ impl Filesystem for NeedyFs {
     offset: u64,
     _lock_owner: u64,
   ) -> FuseResult<ReplyDirectoryPlus<impl Stream<Item = FuseResult<DirectoryEntryPlus>> + Send + 'a>> {
-    self.prefetch_gate.wait_briefly().await;
-    let entries = self.load_dir_entries(parent, offset).await?;
     let entry_ttl = self.config.entry_ttl;
     let attr_ttl = self.config.attr_ttl;
-    let items: Vec<FuseResult<DirectoryEntryPlus>> = entries
+    if HybridTmpOverlay::is_local_ino(parent)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let items: Vec<FuseResult<DirectoryEntryPlus>> = hybrid
+        .local_children(parent)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, child)| {
+          let entry_offset = (idx + 1) as u64;
+          if entry_offset <= offset {
+            return None;
+          }
+          let attr = self.local_to_file_attr(&child.attr);
+          Some(Ok(DirectoryEntryPlus {
+            inode: child.ino,
+            generation: 0,
+            kind: attr.kind,
+            name: OsString::from(child.name),
+            offset: entry_offset as i64,
+            attr,
+            entry_ttl,
+            attr_ttl,
+          }))
+        })
+        .collect();
+      return Ok(ReplyDirectoryPlus {
+        entries: stream::iter(items),
+      });
+    }
+
+    self.prefetch_gate.wait_briefly().await;
+    let entries = self.load_dir_entries(parent, offset).await?;
+    let local_children = self.hybrid_tmp.as_ref().map(|h| h.local_children(parent)).unwrap_or_default();
+    let local_names: HashSet<&str> = local_children.iter().map(|c| c.name.as_str()).collect();
+    let max_remote_offset = entries.iter().map(|e| e.offset).max().unwrap_or(0);
+
+    let mut items: Vec<FuseResult<DirectoryEntryPlus>> = entries
       .into_iter()
-      .filter(|e| e.offset > offset)
+      .filter(|e| e.offset > offset && !local_names.contains(e.name.as_str()))
       .filter_map(|e| {
         let raw_attr = e.attr?;
         let attr = self.to_file_attr(&raw_attr);
@@ -1084,17 +1186,43 @@ impl Filesystem for NeedyFs {
       })
       .collect();
 
+    for (idx, child) in local_children.into_iter().enumerate() {
+      let entry_offset = max_remote_offset.saturating_add((idx + 1) as u64);
+      if entry_offset <= offset {
+        continue;
+      }
+      let attr = self.local_to_file_attr(&child.attr);
+      items.push(Ok(DirectoryEntryPlus {
+        inode: child.ino,
+        generation: 0,
+        kind: attr.kind,
+        name: OsString::from(child.name),
+        offset: entry_offset as i64,
+        attr,
+        entry_ttl,
+        attr_ttl,
+      }));
+    }
+
     Ok(ReplyDirectoryPlus {
       entries: stream::iter(items),
     })
   }
 
   async fn releasedir(&self, _req: Request, inode: Inode, _fh: u64, _flags: u32) -> FuseResult<()> {
-    self.dir_cache.release_dir(inode).await;
+    if !HybridTmpOverlay::is_local_ino(inode) {
+      self.dir_cache.release_dir(inode).await;
+    }
     Ok(())
   }
 
   async fn open(&self, _req: Request, inode: Inode, flags: u32) -> FuseResult<ReplyOpen> {
+    if HybridTmpOverlay::is_local_ino(inode)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let fh = hybrid.open(inode, flags).map_err(Errno::from)?;
+      return Ok(ReplyOpen { fh, flags: 0 });
+    }
     self.sync_epoch().await;
     let access_mode = (flags as libc::c_int) & libc::O_ACCMODE;
     let is_readonly = access_mode == libc::O_RDONLY && ((flags as libc::c_int) & libc::O_TRUNC) == 0;
@@ -1124,6 +1252,14 @@ impl Filesystem for NeedyFs {
   }
 
   async fn read(&self, _req: Request, inode: Inode, fh: u64, offset: u64, size: u32) -> FuseResult<ReplyData> {
+    if HybridTmpOverlay::is_local_fh(fh)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let data = hybrid.read(fh, offset, size).map_err(Errno::from)?;
+      return Ok(ReplyData {
+        data: Bytes::from(data),
+      });
+    }
     if SmallFileCache::is_local_fh(fh) {
       let data = self.small_files.read(fh, offset, size).await.ok_or_else(|| Errno::from(libc::EBADF))?;
       return Ok(ReplyData { data });
@@ -1143,6 +1279,12 @@ impl Filesystem for NeedyFs {
     _write_flags: u32,
     _flags: u32,
   ) -> FuseResult<ReplyWrite> {
+    if HybridTmpOverlay::is_local_fh(fh)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let written = hybrid.write(fh, offset, data).map_err(Errno::from)?;
+      return Ok(ReplyWrite { written });
+    }
     self.prefetcher.invalidate_inode(inode).await;
     self.small_files.invalidate(inode).await;
     self.attr_cache.invalidate(inode).await;
@@ -1151,7 +1293,7 @@ impl Filesystem for NeedyFs {
   }
 
   async fn flush(&self, _req: Request, inode: Inode, fh: u64, lock_owner: u64) -> FuseResult<()> {
-    if SmallFileCache::is_local_fh(fh) {
+    if HybridTmpOverlay::is_local_fh(fh) || SmallFileCache::is_local_fh(fh) {
       if self.config.lock_mode != FsLockMode::Remote {
         self.local_locks.unlock_owner(inode, lock_owner);
       }
@@ -1171,7 +1313,7 @@ impl Filesystem for NeedyFs {
   }
 
   async fn fsync(&self, _req: Request, inode: Inode, fh: u64, datasync: bool) -> FuseResult<()> {
-    if SmallFileCache::is_local_fh(fh) {
+    if HybridTmpOverlay::is_local_fh(fh) || SmallFileCache::is_local_fh(fh) {
       return Ok(());
     }
     self.write_behind.flush(fh).await.map_err(Errno::from)?;
@@ -1179,6 +1321,15 @@ impl Filesystem for NeedyFs {
   }
 
   async fn release(&self, _req: Request, inode: Inode, fh: u64, _flags: u32, lock_owner: u64, _flush: bool) -> FuseResult<()> {
+    if HybridTmpOverlay::is_local_fh(fh)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      hybrid.release(fh);
+      if self.config.lock_mode != FsLockMode::Remote {
+        self.local_locks.unlock_owner(inode, lock_owner);
+      }
+      return Ok(());
+    }
     if SmallFileCache::is_local_fh(fh) {
       self.small_files.release(fh).await;
       if self.config.lock_mode != FsLockMode::Remote {
@@ -1206,8 +1357,39 @@ impl Filesystem for NeedyFs {
     rel_res.map_err(Errno::from)
   }
 
+  async fn mknod(&self, _req: Request, parent: Inode, name: &OsStr, mode: u32, _rdev: u32) -> FuseResult<ReplyEntry> {
+    let Some(hybrid) = &self.hybrid_tmp else {
+      return Err(Errno::from(libc::ENOSYS));
+    };
+    let name = os_str_to_string(name)?;
+    let ftype = mode & S_IFMT;
+    if ftype != S_IFSOCK && ftype != S_IFIFO && !hybrid.should_route_local(parent, &name) {
+      return Err(Errno::from(libc::ENOSYS));
+    }
+    self.neg_cache.invalidate(parent, &name);
+    let attr = hybrid.mknod(parent, &name, mode).map_err(Errno::from)?;
+    Ok(ReplyEntry {
+      ttl: self.config.entry_ttl,
+      attr: self.local_to_file_attr(&attr),
+      generation: 0,
+    })
+  }
+
   async fn create(&self, _req: Request, parent: Inode, name: &OsStr, mode: u32, flags: u32) -> FuseResult<ReplyCreated> {
     let name = os_str_to_string(name)?;
+    if let Some(hybrid) = &self.hybrid_tmp
+      && hybrid.should_route_local(parent, &name)
+    {
+      self.neg_cache.invalidate(parent, &name);
+      let (attr, fh) = hybrid.create(parent, &name, mode, flags).map_err(Errno::from)?;
+      return Ok(ReplyCreated {
+        ttl: self.config.entry_ttl,
+        attr: self.local_to_file_attr(&attr),
+        generation: 0,
+        fh,
+        flags: 0,
+      });
+    }
     self.neg_cache.invalidate(parent, &name);
     self.invalidate_dir(parent).await;
     let created = self
@@ -1236,6 +1418,17 @@ impl Filesystem for NeedyFs {
 
   async fn mkdir(&self, _req: Request, parent: Inode, name: &OsStr, mode: u32, _umask: u32) -> FuseResult<ReplyEntry> {
     let name = os_str_to_string(name)?;
+    if let Some(hybrid) = &self.hybrid_tmp
+      && hybrid.should_route_local(parent, &name)
+    {
+      self.neg_cache.invalidate(parent, &name);
+      let attr = hybrid.mkdir(parent, &name, mode).map_err(Errno::from)?;
+      return Ok(ReplyEntry {
+        ttl: self.config.entry_ttl,
+        attr: self.local_to_file_attr(&attr),
+        generation: 0,
+      });
+    }
     self.neg_cache.invalidate(parent, &name);
     self.invalidate_dir(parent).await;
     let entry = self.client.mkdir(parent, name, mode).await.map_err(Errno::from)?;
@@ -1250,6 +1443,11 @@ impl Filesystem for NeedyFs {
   async fn unlink(&self, _req: Request, parent: Inode, name: &OsStr) -> FuseResult<()> {
     let name = os_str_to_string(name)?;
     self.neg_cache.invalidate(parent, &name);
+    if let Some(hybrid) = &self.hybrid_tmp
+      && hybrid.unlink(parent, &name).map_err(Errno::from)?
+    {
+      return Ok(());
+    }
     self.invalidate_dir(parent).await;
     self.client.unlink(parent, name).await.map_err(Errno::from)
   }
@@ -1257,6 +1455,11 @@ impl Filesystem for NeedyFs {
   async fn rmdir(&self, _req: Request, parent: Inode, name: &OsStr) -> FuseResult<()> {
     let name = os_str_to_string(name)?;
     self.neg_cache.invalidate(parent, &name);
+    if let Some(hybrid) = &self.hybrid_tmp
+      && hybrid.rmdir(parent, &name).map_err(Errno::from)?
+    {
+      return Ok(());
+    }
     self.invalidate_dir(parent).await;
     self.client.rmdir(parent, name).await.map_err(Errno::from)
   }
@@ -1270,6 +1473,11 @@ impl Filesystem for NeedyFs {
     let new_name = os_str_to_string(new_name)?;
     self.neg_cache.invalidate(parent, &name);
     self.neg_cache.invalidate(new_parent, &new_name);
+    if let Some(hybrid) = &self.hybrid_tmp
+      && hybrid.rename(parent, &name, new_parent, &new_name).map_err(Errno::from)?
+    {
+      return Ok(());
+    }
     self.invalidate_dir(parent).await;
     if new_parent != parent {
       self.invalidate_dir(new_parent).await;
@@ -1290,6 +1498,17 @@ impl Filesystem for NeedyFs {
   async fn symlink(&self, _req: Request, parent: Inode, name: &OsStr, link: &OsStr) -> FuseResult<ReplyEntry> {
     let name = os_str_to_string(name)?;
     let link_target = os_str_to_string(link)?;
+    if let Some(hybrid) = &self.hybrid_tmp
+      && hybrid.should_route_local(parent, &name)
+    {
+      self.neg_cache.invalidate(parent, &name);
+      let attr = hybrid.symlink(parent, &name, &link_target).map_err(Errno::from)?;
+      return Ok(ReplyEntry {
+        ttl: self.config.entry_ttl,
+        attr: self.local_to_file_attr(&attr),
+        generation: 0,
+      });
+    }
     self.neg_cache.invalidate(parent, &name);
     self.invalidate_dir(parent).await;
     let entry = self.client.symlink(parent, name, link_target).await.map_err(Errno::from)?;
@@ -1302,6 +1521,14 @@ impl Filesystem for NeedyFs {
   }
 
   async fn readlink(&self, _req: Request, inode: Inode) -> FuseResult<ReplyData> {
+    if HybridTmpOverlay::is_local_ino(inode)
+      && let Some(hybrid) = &self.hybrid_tmp
+    {
+      let data = hybrid.readlink(inode).map_err(Errno::from)?;
+      return Ok(ReplyData {
+        data: Bytes::from(data),
+      });
+    }
     let target = self.client.readlink(inode).await.map_err(Errno::from)?;
     Ok(ReplyData {
       data: Bytes::from(target.into_bytes()),
@@ -1484,6 +1711,8 @@ pub async fn spawn_mount(client: Arc<FsRpcClient>, mut config: MountConfig) -> R
       target: config.target.clone(),
       writable: config.writable,
       lock_mode: config.lock_mode.into(),
+      exclude: Vec::new(),
+      read_only: Vec::new(),
     })
     .await
     .map_err(|errno| anyhow::anyhow!("FsMount failed with errno {errno}"))?;

@@ -52,12 +52,16 @@ impl<'p> Rules<'p> {
     let effective = launcher::resolve(profile, &self.resolvers, &ctx.argv);
     let mut state = Accumulated::default();
     let mut matched = Vec::new();
+    let mut matched_specific = false;
     for (index, rule) in profile.commands.iter().enumerate() {
       let Some(m) = self.commands[index].matches(&effective) else {
         continue;
       };
       if !when::holds(&rule.when, self.under[index].as_ref(), &m, ctx, &effective) {
         continue;
+      }
+      if !matches!(rule.matcher.trim(), "**" | "*") {
+        matched_specific = true;
       }
       let actions = combine(profile, &rule.actions);
       state.apply(&actions, &m);
@@ -70,6 +74,11 @@ impl<'p> Rules<'p> {
     let explicit = state.deny.is_some() || state.placement.is_some();
     let outcome = if let Some(message) = &state.deny {
       Outcome::Deny(message.clone())
+    } else if !matched_specific && shell::is_actor_clipboard_command(&effective) {
+      // Guest clipboard shims (`/run/needy/tools/{xclip,wl-paste}`) and
+      // TUI clipboard probe scripts must stay on the actor unless an explicit
+      // non-catch-all rule targets them.
+      Outcome::Run(Placement::Actor)
     } else if let Some(name) = &state.placement {
       Outcome::Run(to_placement(profile, name))
     } else if let Some(script) = shell::script(&effective).filter(|_| depth < SHELL_DEPTH) {

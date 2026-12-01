@@ -1,0 +1,370 @@
+//! Executor-side path exclusion and read-only policy for `HostFs`.
+//!
+//! Enforced uniformly in [`super::HostFs`] across macOS (`UnixFs`), Linux
+//! (`PassthroughFs`), and Windows (`WindowsFs`) backends so sensitive paths
+//! (e.g. `~/.ssh`, `~/Library/Keychains`) and conflicting local agent configs
+//! (e.g. `~/.claude`, `~/.claude.json`) are hidden from lookup, directory
+//! listing, tree prefetch, and symlink resolution, and read-only subtrees
+//! reject mutating operations with `EROFS`.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use needy_api_proto::v1::FsForgetItem;
+
+use super::ROOT_INO;
+
+/// Compiled exclude and read-only path rules anchored at a mount's executor root.
+#[derive(Debug, Clone)]
+pub struct PathPolicy {
+  /// Normalized mount roots: the raw path as requested and (when different,
+  /// e.g. macOS `/tmp` -> `/private/tmp`) its canonicalized form.
+  roots: Vec<String>,
+  exclude: Vec<String>,
+  read_only: Vec<String>,
+}
+
+impl PathPolicy {
+  /// Builds a `PathPolicy` for `mount_root`. Patterns starting with `~` are
+  /// expanded against the current executor user's home directory when known.
+  pub fn new(mount_root: &Path, exclude: Vec<String>, read_only: Vec<String>) -> Self {
+    let raw = normalize_abs(&mount_root.to_string_lossy());
+    let mut roots = vec![raw.clone()];
+    if let Ok(canon) = std::fs::canonicalize(mount_root) {
+      let canon_str = normalize_abs(&canon.to_string_lossy());
+      if canon_str != raw {
+        roots.push(canon_str);
+      }
+    }
+    let home = crate::driver::home();
+    let normalize_rules = |rules: Vec<String>| -> Vec<String> {
+      rules.into_iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).map(|r| expand_rule(&r, &home)).collect()
+    };
+    Self {
+      roots,
+      exclude: normalize_rules(exclude),
+      read_only: normalize_rules(read_only),
+    }
+  }
+
+  /// True when neither `exclude` nor `read_only` rules are configured.
+  pub fn is_empty(&self) -> bool {
+    self.exclude.is_empty() && self.read_only.is_empty()
+  }
+
+  /// True when `rel_path` (relative to the mount root, no leading `/`) is
+  /// hidden by an `exclude` rule.
+  pub fn is_excluded(&self, rel_path: &str) -> bool {
+    self.matches_any(&self.exclude, rel_path)
+  }
+
+  /// True when `rel_path` falls under a `read_only` rule.
+  pub fn is_read_only(&self, rel_path: &str) -> bool {
+    self.matches_any(&self.read_only, rel_path)
+  }
+
+  /// True when an absolute path (such as a resolved symlink target) matches
+  /// an `exclude` rule.
+  pub fn is_excluded_absolute(&self, abs_path: &Path) -> bool {
+    if self.exclude.is_empty() {
+      return false;
+    }
+    let abs = normalize_abs(&abs_path.to_string_lossy());
+    for rule in &self.exclude {
+      if match_abs_rule(rule, &abs) {
+        return true;
+      }
+    }
+    // Also check relative rules when `abs` lies inside one of our mount roots.
+    for root in &self.roots {
+      let rel = if root.is_empty() {
+        abs.strip_prefix('/')
+      } else if abs == *root {
+        Some("")
+      } else {
+        abs.strip_prefix(&format!("{root}/"))
+      };
+      if let Some(rel) = rel
+        && self.exclude.iter().any(|rule| !rule.starts_with('/') && match_rel_rule(rule, rel))
+      {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Resolves a symlink target `link_target` encountered at `link_rel_path`
+  /// (relative to the mount root) and checks whether the resolved target hits
+  /// an excluded path.
+  pub fn symlink_targets_excluded(&self, link_rel_path: &str, link_target: &str) -> bool {
+    if self.exclude.is_empty() {
+      return false;
+    }
+    let target_path = Path::new(link_target);
+    if target_path.is_absolute() {
+      if self.is_excluded_absolute(target_path) {
+        return true;
+      }
+      if let Ok(canon) = std::fs::canonicalize(target_path)
+        && self.is_excluded_absolute(&canon)
+      {
+        return true;
+      }
+      return false;
+    }
+    // Relative symlink: resolve against the symlink's parent directory on the
+    // mount root (both raw and canonical roots).
+    let parent_rel = Path::new(link_rel_path).parent().unwrap_or_else(|| Path::new(""));
+    for root in &self.roots {
+      let base = if root.is_empty() {
+        PathBuf::from("/").join(parent_rel)
+      } else {
+        PathBuf::from(root).join(parent_rel)
+      };
+      let joined = normalize_lexically(&base.join(target_path));
+      if self.is_excluded_absolute(&joined) {
+        return true;
+      }
+      if let Ok(canon) = std::fs::canonicalize(&joined)
+        && self.is_excluded_absolute(&canon)
+      {
+        return true;
+      }
+    }
+    false
+  }
+
+  fn matches_any(&self, rules: &[String], rel_path: &str) -> bool {
+    if rules.is_empty() {
+      return false;
+    }
+    let rel = rel_path.trim_matches('/');
+    for rule in rules {
+      if rule.starts_with('/') {
+        for root in &self.roots {
+          let abs = join_abs(root, rel);
+          if match_abs_rule(rule, &abs) {
+            return true;
+          }
+        }
+      } else if match_rel_rule(rule, rel) {
+        return true;
+      }
+    }
+    false
+  }
+}
+
+/// Tracks `ino -> rel_path` inside `HostFs` while a [`PathPolicy`] is active,
+/// mirroring FUSE lookup/forget/rename lifecycles.
+pub(crate) struct InodePaths {
+  entries: HashMap<u64, InodePathEntry>,
+}
+
+struct InodePathEntry {
+  rel_path: String,
+  nlookup: u64,
+}
+
+impl Default for InodePaths {
+  fn default() -> Self {
+    let mut entries = HashMap::new();
+    entries.insert(
+      ROOT_INO,
+      InodePathEntry {
+        rel_path: String::new(),
+        nlookup: 1,
+      },
+    );
+    Self { entries }
+  }
+}
+
+impl InodePaths {
+  pub(crate) fn get(&self, ino: u64) -> Option<&str> {
+    self.entries.get(&ino).map(|e| e.rel_path.as_str())
+  }
+
+  pub(crate) fn record(&mut self, ino: u64, rel_path: String) {
+    if ino == ROOT_INO {
+      return;
+    }
+    self
+      .entries
+      .entry(ino)
+      .and_modify(|entry| {
+        entry.rel_path = rel_path.clone();
+        entry.nlookup = entry.nlookup.saturating_add(1);
+      })
+      .or_insert(InodePathEntry {
+        rel_path,
+        nlookup: 1,
+      });
+  }
+
+  pub(crate) fn forget(&mut self, items: &[FsForgetItem]) {
+    for item in items {
+      if item.ino == ROOT_INO {
+        continue;
+      }
+      if let Some(entry) = self.entries.get_mut(&item.ino) {
+        entry.nlookup = entry.nlookup.saturating_sub(item.nlookup);
+        if entry.nlookup == 0 {
+          self.entries.remove(&item.ino);
+        }
+      }
+    }
+  }
+
+  pub(crate) fn apply_rename(&mut self, old_rel: &str, new_rel: &str, exchange: bool) {
+    let old_prefix = format!("{old_rel}/");
+    let new_prefix = format!("{new_rel}/");
+    for entry in self.entries.values_mut() {
+      if entry.rel_path == old_rel {
+        entry.rel_path = new_rel.to_string();
+      } else if let Some(rest) = entry.rel_path.strip_prefix(&old_prefix) {
+        entry.rel_path = format!("{new_rel}/{rest}");
+      } else if exchange {
+        if entry.rel_path == new_rel {
+          entry.rel_path = old_rel.to_string();
+        } else if let Some(rest) = entry.rel_path.strip_prefix(&new_prefix) {
+          entry.rel_path = format!("{old_rel}/{rest}");
+        }
+      }
+    }
+  }
+}
+
+pub(crate) fn join_rel(parent: &str, name: &str) -> String {
+  if parent.is_empty() {
+    name.to_string()
+  } else {
+    format!("{parent}/{name}")
+  }
+}
+
+fn expand_rule(rule: &str, home: &str) -> String {
+  let replaced = rule.replace('\\', "/");
+  let expanded = if replaced == "~" || replaced.starts_with("~/") {
+    crate::driver::expand_home(&replaced, home)
+  } else {
+    replaced
+  };
+  if expanded.starts_with('/') {
+    normalize_abs(&expanded)
+  } else {
+    expanded.trim_end_matches('/').to_string()
+  }
+}
+
+fn normalize_abs(path: &str) -> String {
+  let slash = path.replace('\\', "/");
+  let trimmed = slash.trim_end_matches('/');
+  if trimmed.is_empty() {
+    String::new()
+  } else {
+    trimmed.to_string()
+  }
+}
+
+fn join_abs(root: &str, rel: &str) -> String {
+  if rel.is_empty() {
+    if root.is_empty() {
+      "/".to_string()
+    } else {
+      root.to_string()
+    }
+  } else if root.is_empty() {
+    format!("/{rel}")
+  } else {
+    format!("{root}/{rel}")
+  }
+}
+
+fn match_abs_rule(rule: &str, abs: &str) -> bool {
+  let rule = rule.trim_end_matches('/');
+  if rule.is_empty() {
+    return true;
+  }
+  if abs == rule || abs.starts_with(&format!("{rule}/")) {
+    return true;
+  }
+  needy_common::filter::matches(rule, abs)
+}
+
+fn match_rel_rule(rule: &str, rel: &str) -> bool {
+  let rule = rule.trim_end_matches('/');
+  if rule.is_empty() || rel.is_empty() {
+    return false;
+  }
+  if needy_common::filter::matches(rule, rel) {
+    return true;
+  }
+  // Treat plain directory/name exclusions (e.g. `.ssh` or `Documents/private`)
+  // as matching the entire subtree beneath that directory as well.
+  if !rule.contains(['*', '?', '[', '{'])
+    && (rel == rule || rel.starts_with(&format!("{rule}/")) || rel.ends_with(&format!("/{rule}")) || rel.contains(&format!("/{rule}/")))
+  {
+    return true;
+  }
+  false
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+  let mut out = PathBuf::new();
+  for comp in path.components() {
+    match comp {
+      Component::Prefix(p) => out.push(p.as_os_str()),
+      Component::RootDir => out.push(comp.as_os_str()),
+      Component::CurDir => {}
+      Component::ParentDir => {
+        out.pop();
+      }
+      Component::Normal(s) => out.push(s),
+    }
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn policy_matches_absolute_relative_and_subtrees() {
+    let policy = PathPolicy::new(
+      Path::new("/Users"),
+      vec![
+        "/Users/alice/.ssh".into(),
+        "/Users/alice/.claude".into(),
+        "/Users/alice/.claude.json".into(),
+        "**/.env.production".into(),
+        "Library/Caches".into(),
+      ],
+      vec!["/Users/alice/readonly".into()],
+    );
+
+    assert!(policy.is_excluded("alice/.ssh"));
+    assert!(policy.is_excluded("alice/.ssh/id_ed25519"));
+    assert!(policy.is_excluded("alice/.claude"));
+    assert!(policy.is_excluded("alice/.claude/settings.json"));
+    assert!(policy.is_excluded("alice/.claude.json"));
+    assert!(!policy.is_excluded("alice/.claude-other"));
+    assert!(policy.is_excluded("alice/repo/.env.production"));
+    assert!(policy.is_excluded("alice/Library/Caches/pip/wheels"));
+    assert!(!policy.is_excluded("alice/repo/src/main.rs"));
+
+    assert!(policy.is_read_only("alice/readonly"));
+    assert!(policy.is_read_only("alice/readonly/file.txt"));
+    assert!(!policy.is_read_only("alice/repo/file.txt"));
+  }
+
+  #[test]
+  fn policy_catches_absolute_and_relative_symlinks_into_excluded_trees() {
+    let policy = PathPolicy::new(Path::new("/Users"), vec!["/Users/alice/.ssh".into()], Vec::new());
+
+    assert!(policy.symlink_targets_excluded("alice/repo/leak", "/Users/alice/.ssh/id_rsa"));
+    assert!(policy.symlink_targets_excluded("alice/repo/leak", "../.ssh/id_rsa"));
+    assert!(!policy.symlink_targets_excluded("alice/repo/ok", "../other/file.txt"));
+  }
+}

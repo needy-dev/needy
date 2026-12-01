@@ -550,7 +550,9 @@ impl UnixFs {
             generation,
           });
         }
-        Err(e) if e.errno == errno::ENOENT || e.errno == errno::EACCES => continue,
+        // Skip vanished entries and per-entry macOS TCC / permission errors so
+        // protected directories (e.g. `~/Library/Mail`) do not abort listing `~`.
+        Err(e) if matches!(e.errno, errno::ENOENT | errno::EACCES | errno::EPERM) => continue,
         Err(e) => return Err(e),
       }
     }

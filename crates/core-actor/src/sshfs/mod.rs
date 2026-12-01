@@ -89,6 +89,11 @@ mod linux {
     pub writable: bool,
     /// The executor's `sftp-server` command.
     pub sftp_command: Vec<String>,
+    /// Skip eager background `PrefetchTree` warming on mount.
+    pub lazy: bool,
+    /// Keep actor-local Unix sockets on local tmpfs while forwarding regular
+    /// files to the executor (hybrid `/tmp`).
+    pub hybrid_tmp: bool,
   }
 
   /// Mounts an executor directory at `m.target`, owned by the user `uid`:`gid`.

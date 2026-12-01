@@ -354,6 +354,8 @@ impl Guest for Fake {
         source: "/srv".into(),
         writable: true,
         sftp_command: vec!["sftp-server".into()],
+        lazy: false,
+        hybrid_tmp: false,
       }],
       gateway_port: 7001,
       layers: vec![

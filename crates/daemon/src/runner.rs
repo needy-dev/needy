@@ -25,9 +25,9 @@ use backon::BackoffBuilder as _;
 use futures_util::StreamExt as _;
 use needy_api_client::proto::v1::process_service_server::ProcessService as _;
 use needy_api_client::proto::v1::{
-  ControlRequest, EndRunResponse, FsLockMode, FsTaskRequest, HeartbeatRequest, JoinRequest, KillProcessResponse, ListProcessesRequest,
-  ProcessInfo, RunnerReport, SessionRequest, SessionResponse, TaskError, TaskRequest, TaskResult, control_request, control_response,
-  fs_task_request, runner_task, task_request, task_result,
+  ControlRequest, EndRunResponse, FsTaskRequest, HeartbeatRequest, JoinRequest, KillProcessResponse, ListProcessesRequest, ProcessInfo,
+  RunnerReport, SessionRequest, SessionResponse, TaskError, TaskRequest, TaskResult, control_request, control_response, fs_task_request,
+  runner_task, task_request, task_result,
 };
 use needy_api_client::{Client, Kind};
 use needy_api_server::control::{ControlError, RunnerHost};
@@ -1077,11 +1077,7 @@ async fn fs_task(client: Client, id: u64, activity_hook: Option<Arc<ActivityHook
 
   let serve = async move {
     let incoming = ReceiverStream::new(req_rx);
-    needy_core_executor::fs::HostFs::serve_stream(incoming, resp_tx, |mount| {
-      let lock_mode = FsLockMode::try_from(mount.lock_mode).unwrap_or(FsLockMode::Local);
-      needy_core_executor::fs::HostFs::open(&mount.source, mount.writable, lock_mode)
-    })
-    .await;
+    needy_core_executor::fs::HostFs::serve_stream(incoming, resp_tx, needy_core_executor::fs::HostFs::open_mount).await;
   };
 
   let send_up = {

@@ -32,6 +32,8 @@ fn mounts(daemon: &Daemon, run: &Run) -> Vec<GuestMount> {
       source: m.source,
       writable: m.writable,
       sftp_command: m.sftp_command,
+      lazy: m.lazy,
+      hybrid_tmp: m.hybrid_tmp,
     })
     .collect()
 }
@@ -81,9 +83,10 @@ impl Guest for Daemon {
     let user = &profile.user;
     let home = format!("/home/{}", user.name);
     let mounts = mounts(self, &run);
-    // The workspace, else the home directory: init mounts a fresh home, so
-    // nothing else is sure to exist.
-    let cwd = profile.actor.workspace.as_ref().map_or(home, |w| w.path.clone());
+    // Prefer the real executor workspace path when `host_fs` is enabled with
+    // `cwd: identity` (while keeping the actor's `$HOME` independent), else
+    // the workspace path, else the actor's home directory.
+    let cwd = crate::host_fs::identity_cwd(&run).or_else(|| profile.actor.workspace.as_ref().map(|w| w.path.clone())).unwrap_or(home);
     let mut copy_in = Vec::new();
     let mut mirror_out = Vec::new();
     for (name, mapping) in &profile.files.mappings {

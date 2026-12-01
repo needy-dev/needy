@@ -7,6 +7,8 @@
 pub mod client;
 #[cfg(target_os = "linux")]
 pub mod fuse;
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(crate) mod hybrid_tmp;
 pub mod neg_cache;
 pub mod prefetch;
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -107,6 +109,11 @@ pub struct MountConfig {
   pub entry_ttl: Duration,
   /// Whether the remote executor filesystem is case-insensitive (set from `FsMounted`).
   pub case_insensitive: bool,
+  /// Skip eager background `PrefetchTree` warming on mount (for broad `host_fs` roots).
+  pub lazy: bool,
+  /// Keep actor-local Unix domain sockets and actor-private prefixes on local
+  /// tmpfs while forwarding ordinary files to the executor (hybrid `/tmp`).
+  pub hybrid_tmp: bool,
 }
 
 impl MountConfig {
@@ -129,6 +136,8 @@ impl MountConfig {
       attr_ttl: Self::DEFAULT_ATTR_TTL,
       entry_ttl: Self::DEFAULT_ENTRY_TTL,
       case_insensitive: false,
+      lazy: false,
+      hybrid_tmp: false,
     }
   }
 }
@@ -175,6 +184,8 @@ pub async fn mount(client: &needy_api_client::Client, config: MountConfig) -> an
     target: config.target.clone(),
     writable: config.writable,
     lock_mode: config.lock_mode.into(),
+    exclude: Vec::new(),
+    read_only: Vec::new(),
   };
   let reconnect_client = client.clone();
   let connector: client::SessionConnector = std::sync::Arc::new(move || {
@@ -212,6 +223,8 @@ pub async fn mount_workspace(client: &needy_api_client::Client, m: &crate::sshfs
   }
 
   let mut config = MountConfig::new(m.target.clone(), m.executor.clone(), m.source.clone(), m.writable, uid, gid);
+  config.lazy = m.lazy;
+  config.hybrid_tmp = m.hybrid_tmp;
   if let Some(ttl) = parse_ttl_secs(std::env::var(FS_TTL_ENV).ok().as_deref()) {
     config.attr_ttl = ttl;
     config.entry_ttl = ttl;

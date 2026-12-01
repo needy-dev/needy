@@ -294,7 +294,10 @@ impl Client {
   }
 
   pub fn guest(&self) -> GuestServiceClient<Service> {
-    GuestServiceClient::new(self.service())
+    // `GuestService.TerminalTask` tunnels interactive `ExecRequest`/`ExecResponse`
+    // streams (including `ClipboardResponse` and `StageFile` up to 20 MiB), so
+    // it must not inherit tonic's default 4 MiB message size cap.
+    GuestServiceClient::new(self.service()).max_decoding_message_size(usize::MAX).max_encoding_message_size(usize::MAX)
   }
 
   pub fn fs(&self) -> FsServiceClient<Service> {

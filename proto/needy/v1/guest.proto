@@ -167,6 +167,13 @@ message GuestMount {
   bool writable = 4;
   // Command that serves SFTP on stdin and stdout on the executor.
   repeated string sftp_command = 5;
+  // Skip eager background `PrefetchTree` warming on mount (set for broad
+  // `host_fs` root projections such as `/Users` or `/Applications`).
+  bool lazy = 6;
+  // Keep actor-local Unix domain sockets and actor-private prefixes
+  // (`cc-socks`, `needy-*`) on local tmpfs while forwarding ordinary files
+  // to the executor (used for hybrid `/tmp`).
+  bool hybrid_tmp = 7;
 }
 
 message GuestSensor {

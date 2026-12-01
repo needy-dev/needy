@@ -79,6 +79,15 @@ fn shim_parses_wl_paste_and_xclip_flags() {
     }
   );
   assert_eq!(
+    parse_args(Tool::WlPaste, &s(&["-timage/png"])).unwrap(),
+    Action::Read {
+      mime_types: vec!["image/png".into()],
+      append_newline: true,
+    }
+  );
+  assert!(matches!(parse_args(Tool::WlPaste, &s(&["--version"])).unwrap(), Action::Version(_)));
+  assert!(matches!(parse_args(Tool::Xclip, &s(&["-version"])).unwrap(), Action::Version(_)));
+  assert_eq!(
     parse_args(Tool::WlPaste, &s(&[])).unwrap(),
     Action::Read {
       mime_types: vec!["text/plain;charset=utf-8".into(), "text/plain".into()],

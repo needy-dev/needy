@@ -124,6 +124,26 @@ pub fn profile(profile: &Profile) -> Vec<Finding> {
       findings.push(Finding::error(format!("run_files names unknown file mapping {name:?}")));
     }
   }
+  if let Some(host_fs) = &profile.host_fs {
+    let target_exec = host_fs.executor_name();
+    if target_exec.is_empty() {
+      findings.push(Finding::error("host_fs.from must name an executor (e.g. `executor:local`)"));
+    } else if !executor(target_exec) {
+      findings.push(Finding::error(format!("host_fs.from names unknown executor {target_exec:?}")));
+    }
+    let actor_home = profile.user.home();
+    let actor_home_trimmed = trim(&actor_home);
+    for root in &host_fs.roots {
+      let trimmed = root.trim();
+      if !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")) {
+        findings.push(Finding::error(format!("host_fs.roots entry {root:?} must be absolute or start with `~`")));
+      } else if crate::profile::is_protected_actor_root(trimmed) {
+        findings.push(Finding::error(format!("host_fs.roots cannot shadow actor system root {trimmed:?}")));
+      } else if trim(trimmed) == actor_home_trimmed {
+        findings.push(Finding::error(format!("host_fs.roots cannot shadow the actor's own home directory {actor_home_trimmed:?}")));
+      }
+    }
+  }
   for (name, preset) in &profile.presets {
     check_actions(profile, &format!("presets.{name}"), preset, &mut findings);
   }

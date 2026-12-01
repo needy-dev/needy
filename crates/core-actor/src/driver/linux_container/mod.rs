@@ -388,6 +388,8 @@ impl LinuxContainer {
           source: m.source.clone(),
           writable: m.writable,
           sftp_command: m.sftp_command.clone(),
+          lazy: m.lazy,
+          hybrid_tmp: m.hybrid_tmp,
         };
         if let Err(source) = crate::fs::mount_workspace(&client, &mount, uid, gid).await {
           let mut points: Vec<PathBuf> = made.into_iter().map(|(point, _)| point).collect();

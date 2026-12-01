@@ -23,8 +23,9 @@ use tokio_util::sync::CancellationToken;
 use super::attachments::MAX_ATTACHMENT_BYTES;
 
 /// How long a guest shim waits for the active client to answer a clipboard
-/// request before failing cleanly.
-pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
+/// request before failing cleanly. Accommodates macOS Retina TIFF-to-PNG
+/// encoding and multi-megabyte uploads over remote SSH/WAN links.
+pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum IPC frame accepted over `/run/needy/clipboard.sock` (payload cap +
 /// protobuf overhead).

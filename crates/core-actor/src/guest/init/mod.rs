@@ -212,9 +212,15 @@ async fn boot(container: bool) -> Result<()> {
       source: m.source.clone(),
       writable: m.writable,
       sftp_command: m.sftp_command.clone(),
+      lazy: m.lazy,
+      hybrid_tmp: m.hybrid_tmp,
     };
     if let Err(e) = crate::fs::mount_workspace(&client, &mount, user.uid, user.gid).await {
-      tracing::warn!("mount {}: {e:#}", m.target);
+      if m.lazy {
+        tracing::debug!("skipping optional host_fs mount {}: {e:#}", m.target);
+      } else {
+        tracing::warn!("mount {}: {e:#}", m.target);
+      }
     }
   }
   let gateway = if container {

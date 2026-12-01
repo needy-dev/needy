@@ -63,6 +63,13 @@ message FsMount {
   string target = 3;
   bool writable = 4;
   FsLockMode lock_mode = 5;
+  // Executor-side path patterns (`~` expanded) hidden from lookup, readdir,
+  // prefetch, and symlink resolution on this mount. Populated by the control
+  // daemon from the run's `host_fs` policy.
+  repeated string exclude = 6;
+  // Executor-side path patterns (`~` expanded) that reject mutating
+  // operations with EROFS even when `writable` is true.
+  repeated string read_only = 7;
 }
 
 message FsMounted {

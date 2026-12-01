@@ -62,6 +62,8 @@ pub mod gateway_tcp;
 #[cfg(unix)]
 mod guest;
 #[cfg(unix)]
+mod host_fs;
+#[cfg(unix)]
 mod image;
 #[cfg(unix)]
 mod link;

@@ -5,6 +5,7 @@ mod actor;
 mod chaos;
 mod executor;
 mod files;
+mod host_fs;
 mod network;
 mod rules;
 mod runner;
@@ -20,6 +21,10 @@ pub use actor::{Actor, ActorDriver, BUILT_CONTAINER_IMAGE, CONTAINER_IMAGE, Cont
 pub use chaos::{Chaos, FILE_ERRNOS, Fault, FaultDomain, FileMatch, NetMatch, Readings, SIGNALS, valid_name as valid_fault_name};
 pub use executor::{ContainerBuild, ContainerExecutor, Cpus, Device, Executor, ExecutorDriver, Gpus, MemorySwap, Mount, OnFull, Ulimit};
 pub use files::{FileMapping, FileMode, Files, MirrorWhen, OnConflict, Side, deserialize_on_conflict};
+pub use host_fs::{
+  DEFAULT_EXCLUDES, ExcludePreset, HostFs, HostFsCwdMode, HostFsMode, HostFsTmpMode, MINIMAL_EXCLUDES, PROTECTED_ACTOR_ROOTS,
+  is_protected_actor_root,
+};
 pub use network::{ActorNetwork, NetworkPolicy, SERVICE_DOMAIN, Service, service_host};
 pub use rules::{Actions, ArgOps, EnvOps, Resolver, Rule, UnknownPolicy, When};
 pub use runner::{LabelMatch, RunnerSelector};
@@ -49,6 +54,9 @@ pub struct Profile {
   pub commands: Vec<Rule>,
   #[serde(default)]
   pub files: Files,
+  /// Opt-in identity-path projection of an executor's filesystem into the actor.
+  #[serde(default)]
+  pub host_fs: Option<HostFs>,
   /// The mappings this run uses; empty means all of them.
   #[serde(default)]
   pub run_files: Vec<String>,

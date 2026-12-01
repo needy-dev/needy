@@ -1235,6 +1235,7 @@ async fn serve_stream_mounts_and_handles_concurrent_requests() {
         target: "/workspace".into(),
         writable: true,
         lock_mode: v1::FsLockMode::Local as i32,
+        ..Default::default()
       })),
     }))
     .await
@@ -1523,4 +1524,194 @@ async fn windows_posix_unlink_rename_case_aliasing_invalid_names_binary_and_advi
     }),
   )
   .await;
+}
+
+#[tokio::test]
+async fn host_fs_path_policy_enforces_excludes_symlinks_and_read_only() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir_all(tmp.path().join("alice/.ssh")).unwrap();
+  std::fs::write(tmp.path().join("alice/.ssh/id_ed25519"), b"secret-key").unwrap();
+  std::fs::create_dir_all(tmp.path().join("alice/.claude")).unwrap();
+  std::fs::write(tmp.path().join("alice/.claude/settings.json"), b"{}").unwrap();
+  std::fs::write(tmp.path().join("alice/.claude.json"), b"{}").unwrap();
+  std::fs::create_dir_all(tmp.path().join("alice/repo")).unwrap();
+  std::fs::write(tmp.path().join("alice/repo/main.rs"), b"fn main() {}").unwrap();
+  std::fs::write(tmp.path().join("alice/repo/.env.production"), b"SECRET=1").unwrap();
+  std::fs::create_dir_all(tmp.path().join("readonly")).unwrap();
+  std::fs::write(tmp.path().join("readonly/tool"), b"bin").unwrap();
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(tmp.path().join("alice/.ssh/id_ed25519"), tmp.path().join("alice/repo/escape_abs")).unwrap();
+    std::os::unix::fs::symlink("../.ssh/id_ed25519", tmp.path().join("alice/repo/escape_rel")).unwrap();
+  }
+
+  let mount = v1::FsMount {
+    executor: "local".into(),
+    source: tmp.path().to_string_lossy().into_owned(),
+    target: tmp.path().to_string_lossy().into_owned(),
+    writable: true,
+    lock_mode: v1::FsLockMode::Local as i32,
+    exclude: vec![
+      tmp.path().join("alice/.ssh").to_string_lossy().into_owned(),
+      tmp.path().join("alice/.claude").to_string_lossy().into_owned(),
+      tmp.path().join("alice/.claude.json").to_string_lossy().into_owned(),
+      "**/.env.production".into(),
+    ],
+    read_only: vec![tmp.path().join("readonly").to_string_lossy().into_owned()],
+  };
+  let fs = HostFs::open_mount(&mount).unwrap();
+
+  let alice = match call(
+    &fs,
+    v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: "alice".into(),
+    }),
+  )
+  .await
+  {
+    v1::session_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry, got {other:?}"),
+  };
+
+  // Excluded directories and files vanish from lookup and readdirplus.
+  for hidden in [".ssh", ".claude", ".claude.json"] {
+    expect_err(
+      call(
+        &fs,
+        v1::session_request::Body::Lookup(v1::FsLookup {
+          parent: alice.ino,
+          name: hidden.into(),
+        }),
+      )
+      .await,
+      errno::ENOENT,
+    );
+  }
+  let listed = match call(
+    &fs,
+    v1::session_request::Body::Readdirplus(v1::FsReadDirPlus {
+      ino: alice.ino,
+      offset: 0,
+      max_entries: 64,
+    }),
+  )
+  .await
+  {
+    v1::session_response::Body::Readdirplus(r) => r.entries,
+    other => panic!("expected Readdirplus, got {other:?}"),
+  };
+  let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+  assert_eq!(names, vec!["repo"]);
+
+  // Inside `repo`, `.env.production` and symlinks pointing into `.ssh` are hidden.
+  let repo_ino = listed[0].ino;
+  let repo_entries = match call(
+    &fs,
+    v1::session_request::Body::Readdirplus(v1::FsReadDirPlus {
+      ino: repo_ino,
+      offset: 0,
+      max_entries: 64,
+    }),
+  )
+  .await
+  {
+    v1::session_response::Body::Readdirplus(r) => r.entries,
+    other => panic!("expected Readdirplus, got {other:?}"),
+  };
+  let repo_names: Vec<&str> = repo_entries.iter().map(|e| e.name.as_str()).collect();
+  assert_eq!(repo_names, vec!["main.rs"]);
+
+  #[cfg(unix)]
+  for escape in ["escape_abs", "escape_rel"] {
+    expect_err(
+      call(
+        &fs,
+        v1::session_request::Body::Lookup(v1::FsLookup {
+          parent: repo_ino,
+          name: escape.into(),
+        }),
+      )
+      .await,
+      errno::ENOENT,
+    );
+  }
+
+  // `read_only` subtrees allow reads but refuse mutations with EROFS.
+  let ro_dir = match call(
+    &fs,
+    v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: "readonly".into(),
+    }),
+  )
+  .await
+  {
+    v1::session_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry, got {other:?}"),
+  };
+  let ro_file = match call(
+    &fs,
+    v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: ro_dir.ino,
+      name: "tool".into(),
+    }),
+  )
+  .await
+  {
+    v1::session_response::Body::Entry(e) => e.attr.unwrap(),
+    other => panic!("expected Entry, got {other:?}"),
+  };
+  assert!(matches!(
+    call(
+      &fs,
+      v1::session_request::Body::Open(v1::FsOpen {
+        ino: ro_file.ino,
+        flags: linux_flags::O_RDONLY,
+        writeback: false,
+      }),
+    )
+    .await,
+    v1::session_response::Body::Opened(_)
+  ));
+  expect_err(
+    call(
+      &fs,
+      v1::session_request::Body::Open(v1::FsOpen {
+        ino: ro_file.ino,
+        flags: linux_flags::O_WRONLY,
+        writeback: false,
+      }),
+    )
+    .await,
+    errno::EROFS,
+  );
+  expect_err(
+    call(
+      &fs,
+      v1::session_request::Body::CreateAndWrite(v1::FsCreateAndWrite {
+        parent: ro_dir.ino,
+        name: "new.txt".into(),
+        mode: 0o644,
+        data: b"nope".to_vec(),
+      }),
+    )
+    .await,
+    errno::EROFS,
+  );
+
+  // Creating a file inside `alice/repo` (writable, not excluded) still succeeds.
+  assert!(matches!(
+    call(
+      &fs,
+      v1::session_request::Body::CreateAndWrite(v1::FsCreateAndWrite {
+        parent: repo_ino,
+        name: "ok.txt".into(),
+        mode: 0o644,
+        data: b"allowed".to_vec(),
+      }),
+    )
+    .await,
+    v1::session_response::Body::Entry(_)
+  ));
 }

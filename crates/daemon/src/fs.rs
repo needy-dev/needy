@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _};
 use needy_api_client::proto::v1::{
-  FsError, FsForgetItem, FsLockMode, FsTaskRequest, SessionRequest, SessionResponse, fs_task_request, session_request, session_response,
+  FsError, FsForgetItem, FsTaskRequest, SessionRequest, SessionResponse, fs_task_request, session_request, session_response,
 };
 use needy_api_server::control::{Caller, ControlError, FromRunner, Fs, ToRunner};
 use needy_core::chaos::Subject;
@@ -471,7 +471,7 @@ impl Daemon {
       item = requests.next() => item,
       () = cancel.cancelled() => return,
     };
-    let first = match first {
+    let mut first = match first {
       Some(Ok(req)) => req,
       Some(Err(status)) => {
         tracing::debug!("fs session stream failed before mount: {}", status.message());
@@ -479,6 +479,17 @@ impl Daemon {
       }
       None => return,
     };
+
+    if let Some(run) = &run
+      && let Some(session_request::Body::Mount(mount)) = &mut first.body
+      && let Some((exclude, read_only)) = crate::host_fs::mount_policy(run, mount)
+    {
+      // Inject daemon-enforced host_fs path policy before forwarding to any
+      // local, runner, or container executor backend so the guest cannot weaken
+      // exclusions or read-only rules.
+      mount.exclude = exclude;
+      mount.read_only = read_only;
+    }
 
     let Some(session_request::Body::Mount(ref mount)) = first.body else {
       let _ = out_tx.send(error_response(first.id, errno::EINVAL, "first request on fs session must be FsMount")).await;
@@ -563,8 +574,7 @@ impl Daemon {
         pump_fs_session(first, requests, exec_tx, responses, out_tx, filter, run, cancel).await;
       }
       Target::Local => {
-        let lock_mode = FsLockMode::try_from(mount.lock_mode).unwrap_or(FsLockMode::Local);
-        let fs = match HostFs::open(&mount.source, mount.writable, lock_mode) {
+        let fs = match HostFs::open_mount(mount) {
           Ok(fs) => fs,
           Err(err) => {
             let _ = out_tx

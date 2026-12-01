@@ -418,6 +418,7 @@ fn sample_mount_req() -> FsMount {
     target: "/home/actor/workspace".into(),
     writable: true,
     lock_mode: FsLockMode::Local.into(),
+    ..Default::default()
   }
 }
 

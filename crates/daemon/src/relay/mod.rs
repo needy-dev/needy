@@ -444,9 +444,14 @@ impl Processes for Daemon {
       out_tx.send(Ok(ExecOutput::Trace(event))).await.map_err(|_| ControlError::Internal("exec output channel closed".into()))?;
     }
     let executor = &*relay.instance.handle.executor;
-    // A run's command that no path map maps keeps the actor's directory.
+    // A run's command that no path map (nor `host_fs` identity projection)
+    // covers keeps the actor's directory.
     let unmapped_cwd = match (&run, &upstream) {
-      (Some(_), Upstream::Start(spec)) if routing::unmapped(&relay.instance, &spec.cwd) => Some(spec.cwd.clone()),
+      (Some(run), Upstream::Start(spec))
+        if routing::unmapped(&relay.instance, &spec.cwd) && !crate::host_fs::covers_path(run, &relay.instance.name, &spec.cwd) =>
+      {
+        Some(spec.cwd.clone())
+      }
       _ => None,
     };
     let read_only = matches!(

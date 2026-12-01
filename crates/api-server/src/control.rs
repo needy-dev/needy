@@ -747,6 +747,8 @@ pub struct GuestMount {
   pub source: String,
   pub writable: bool,
   pub sftp_command: Vec<String>,
+  pub lazy: bool,
+  pub hybrid_tmp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

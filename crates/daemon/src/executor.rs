@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use needy_api_client::proto::v1::{FsLockMode, SessionRequest, SessionResponse};
+use needy_api_client::proto::v1::{SessionRequest, SessionResponse};
 use needy_api_server::control::{Caller, ControlError, FromRunner, Fs, ToRunner};
 use needy_api_server::{Health, Listen, Server};
 use needy_core_executor::fs::HostFs;
@@ -41,12 +41,7 @@ impl Fs for ExecutorFs {
     let (out_tx, out_rx) = mpsc::channel::<SessionResponse>(FS_QUEUE);
     let cancel = self.cancel.clone();
     self.tasks.spawn(async move {
-      let _ = cancel
-        .run_until_cancelled(HostFs::serve_stream(requests, out_tx, |mount| {
-          let lock_mode = FsLockMode::try_from(mount.lock_mode).unwrap_or(FsLockMode::Local);
-          HostFs::open(&mount.source, mount.writable, lock_mode)
-        }))
-        .await;
+      let _ = cancel.run_until_cancelled(HostFs::serve_stream(requests, out_tx, HostFs::open_mount)).await;
     });
     Ok(Box::pin(ReceiverStream::new(out_rx)))
   }

@@ -211,7 +211,11 @@ impl Server {
 
   pub fn guest<G: Guest>(mut self, guest: Arc<G>) -> Self {
     let caller = self.caller.clone();
-    self.routes = self.routes.add_service(GuestServiceServer::new(guest::Adapter { guest, caller }));
+    // `GuestService.TerminalTask` carries bridged `ExecRequest`/`ExecResponse`
+    // payloads (such as clipboard images and staged files) beyond gRPC's 4 MiB default.
+    let service =
+      GuestServiceServer::new(guest::Adapter { guest, caller }).max_decoding_message_size(usize::MAX).max_encoding_message_size(usize::MAX);
+    self.routes = self.routes.add_service(service);
     self
   }
 
