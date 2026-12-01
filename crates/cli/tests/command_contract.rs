@@ -12,7 +12,7 @@ fn help_lists_only_the_canonical_command_groups() {
   assert_eq!(
     names,
     [
-      "config", "daemon", "client", "runner", "run", "proc", "fs", "image", "help"
+      "config", "daemon", "client", "runner", "run", "shell", "proc", "fs", "image", "help"
     ]
   );
 }
@@ -66,6 +66,10 @@ fn every_catalogued_leaf_exposes_usage_without_connecting() {
     "run chaos add",
     "run chaos ls",
     "run chaos rm",
+    "shell open",
+    "shell init",
+    "shell activate",
+    "shell deactivate",
     "proc exec",
     "proc ls",
     "proc attach",
@@ -110,6 +114,8 @@ fn local_only_commands_do_not_expose_remote_connection_flags() {
     "image rm",
     "config ls",
     "config paths",
+    "shell init",
+    "shell deactivate",
   ];
   for leaf in local_only {
     let output = Command::new(env!("CARGO_BIN_EXE_needy")).args(leaf.split_whitespace()).arg("--help").output().unwrap();
