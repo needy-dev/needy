@@ -37,6 +37,10 @@ fn scanner_completes_short_single_line_paste_and_flushes_multiline_or_large_past
   assert!(actions.iter().all(|a| matches!(a, PasteAction::Forward(_))));
 }
 
+// Ghostty's dropped paths are POSIX shell words. On Windows the test's own
+// paths hold backslashes, which `shell_words` reads as escapes, so the test
+// runs where such paths are dropped: see `TODO(paste-windows)` in `paste.rs`.
+#[cfg(unix)]
 #[test]
 fn detects_ghostty_escaped_and_quoted_local_images_and_rejects_non_images() {
   let dir = tempfile::tempdir().unwrap();
