@@ -157,7 +157,7 @@ runner's name is a DNS label. Designed in
 
 A runner dials the control plane and keeps a **control stream** open on which
 the control plane announces **tasks**; for an exec the runner opens a **task
-stream** that carries the exec. `needy exec --runner NAME` runs a command on a
+stream** that carries the exec. `needy proc exec --runner NAME` runs a command on a
 connected runner's machine. Each heartbeat reports the runner's **host**: its
 platform, CPU and the CPUID entries its KVM supports. Profiles place executors
 and actors on runners with **runner selectors**.
@@ -193,7 +193,7 @@ ID. When a run ends, the control plane tells every runner it held an
 executor on to **end the run**, and the runner kills the run's processes,
 a workspace mount's SFTP server among them. A runner that cannot reach the
 control plane keeps them for its **grace period** (2 minutes), then ends
-them itself; processes outside any run (`needy exec --runner`) are never
+them itself; processes outside any run (`needy proc exec --runner`) are never
 ended this way.
 
 ### Reconciliation
@@ -450,9 +450,9 @@ records none. `needy report` shows who started and stopped a run.
 
 One execution of a driving program in an actor, with the executor instances
 bound to it, started from a profile, and its trace and report. One RL rollout
-is one run. Every run has an actor; `needy exec --runner` runs commands on a
+is one run. Every run has an actor; `needy proc exec --runner` runs commands on a
 runner's machine without a run, and a run whose actor only waits serves
-`needy exec --run` (see
+`needy run exec` (see
 [Runners and runs](ai/references/architecture/2026-11-10-runner-and-run-design.md)).
 
 One run records one actor invocation, not each child exec or each attached
@@ -479,7 +479,7 @@ and processes it holds, to `state.db`.
 A command names a run by its ID, an ID prefix, its name or `latest` (the
 run created last), through `--run` or `RUN`, else `NEEDY_RUN`. A **live**
 run is `creating` or `running`; `run attach`, `run stop` and `run logs`
-without a run take the only live one. `exec`, `ps` and `fs cp` without a
+without a run take the only live one. `proc exec`, `proc ls` and `fs cp` without a
 run stay outside any run.
 
 A live run's **actor state** is `starting` (its driver starts it, its guest
