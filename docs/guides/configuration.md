@@ -107,8 +107,8 @@ For an unrestricted inherited home backed by a native executor on the control
 host, Feature sync mappings under that home use the original account directory
 as their store, creating it if missing. Each run still receives its own copy
 and merges it back at the end, with the Feature's filters and conflict rules.
-Explicit profile file mappings take precedence. Client/runner sources and
-projections with exclusions or read-only rules retain the existing managed
+Explicit profile file mappings take precedence. Client/remote runner sources
+and projections with exclusions or read-only rules retain the existing managed
 Feature store; automatic inheritance of those state sources is deferred until
 executor-backed, policy-aware sync is available. The report names the store
 actually used. See the [sync regression test](../../crates/daemon/src/sync_test.rs)

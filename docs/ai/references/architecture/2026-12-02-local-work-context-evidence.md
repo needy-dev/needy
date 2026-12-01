@@ -7,7 +7,7 @@
 ## 环境与范围
 
 - Apple silicon Mac，macOS arm64；daemon 使用普通用户运行。
-- 基于 `4e1fdc5` 的当前工作树，尚未提交。
+- 基于 main `c7ced2a` 的实现提交 `a48f8955cb321caa1f81bc75fd4e4e0258d48c53`；验证后仅更新随附文档。
 - 本次安装 vfkit 0.6.4，用仓库的 e2e harness 构建 Linux guest 和 VM 基础镜像。
 - 使用临时用户配置文件和临时兄弟项目目录；未使用真实工具配置或登录状态作为测试数据。
 
@@ -23,7 +23,7 @@ cargo xtask e2e --only 'macos-vz/workspace/from=executor-native' --parallel 1 --
 
 | 检查 | 结果 |
 | --- | --- |
-| 完整 workspace 测试 | 1,681 passed，0 failed，1 ignored，共 39 个 suite |
+| 完整 workspace 测试 | 1,707 passed，0 failed，1 ignored，共 40 个 suite |
 | 格式检查 | 通过；rustfmt 对仓库既有 width 设置给出非失败提示 |
 | 全 workspace / all-targets Clippy | 通过，`-D warnings` |
 | Linux guest | 通过项目 Dockerfile 构建；e2e harness 从本树重新准备 guest |
