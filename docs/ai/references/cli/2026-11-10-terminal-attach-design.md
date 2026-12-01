@@ -57,6 +57,12 @@ modes (mouse, bracketed paste, focus, keyboard protocol), then live bytes. Pipes
 and logs keep the raw buffer. `vt100` does not track the keyboard-protocol stack,
 the title or the cursor shape; a small scanner records those.
 
+Until the program has written anything, an attach gets no redraw, only live
+bytes: there is no screen to draw, and a reset with an empty screen would erase
+the client's own screen. `run create -it` attaches so every time, because init's
+start gate holds the driving program until that attach subscribes; it keeps the
+user's screen, as an exec's starting client does (fixed 2026-12-02).
+
 ### Attach behavior (G2–G7, G9)
 
 - The attach request carries the window size.
