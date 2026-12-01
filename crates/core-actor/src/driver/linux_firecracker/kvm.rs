@@ -28,14 +28,25 @@ pub fn check_kvm(path: &Path) -> Result<(), Error> {
   std::fs::OpenOptions::new().read(true).write(true).open(path).map(drop).map_err(|error| {
     Error::driver(
       ActorDriver::LinuxFirecracker,
-      format!(
-        "this host has no usable KVM: cannot open {}: {error}; a linux-firecracker actor needs it. Without KVM, use a linux-container \
-         actor (`actor: {{ driver: linux-container, container: {{ oci_runtime: runsc }} }}`); commands outside runs also work: \
-         `needy exec --runner`, `ps`, `attach`, `kill` and `fs cp`",
-        path.display()
-      ),
+      format!("this host has no usable KVM: cannot open {}: {error}; {}", path.display(), without_kvm(cfg!(target_os = "macos"))),
     )
   })
+}
+
+/// What works on a host without KVM, for the error of a linux-firecracker
+/// actor: on macOS, a macos-vz actor, since a `linux-container` actor needs
+/// a Linux host; elsewhere, a linux-container actor. Commands outside runs
+/// need no actor at all.
+fn without_kvm(macos: bool) -> &'static str {
+  if macos {
+    "a linux-firecracker actor needs Linux with KVM. On macOS, use a macos-vz actor (`actor: { driver: macos-vz }`, also in a \
+     profile that extends a `builtin:` one); commands outside runs also work: `needy proc exec --runner`, `proc ls`, `proc attach`, \
+     `proc kill` and `fs cp`"
+  } else {
+    "a linux-firecracker actor needs it. Without KVM, use a linux-container actor (`actor: { driver: linux-container, container: { \
+     oci_runtime: runsc } }`); commands outside runs also work: `needy proc exec --runner`, `proc ls`, `proc attach`, `proc kill` \
+     and `fs cp`"
+  }
 }
 
 /// This machine's CPU, and the CPUID entries its KVM supports. Other systems
