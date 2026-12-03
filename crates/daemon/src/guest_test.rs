@@ -17,6 +17,7 @@ actor:
   driver: linux-firecracker
   workspace: { path: ~/project, from: "executor:here:/srv/ws/", writable: true }
 user: { name: agent, uid: 1000, gid: 1000 }
+host_fs: false
 executors:
   here: { driver: native }
 "#;

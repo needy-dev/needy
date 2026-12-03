@@ -22,8 +22,8 @@ pub use chaos::{Chaos, FILE_ERRNOS, Fault, FaultDomain, FileMatch, NetMatch, Rea
 pub use executor::{ContainerBuild, ContainerExecutor, Cpus, Device, Executor, ExecutorDriver, Gpus, MemorySwap, Mount, OnFull, Ulimit};
 pub use files::{FileMapping, FileMode, Files, MirrorWhen, OnConflict, Side, deserialize_on_conflict};
 pub use host_fs::{
-  DEFAULT_EXCLUDES, ExcludePreset, HostFs, HostFsCwdMode, HostFsMode, HostFsTmpMode, MINIMAL_EXCLUDES, PROTECTED_ACTOR_ROOTS,
-  is_protected_actor_root,
+  DEFAULT_EXCLUDES, ExcludePreset, HostFs, HostFsCwdMode, HostFsMode, HostFsTmpMode, MACOS_DEFAULT_READ_ONLY, MINIMAL_EXCLUDES,
+  PROTECTED_ACTOR_ROOTS, is_protected_actor_root,
 };
 pub use network::{ActorNetwork, NetworkPolicy, SERVICE_DOMAIN, Service, service_host};
 pub use rules::{Actions, ArgOps, EnvOps, Resolver, Rule, UnknownPolicy, When};

@@ -39,9 +39,19 @@ async fn a_run_without_a_workspace_works_live_in_the_folder_it_was_created_in() 
   let created = Runs::create(&started.daemon, from_here(NATIVE, started.dir.path(), &folder)).await.unwrap();
 
   let config = Guest::config(&started.daemon, &created.id).await.unwrap();
-  assert_eq!(config.cwd, "/home/agent/workspace");
-  let mounts: Vec<_> = config.mounts.iter().map(|m| (m.target.as_str(), m.source.as_str(), m.writable)).collect();
-  assert_eq!(mounts, [("/home/agent/workspace", folder.to_str().unwrap(), true)]);
+  // First-class `host_fs` is active by default for native executors, so `cwd`
+  // resolves to the real folder path while `~/workspace` remains mounted too.
+  assert_eq!(config.cwd, folder.to_str().unwrap());
+  assert!(
+    config.mounts.iter().any(|m| m.target == "/home/agent/workspace" && m.source == folder.to_str().unwrap() && m.writable && !m.lazy),
+    "explicit workspace mount must remain present: {:?}",
+    config.mounts
+  );
+  assert!(
+    config.mounts.iter().any(|m| m.lazy && m.target == "/tmp" && m.hybrid_tmp),
+    "default host_fs mounts must include hybrid /tmp: {:?}",
+    config.mounts
+  );
   // Routed commands run on the same files, through the derived path map.
   let ctx = ExecContext {
     argv: vec!["python3".into(), "/home/agent/workspace/a.py".into()],
@@ -107,9 +117,12 @@ async fn a_profile_without_executors_keeps_the_actors_home() {
 #[tokio::test]
 async fn a_written_workspace_wins_over_the_folder() {
   let started = testing::daemon().await;
-  let profile = NATIVE.replace(
-    "actor: { driver: linux-firecracker }",
-    "actor: { driver: linux-firecracker, workspace: { path: ~/project, from: \"executor:here:/srv/ws\" } }",
+  let profile = format!(
+    "{}\nhost_fs: false\n",
+    NATIVE.replace(
+      "actor: { driver: linux-firecracker }",
+      "actor: { driver: linux-firecracker, workspace: { path: ~/project, from: \"executor:here:/srv/ws\" } }",
+    )
   );
 
   let created = Runs::create(&started.daemon, from_here(&profile, started.dir.path(), started.dir.path())).await.unwrap();
@@ -213,8 +226,8 @@ async fn a_client_executor_reaches_the_folder_from_another_machine() {
   let created = Runs::create(daemon, request).await.unwrap();
 
   let config = Guest::config(daemon, &created.id).await.unwrap();
-  let mounts: Vec<_> = config.mounts.iter().map(|m| (m.target.as_str(), m.source.as_str())).collect();
-  assert_eq!(mounts, [("/home/agent/workspace", folder.to_str().unwrap())]);
+  let explicit_mounts: Vec<_> = config.mounts.iter().filter(|m| !m.lazy).map(|m| (m.target.as_str(), m.source.as_str())).collect();
+  assert_eq!(explicit_mounts, [("/home/agent/workspace", folder.to_str().unwrap())]);
   Runs::stop(daemon, &created.id, needy_core::types::Principal::Operator, needy_api_server::control::StopMode::Now).await.unwrap();
 }
 

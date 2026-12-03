@@ -124,12 +124,17 @@ pub fn profile(profile: &Profile) -> Vec<Finding> {
       findings.push(Finding::error(format!("run_files names unknown file mapping {name:?}")));
     }
   }
-  if let Some(host_fs) = &profile.host_fs {
-    let target_exec = host_fs.executor_name();
-    if target_exec.is_empty() {
-      findings.push(Finding::error("host_fs.from must name an executor (e.g. `executor:local`)"));
-    } else if !executor(target_exec) {
-      findings.push(Finding::error(format!("host_fs.from names unknown executor {target_exec:?}")));
+  if let Some(host_fs) = &profile.host_fs
+    && host_fs.enabled
+  {
+    if host_fs.from.is_some() {
+      match host_fs.executor_name() {
+        None => findings.push(Finding::error("host_fs.from must name an executor (e.g. `executor:local`)")),
+        Some(target_exec) if !executor(target_exec) => {
+          findings.push(Finding::error(format!("host_fs.from names unknown executor {target_exec:?}")));
+        }
+        Some(_) => {}
+      }
     }
     let actor_home = profile.user.home();
     let actor_home_trimmed = trim(&actor_home);

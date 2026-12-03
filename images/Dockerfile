@@ -258,6 +258,9 @@ ARG BASE_ABI
 ARG UBUNTU_IMAGE
 ARG UBUNTU_DIGEST
 COPY --from=stubs /out/.needy/ /.needy/
+# Pre-create empty mountpoint directories for first-class `host_fs` mounts so
+# VM actors keep `/` strictly read-only without needing a tmpfs overlayfs.
+RUN mkdir -p /Users /Volumes /Applications /opt/homebrew /private/tmp /private/var/folders /var/folders /mnt
 LABEL needy.base-abi=$BASE_ABI \
       org.opencontainers.image.base.name=$UBUNTU_IMAGE \
       org.opencontainers.image.base.digest=$UBUNTU_DIGEST

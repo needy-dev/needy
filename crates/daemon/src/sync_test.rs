@@ -101,7 +101,7 @@ async fn a_file_mount_overlays_its_enclosing_sync_directory() {
   );
   let id = create(&started.daemon, dir, &yaml).await;
   let config = Guest::config(&started.daemon, &id).await.unwrap();
-  let targets: Vec<_> = config.mounts.iter().map(|m| m.target.as_str()).collect();
+  let targets: Vec<_> = config.mounts.iter().map(|m| m.target.as_str()).filter(|t| t.starts_with("/home/agent/.pi/agent")).collect();
   assert_eq!(
     targets,
     [

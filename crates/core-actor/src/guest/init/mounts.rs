@@ -25,6 +25,9 @@ pub(super) fn system() {
   mount("tmpfs", "/tmp", "tmpfs", nosuid, "mode=1777");
   mount("tmpfs", "/run", "tmpfs", nosuid, "mode=755");
   mount("tmpfs", "/var/tmp", "tmpfs", nosuid, "mode=1777");
+  // Writable tmpfs on `/mnt` so dynamic sub-mounts (e.g. Windows `/mnt/c`,
+  // `/mnt/d`) can be created at boot while `/` stays read-only.
+  mount("tmpfs", "/mnt", "tmpfs", nosuid, "mode=755");
 }
 
 /// The user's home: a tmpfs the user owns. The image has only its own
