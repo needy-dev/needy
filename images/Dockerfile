@@ -247,20 +247,21 @@ RUN patch -p1 < /tmp/needy.patch \
 # Agent binaries (such as `opencode`) are installed via image layers or Dev
 # Container features rather than baked into the base.
 FROM ${UBUNTU_IMAGE}@${UBUNTU_DIGEST} AS actor-userland
+# Pre-create empty mountpoint directories for first-class `host_fs` mounts in
+# the single userland layer so `actor-base` keeps exactly two layers above the
+# distribution root (verified by `.github/workflows/release.yml`).
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bash git ripgrep ca-certificates curl sshfs fuse3 iproute2 procps less file xz-utils \
       pciutils dmidecode lm-sensors util-linux \
  && rm -rf /var/lib/apt/lists/* \
- && userdel -r ubuntu 2>/dev/null; useradd -m -u 1000 -s /bin/bash agent
+ && (userdel -r ubuntu 2>/dev/null || true) && useradd -m -u 1000 -s /bin/bash agent \
+ && mkdir -p /Users /Volumes /Applications /opt/homebrew /private/tmp /private/var/folders /var/folders /mnt
 
 FROM actor-userland AS actor-base
 ARG BASE_ABI
 ARG UBUNTU_IMAGE
 ARG UBUNTU_DIGEST
 COPY --from=stubs /out/.needy/ /.needy/
-# Pre-create empty mountpoint directories for first-class `host_fs` mounts so
-# VM actors keep `/` strictly read-only without needing a tmpfs overlayfs.
-RUN mkdir -p /Users /Volumes /Applications /opt/homebrew /private/tmp /private/var/folders /var/folders /mnt
 LABEL needy.base-abi=$BASE_ABI \
       org.opencontainers.image.base.name=$UBUNTU_IMAGE \
       org.opencontainers.image.base.digest=$UBUNTU_DIGEST
