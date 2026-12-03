@@ -216,8 +216,10 @@ async fn boot(container: bool) -> Result<()> {
       hybrid_tmp: m.hybrid_tmp,
     };
     if let Err(e) = crate::fs::mount_workspace(&client, &mount, user.uid, user.gid).await {
-      if m.lazy {
-        tracing::debug!("skipping optional host_fs mount {}: {e:#}", m.target);
+      if m.lazy && is_absent_remote_mount(&e) {
+        tracing::debug!("skipping absent optional host_fs mount {}: {e:#}", m.target);
+      } else if m.lazy {
+        tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
       } else {
         tracing::warn!("mount {}: {e:#}", m.target);
       }
@@ -332,11 +334,28 @@ async fn boot(container: bool) -> Result<()> {
   Ok(())
 }
 
+/// True when a lazy `host_fs` mount failed solely because the optional source
+/// directory does not exist on the executor (e.g. `/opt/homebrew` on a Mac
+/// without Homebrew), as opposed to a local guest mountpoint error (`EROFS`,
+/// `EACCES`, or transport failure) that should surface as a warning.
+fn is_absent_remote_mount(err: &anyhow::Error) -> bool {
+  let msg = format!("{err:#}");
+  msg.contains("FsMount failed with errno 2") || msg.contains("FsMount failed (errno 2)")
+}
+
 #[cfg(test)]
 mod tests {
   use needy_api_proto::v1::{GetConfigResponse, GuestSession, UpperLayer};
 
-  use super::Session;
+  use super::{Session, is_absent_remote_mount};
+
+  #[test]
+  fn absent_remote_mount_distinguishes_remote_enoent_from_local_erofs() {
+    assert!(is_absent_remote_mount(&anyhow::anyhow!("FsMount failed with errno 2")));
+    assert!(is_absent_remote_mount(&anyhow::anyhow!("FsMount failed (errno 2): No such file or directory")));
+    assert!(!is_absent_remote_mount(&anyhow::anyhow!("cannot create /Users: Read-only file system (os error 30)")));
+    assert!(!is_absent_remote_mount(&anyhow::anyhow!("FsMount failed with errno 13")));
+  }
 
   #[test]
   fn unset_session_defaults_to_disposable_and_routed() {

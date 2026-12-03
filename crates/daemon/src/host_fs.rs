@@ -1,15 +1,20 @@
-//! Opt-in identity-path projection of an executor's filesystem into an actor
-//! (`profile.host_fs`).
+//! First-class identity-path projection of an executor's filesystem into an
+//! actor (`profile.host_fs`, enabled by default for native executors).
 //!
 //! Projects non-OS executor roots at identical paths inside the actor (while
 //! keeping Linux actor system directories and the actor's own `$HOME` intact),
 //! derives the real executor workspace path as `cwd` when `cwd: identity`, and
 //! injects daemon-enforced `exclude` / `read_only` rules into `FsMount`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use needy_api_client::proto::v1::FsMount;
-use needy_config::profile::{FileMode, HostFsCwdMode, HostFsTmpMode, Side as FileSide, is_protected_actor_root};
+use needy_config::profile::{
+  ActorDriver, ExecutorDriver, FileMode, HostFs, HostFsCwdMode, HostFsTmpMode, MACOS_DEFAULT_READ_ONLY, Side as FileSide,
+  is_protected_actor_root,
+};
 use needy_core_actor::driver::HostMount;
 
 use crate::pool::Instance;
@@ -28,6 +33,9 @@ const MACOS_AUTO_ROOTS: &[&str] = &[
 /// the actor's own `/home/<user>`).
 const LINUX_AUTO_ROOTS: &[&str] = &["/mnt", "/media", "/srv", "/data", "/opt"];
 
+// TODO(host_fs-windows): add `ExecutorOs::Windows` with WSL-style `/mnt/<drive>`
+// projection, `WindowsFs::readlink` symlinkroot rewriting, and bidirectional
+// drive `path_map` conversion once Windows `host_fs` support is scheduled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExecutorOs {
   Macos,
@@ -46,6 +54,71 @@ fn detect_os(instance: &Instance) -> ExecutorOs {
   } else {
     ExecutorOs::Linux
   }
+}
+
+/// Effective `host_fs` configuration and target native executor instance for
+/// `run`.
+///
+/// - When `profile.host_fs` is explicitly disabled (`host_fs: false` or
+///   `enabled: false`), returns `None`.
+/// - When `profile.host_fs` is omitted, defaults to enabled for the run's
+///   default native executor (or sole native executor when `executors.len() == 1`).
+/// - When `profile.host_fs` is enabled with `from` omitted, resolves the same
+///   default/sole native executor.
+struct Effective<'a> {
+  host_fs: Cow<'a, HostFs>,
+  exec_name: String,
+  instance: Arc<Instance>,
+}
+
+fn default_native_executor_name(run: &Run) -> Option<String> {
+  if let Some(name) = &run.profile.default_executor {
+    let is_native = run.profile.executors.get(name).is_some_and(|e| e.driver == ExecutorDriver::Native);
+    return is_native.then(|| name.clone());
+  }
+  if run.profile.executors.len() == 1 {
+    let (name, exec) = run.profile.executors.iter().next()?;
+    return (exec.driver == ExecutorDriver::Native).then(|| name.clone());
+  }
+  None
+}
+
+fn resolve(run: &Run) -> Option<Effective<'_>> {
+  let host_fs = match &run.profile.host_fs {
+    Some(h) if !h.enabled => return None,
+    Some(h) => Cow::Borrowed(h),
+    None => {
+      // `linux-container` mounts on the daemon host (requiring Linux FUSE/sshfs
+      // on the daemon machine) rather than inside a VM guest, so auto-default
+      // `host_fs` applies only to guest-mounted actor drivers.
+      if run.profile.actor.driver == ActorDriver::LinuxContainer {
+        return None;
+      }
+      Cow::Owned(HostFs::default())
+    }
+  };
+  let exec_name = match host_fs.executor_name() {
+    Some(name) => name.to_string(),
+    None => default_native_executor_name(run)?,
+  };
+  let instance = run.executor(&exec_name)?;
+  Some(Effective {
+    host_fs,
+    exec_name,
+    instance,
+  })
+}
+
+fn effective_read_only(host_fs: &HostFs, instance: &Instance) -> Vec<String> {
+  let mut out = expand_list(instance, &host_fs.read_only);
+  if host_fs.roots.is_empty() && detect_os(instance) == ExecutorOs::Macos {
+    for &ro in MACOS_DEFAULT_READ_ONLY {
+      if !out.iter().any(|existing| trim_root(existing) == ro) {
+        out.push(ro.to_string());
+      }
+    }
+  }
+  out
 }
 
 fn trim_root(path: &str) -> String {
@@ -82,23 +155,23 @@ fn explicit_mount_targets(run: &Run) -> HashSet<String> {
   targets
 }
 
-/// Builds the identity-path `HostMount`s declared by `run.profile.host_fs`.
+/// Builds the identity-path `HostMount`s for `run` (active by default for
+/// native executors unless opted out with `host_fs: false`).
 ///
 /// Explicit `files:` mounts targeting the same path take precedence and are
 /// never overwritten. Every `host_fs` mount sets `lazy = true` so broad
 /// executor trees (such as `/Users` or `/Applications`) skip eager
 /// `PrefetchTree` warming on boot.
 pub(crate) fn mounts(run: &Run) -> Vec<HostMount> {
-  let Some(host_fs) = &run.profile.host_fs else {
+  let Some(eff) = resolve(run) else {
     return Vec::new();
   };
-  let exec_name = host_fs.executor_name();
-  let Some(instance) = run.executor(exec_name) else {
-    return Vec::new();
-  };
+  let host_fs = eff.host_fs.as_ref();
+  let exec_name = eff.exec_name.as_str();
+  let instance = &eff.instance;
   let actor_home = trim_root(&run.profile.user.home());
   let explicit = explicit_mount_targets(run);
-  let read_only = expand_list(&instance, &host_fs.read_only);
+  let read_only = effective_read_only(host_fs, instance);
   let mut seen: HashSet<String> = HashSet::new();
   let mut out = Vec::new();
 
@@ -130,11 +203,15 @@ pub(crate) fn mounts(run: &Run) -> Vec<HostMount> {
       push_mount(root.clone(), root, hybrid_tmp);
     }
   } else {
-    match detect_os(&instance) {
+    match detect_os(instance) {
       ExecutorOs::Macos => {
         for &root in MACOS_AUTO_ROOTS {
           push_mount(root.to_string(), root.to_string(), false);
         }
+        // macOS `TMPDIR` resolves through `/var/folders` -> `/private/var/folders`,
+        // whereas Linux `/var` is a real directory. Project `/var/folders` as well
+        // so tools using `TMPDIR` see the same files in the actor.
+        push_mount("/var/folders".into(), "/private/var/folders".into(), false);
         match host_fs.tmp {
           HostFsTmpMode::Hybrid => {
             push_mount("/private/tmp".into(), "/private/tmp".into(), false);
@@ -170,12 +247,10 @@ pub(crate) fn mounts(run: &Run) -> Vec<HostMount> {
 /// `host_fs.cwd == identity` and the run's workspace comes from the projected
 /// executor.
 pub(crate) fn identity_cwd(run: &Run) -> Option<String> {
-  let host_fs = run.profile.host_fs.as_ref()?;
-  if host_fs.cwd != HostFsCwdMode::Identity {
+  let eff = resolve(run)?;
+  if eff.host_fs.cwd != HostFsCwdMode::Identity {
     return None;
   }
-  let exec_name = host_fs.executor_name();
-  let instance = run.executor(exec_name)?;
   let from = run
     .profile
     .actor
@@ -186,19 +261,19 @@ pub(crate) fn identity_cwd(run: &Run) -> Option<String> {
   let FileSide::Executor { name, path } = from else {
     return None;
   };
-  if name != exec_name {
+  if name != &eff.exec_name {
     return None;
   }
-  let expanded = trim_root(&instance.expand_home(path));
-  (expanded.starts_with('/') && covers_path(run, exec_name, &expanded)).then_some(expanded)
+  let expanded = trim_root(&eff.instance.expand_home(path));
+  (expanded.starts_with('/') && covers_path(run, &eff.exec_name, &expanded)).then_some(expanded)
 }
 
 /// Returns `(exclude, read_only)` patterns to inject into `mount` when `mount`
-/// belongs to `run.profile.host_fs`. Explicit `files:` mounts (such as an
+/// belongs to `run`'s effective `host_fs`. Explicit `files:` mounts (such as an
 /// isolated `actor:/home/agent/.claude/` config mount) are unaffected.
 pub(crate) fn mount_policy(run: &Run, mount: &FsMount) -> Option<(Vec<String>, Vec<String>)> {
-  let host_fs = run.profile.host_fs.as_ref()?;
-  if mount.executor != host_fs.executor_name() {
+  let eff = resolve(run)?;
+  if mount.executor != eff.exec_name {
     return None;
   }
   let target = trim_root(&mount.target);
@@ -210,19 +285,18 @@ pub(crate) fn mount_policy(run: &Run, mount: &FsMount) -> Option<(Vec<String>, V
   if !projected.iter().any(|m| m.target == target || m.source == source) {
     return None;
   }
-  let instance = run.executor(host_fs.executor_name())?;
-  let excludes = expand_list(&instance, &host_fs.effective_excludes());
-  let read_only = expand_list(&instance, &host_fs.read_only);
+  let excludes = expand_list(&eff.instance, &eff.host_fs.effective_excludes());
+  let read_only = effective_read_only(&eff.host_fs, &eff.instance);
   Some((excludes, read_only))
 }
 
 /// True when `path` lies inside one of `run`'s `host_fs` projected roots on
 /// `executor` (meaning it is already an identity-mapped path on `executor`).
 pub(crate) fn covers_path(run: &Run, executor: &str, path: &str) -> bool {
-  let Some(host_fs) = &run.profile.host_fs else {
+  let Some(eff) = resolve(run) else {
     return false;
   };
-  if host_fs.executor_name() != executor {
+  if eff.exec_name != executor {
     return false;
   }
   let path = trim_root(path);

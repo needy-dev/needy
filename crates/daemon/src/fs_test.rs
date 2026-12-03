@@ -1486,3 +1486,73 @@ files:
 
   started.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn default_host_fs_activates_automatically_for_native_executor() {
+  use needy_api_server::control::{Guest, Runs};
+
+  let started = testing::daemon().await;
+  let folder = started.dir.path().join("repo");
+  std::fs::create_dir_all(&folder).unwrap();
+
+  let profile = r#"
+actor: { driver: linux-firecracker }
+user: { name: agent, uid: 1000, gid: 1000 }
+executors:
+  here: { driver: native }
+"#;
+  let mut req = testing::new_run(profile, started.dir.path());
+  req.client_dir = folder.display().to_string();
+  req.on_control_host = true;
+
+  let created = Runs::create(&started.daemon, req).await.unwrap();
+  let cfg = Guest::config(&started.daemon, &created.id).await.unwrap();
+
+  // First-class `host_fs` activates without an explicit `host_fs:` section.
+  assert_eq!(cfg.cwd, folder.to_str().unwrap());
+  let tmp_mount = cfg.mounts.iter().find(|m| m.target == "/tmp").expect("default hybrid /tmp mount");
+  assert!(tmp_mount.lazy);
+  assert!(tmp_mount.hybrid_tmp);
+
+  #[cfg(target_os = "macos")]
+  {
+    let apps = cfg.mounts.iter().find(|m| m.target == "/Applications").expect("/Applications auto-root");
+    assert!(!apps.writable, "/Applications must be read-only by default on macOS");
+    let brew = cfg.mounts.iter().find(|m| m.target == "/opt/homebrew").expect("/opt/homebrew auto-root");
+    assert!(!brew.writable, "/opt/homebrew must be read-only by default on macOS");
+    let var_folders = cfg.mounts.iter().find(|m| m.target == "/var/folders").expect("/var/folders compatibility mount");
+    assert_eq!(var_folders.source, "/private/var/folders");
+    assert!(var_folders.lazy);
+  }
+
+  started.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_fs_false_opts_out_to_single_workspace_mode() {
+  use needy_api_server::control::{Guest, Runs};
+
+  let started = testing::daemon().await;
+  let folder = started.dir.path().join("repo");
+  std::fs::create_dir_all(&folder).unwrap();
+
+  let profile = r#"
+actor: { driver: linux-firecracker }
+user: { name: agent, uid: 1000, gid: 1000 }
+host_fs: false
+executors:
+  here: { driver: native }
+"#;
+  let mut req = testing::new_run(profile, started.dir.path());
+  req.client_dir = folder.display().to_string();
+  req.on_control_host = true;
+
+  let created = Runs::create(&started.daemon, req).await.unwrap();
+  let cfg = Guest::config(&started.daemon, &created.id).await.unwrap();
+
+  assert_eq!(cfg.cwd, "/home/agent/workspace");
+  let targets: Vec<_> = cfg.mounts.iter().map(|m| (m.target.as_str(), m.source.as_str(), m.lazy)).collect();
+  assert_eq!(targets, [("/home/agent/workspace", folder.to_str().unwrap(), false)]);
+
+  started.daemon.shutdown().await;
+}
