@@ -401,6 +401,10 @@ fn parse_startup(bytes: &[u8], directory: &Path) -> Result<ClientExecutionConfig
 
 pub(super) async fn serve(startup_stdin: bool, directory: &Path) -> Result<i32> {
   anyhow::ensure!(startup_stdin, "execution-holder requires --startup-stdin");
+  // Client execution holders serve `FsService` and routed exec streams just
+  // like long-lived runners; raise macOS's 256-fd soft cap so walking broad
+  // `host_fs` directories (e.g. `/private/tmp`) does not hit `EMFILE`.
+  crate::commands::daemon::raise_nofile_limit();
   let mut bytes = Vec::new();
   std::io::stdin().read_to_end(&mut bytes).context("cannot read holder startup from stdin")?;
   let config = parse_startup(&bytes, directory)?;

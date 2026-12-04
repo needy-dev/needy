@@ -7,10 +7,11 @@
 //!   anywhere under `/tmp` stay actor-local with stable synthetic FUSE inodes
 //!   so Linux `bind(2)`/`connect(2)` resolve against the same kernel VFS inode
 //!   without crossing FUSE RPCs.
-//! - Actor-private top-level prefixes (`cc-socks`, `needy-paste`, `needy-*`)
-//!   live entirely on the actor's local backing directory (`/run/needy/tmp-local`),
-//!   avoiding WAN traffic and keeping actor-internal state out of the user's
-//!   host `/private/tmp`.
+//! - Actor-private top-level prefixes (`cc-socks`, `needy-paste`, `needy-*`,
+//!   `.bun-*`) and extracted Linux shared libraries (`*.so`, `*.so.<ver>`)
+//!   live entirely on the actor's local backing directory (`/run/needy/tmp-local`
+//!   or the driver's per-run `tmp-local`), avoiding WAN traffic and keeping
+//!   actor-internal runtime state out of the user's host `/private/tmp`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -82,10 +83,24 @@ pub struct LocalDirEntry {
   pub attr: LocalAttr,
 }
 
+/// True when `name` looks like a Linux ELF shared object filename (`*.so` or
+/// `*.so.<version>` such as `libfoo.so.1.2`). Extracted runtime libraries in
+/// `/tmp` (e.g. Bun's `libopentui` `.so` files) are only loadable inside the
+/// Linux actor and should never traverse `FsService` to the executor host.
+fn is_shared_library(name: &str) -> bool {
+  if name.ends_with(".so") && name.len() > 3 {
+    return true;
+  }
+  if let Some((stem, ver)) = name.rsplit_once(".so.") {
+    return !stem.is_empty() && !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+  }
+  false
+}
+
 /// True when a top-level entry under `/tmp` belongs exclusively to the actor
 /// and should stay on local tmpfs rather than crossing `FsService`.
 pub fn is_local_prefix(name: &str) -> bool {
-  name == "cc-socks" || name == "needy-paste" || name.starts_with("needy-")
+  name == "cc-socks" || name == "needy-paste" || name.starts_with("needy-") || name.starts_with(".bun-") || is_shared_library(name)
 }
 
 struct LocalNode {
@@ -746,11 +761,30 @@ fn apply_open_flags(opts: &mut OpenOptions, flags: u32, create: bool) {
 mod tests {
   use super::*;
 
+  // ROOT CAUSE:
+  //
+  // Single-file Linux runtimes (such as Bun-bundled `opencode`) extract multi-MB
+  // shared libraries (`.bun-1000-*.so`, `.<hash>-0.so`) into `/tmp` before
+  // `dlopen(3)`. Forwarding those actor-only ELF binaries across WAN `FsService`
+  // polluted the executor's `/private/tmp` and stalled or failed TUI startup.
+  //
+  // Before the fix, `is_local_prefix` only kept `cc-socks`, `needy-paste`, and
+  // `needy-*` local.
+  // The fix also keeps `.bun-*` entries and `*.so` / `*.so.<ver>` shared
+  // libraries on the actor's local backing directory.
   #[test]
   fn local_prefix_classification_matches_actor_private_names() {
     assert!(is_local_prefix("cc-socks"));
     assert!(is_local_prefix("needy-paste"));
     assert!(is_local_prefix("needy-proxy-123"));
+    assert!(is_local_prefix(".bun-1000-73b412e2ff3bc470.so"));
+    assert!(is_local_prefix(".bun-1000-cache"));
+    assert!(is_local_prefix(".6b5a044e09bfc2f0-0.so"));
+    assert!(is_local_prefix("libopentui.so"));
+    assert!(is_local_prefix("libfoo.so.1.2"));
+    assert!(!is_local_prefix(".so"));
+    assert!(!is_local_prefix("notes.so.txt"));
+    assert!(!is_local_prefix("foo.socket"));
     assert!(!is_local_prefix("ordinary.txt"));
     assert!(!is_local_prefix("claude-1000"));
     assert!(!is_local_prefix("tmp-work"));
