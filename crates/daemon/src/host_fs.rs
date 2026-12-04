@@ -83,15 +83,27 @@ fn default_native_executor_name(run: &Run) -> Option<String> {
   None
 }
 
+/// True when this daemon host can automatically mount `host_fs` for a
+/// `linux-container` actor. Container actors mount FUSE on the daemon host
+/// rather than inside a VM guest, so auto-default requires Linux with
+/// `/dev/fuse`.
+fn linux_container_auto_host_fs_supported() -> bool {
+  #[cfg(target_os = "linux")]
+  {
+    std::path::Path::new("/dev/fuse").exists()
+  }
+  #[cfg(not(target_os = "linux"))]
+  {
+    false
+  }
+}
+
 fn resolve(run: &Run) -> Option<Effective<'_>> {
   let host_fs = match &run.profile.host_fs {
     Some(h) if !h.enabled => return None,
     Some(h) => Cow::Borrowed(h),
     None => {
-      // `linux-container` mounts on the daemon host (requiring Linux FUSE/sshfs
-      // on the daemon machine) rather than inside a VM guest, so auto-default
-      // `host_fs` applies only to guest-mounted actor drivers.
-      if run.profile.actor.driver == ActorDriver::LinuxContainer {
+      if run.profile.actor.driver == ActorDriver::LinuxContainer && !linux_container_auto_host_fs_supported() {
         return None;
       }
       Cow::Owned(HostFs::default())

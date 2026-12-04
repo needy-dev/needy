@@ -820,7 +820,10 @@ impl NeedyFs {
     let prefetcher = Prefetcher::new(Arc::clone(&client));
     let write_behind = WriteBehind::new(Arc::clone(&client));
     let neg_cache = NegativeCache::with_case_sensitivity(DEFAULT_CAPACITY, config.entry_ttl, config.case_insensitive);
-    let hybrid_tmp = config.hybrid_tmp.then(|| HybridTmpOverlay::new(PathBuf::from(DEFAULT_BACKING_DIR), config.uid, config.gid));
+    let hybrid_tmp = config.hybrid_tmp.then(|| {
+      let backing_dir = config.hybrid_tmp_dir.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_BACKING_DIR));
+      HybridTmpOverlay::new(backing_dir, config.uid, config.gid)
+    });
     Self {
       client,
       config,

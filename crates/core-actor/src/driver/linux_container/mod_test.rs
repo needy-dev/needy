@@ -205,6 +205,32 @@ fn the_home_directory_is_a_tmpfs_the_user_owns_where_programs_may_run() {
   assert!(tmpfs["/tmp"].contains("exec") && !tmpfs["/tmp"].contains("noexec"), "{}", tmpfs["/tmp"]);
 }
 
+// ROOT CAUSE:
+//
+// If `host_fs` projects `/tmp` in hybrid mode for a `linux-container` actor,
+// Docker rejected container creation with `400: Duplicate mount point: /tmp`
+// because `launch` unconditionally added a `/tmp` tmpfs alongside the bind.
+//
+// Before the fix, `tmpfs` always included `/tmp`, colliding with the `/tmp`
+// bind mount from `host_fs`.
+// The fix removes any default `tmpfs` entry whose mount path is already
+// provided by a bind mount, while preserving the remaining tmpfs entries.
+#[test]
+fn launch_drops_tmpfs_when_bind_mount_covers_tmp() {
+  let (container, _) = runtime(Fake::default(), OciRuntime::Runc);
+  let user = User::default();
+
+  let launch = container.launch(&start(Path::new("/r"), &user, None), vec!["/r/mounts/0:/tmp:rw".into()]);
+
+  let host = launch.body.host_config.unwrap();
+  let tmpfs = host.tmpfs.unwrap();
+  assert!(!tmpfs.contains_key("/tmp"), "tmpfs must not duplicate a /tmp bind mount: {tmpfs:?}");
+  assert!(tmpfs.contains_key("/var/tmp"));
+  assert!(tmpfs.contains_key("/run"));
+  assert!(tmpfs.contains_key("/home/agent"));
+  assert!(host.binds.unwrap().contains(&"/r/mounts/0:/tmp:rw".to_string()));
+}
+
 #[test]
 fn a_recipe_sets_the_hostname_and_the_memory_limit() {
   let (container, _) = runtime(Fake::default(), OciRuntime::Runc);

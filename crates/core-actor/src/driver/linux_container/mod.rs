@@ -240,12 +240,20 @@ impl LinuxContainer {
     // VM's is.
     // Reference: https://docs.docker.com/engine/storage/tmpfs/ (no versioned
     // page; read 2026-11-11).
-    let tmpfs = HashMap::from([
+    let mut tmpfs = HashMap::from([
       ("/tmp".to_string(), "rw,exec,nosuid,nodev,mode=1777".to_string()),
       ("/var/tmp".to_string(), "rw,exec,nosuid,nodev,mode=1777".to_string()),
       ("/run".to_string(), "rw,exec,nosuid,nodev,mode=755".to_string()),
       (home, format!("rw,exec,nosuid,nodev,mode=755,uid={},gid={}", user.uid, user.gid)),
     ]);
+    // Drop any default tmpfs whose mount point is already provided by a bind
+    // mount (e.g. `host_fs` hybrid `/tmp`); Docker rejects duplicate mount
+    // points with HTTP 400.
+    for bind in &binds {
+      if let Some(target) = bind_target(bind) {
+        tmpfs.remove(target);
+      }
+    }
     // The guest needy goes in read-only over the base image's placeholder.
     let mut all_binds = vec![
       format!("{}:{CHANNELS}", channels_dir(start.dir).display()),
@@ -390,8 +398,18 @@ impl LinuxContainer {
           sftp_command: m.sftp_command.clone(),
           lazy: m.lazy,
           hybrid_tmp: m.hybrid_tmp,
+          // Keep hybrid `/tmp` local sockets isolated per run and writable by
+          // non-root daemons instead of sharing `/run/needy/tmp-local`.
+          hybrid_tmp_dir: m.hybrid_tmp.then(|| dir.join("tmp-local")),
         };
         if let Err(source) = crate::fs::mount_workspace(&client, &mount, uid, gid).await {
+          if m.lazy && crate::fs::is_absent_remote_mount(&source) {
+            tracing::debug!("skipping absent optional host_fs mount {}: {source:#}", m.target);
+            // Best-effort cleanup of the unused empty mount point; mount_workspace
+            // may have failed before creating it.
+            let _ = std::fs::remove_dir(&point);
+            continue;
+          }
           let mut points: Vec<PathBuf> = made.into_iter().map(|(point, _)| point).collect();
           for made in &points {
             if let Err(e) = detach(made) {
@@ -416,6 +434,18 @@ impl LinuxContainer {
       let _ = (dir, mounts_dir, uid, gid);
       Err(Error::Unsupported("a container actor's workspace mounts need Linux (sshfs on the daemon's machine)".into()))
     }
+  }
+}
+
+/// Extracts the normalized container mount target from a Docker bind spec
+/// (`<host>:<target>` or `<host>:<target>:<options>`).
+fn bind_target(bind: &str) -> Option<&str> {
+  let target = bind.split(':').nth(1)?;
+  let trimmed = target.trim_end_matches('/');
+  if trimmed.is_empty() {
+    Some("/")
+  } else {
+    Some(trimmed)
   }
 }
 
