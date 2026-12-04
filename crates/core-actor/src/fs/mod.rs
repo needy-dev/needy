@@ -114,6 +114,9 @@ pub struct MountConfig {
   /// Keep actor-local Unix domain sockets and actor-private prefixes on local
   /// tmpfs while forwarding ordinary files to the executor (hybrid `/tmp`).
   pub hybrid_tmp: bool,
+  /// Optional override for the local backing directory of a hybrid `/tmp`
+  /// mount. When `None`, [`crate::fs::hybrid_tmp::DEFAULT_BACKING_DIR`] is used.
+  pub hybrid_tmp_dir: Option<std::path::PathBuf>,
 }
 
 impl MountConfig {
@@ -138,6 +141,7 @@ impl MountConfig {
       case_insensitive: false,
       lazy: false,
       hybrid_tmp: false,
+      hybrid_tmp_dir: None,
     }
   }
 }
@@ -208,6 +212,14 @@ pub async fn mount(_client: &needy_api_client::Client, config: MountConfig) -> a
   anyhow::bail!("FUSE3 workspace mounts are only supported on Linux (target: {})", config.target)
 }
 
+/// True when `err` came from the remote executor reporting `ENOENT` for a
+/// mount source path (for example an optional `host_fs` auto-root such as
+/// `/opt/homebrew` or `/data` that does not exist on that executor).
+pub fn is_absent_remote_mount(err: &anyhow::Error) -> bool {
+  let msg = format!("{err:#}");
+  msg.contains("FsMount failed with errno 2") || msg.contains("FsMount failed (errno 2)")
+}
+
 /// Mounts an executor workspace at `m.target` for `uid:gid`.
 ///
 /// Uses the async FUSE3 `FsService` client by default. Setting
@@ -225,6 +237,7 @@ pub async fn mount_workspace(client: &needy_api_client::Client, m: &crate::sshfs
   let mut config = MountConfig::new(m.target.clone(), m.executor.clone(), m.source.clone(), m.writable, uid, gid);
   config.lazy = m.lazy;
   config.hybrid_tmp = m.hybrid_tmp;
+  config.hybrid_tmp_dir = m.hybrid_tmp_dir.clone();
   if let Some(ttl) = parse_ttl_secs(std::env::var(FS_TTL_ENV).ok().as_deref()) {
     config.attr_ttl = ttl;
     config.entry_ttl = ttl;

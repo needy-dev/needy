@@ -94,6 +94,11 @@ mod linux {
     /// Keep actor-local Unix sockets on local tmpfs while forwarding regular
     /// files to the executor (hybrid `/tmp`).
     pub hybrid_tmp: bool,
+    /// Optional override for the local backing directory of a hybrid `/tmp`
+    /// mount. When `None`, defaults to `/run/needy/tmp-local` (the VM guest
+    /// path); host-mounted drivers (such as `linux-container`) set a per-run
+    /// directory writable by the daemon user.
+    pub hybrid_tmp_dir: Option<std::path::PathBuf>,
   }
 
   /// Mounts an executor directory at `m.target`, owned by the user `uid`:`gid`.

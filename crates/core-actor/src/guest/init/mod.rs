@@ -214,9 +214,10 @@ async fn boot(container: bool) -> Result<()> {
       sftp_command: m.sftp_command.clone(),
       lazy: m.lazy,
       hybrid_tmp: m.hybrid_tmp,
+      hybrid_tmp_dir: None,
     };
     if let Err(e) = crate::fs::mount_workspace(&client, &mount, user.uid, user.gid).await {
-      if m.lazy && is_absent_remote_mount(&e) {
+      if m.lazy && crate::fs::is_absent_remote_mount(&e) {
         tracing::debug!("skipping absent optional host_fs mount {}: {e:#}", m.target);
       } else if m.lazy {
         tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
@@ -338,16 +339,12 @@ async fn boot(container: bool) -> Result<()> {
 /// directory does not exist on the executor (e.g. `/opt/homebrew` on a Mac
 /// without Homebrew), as opposed to a local guest mountpoint error (`EROFS`,
 /// `EACCES`, or transport failure) that should surface as a warning.
-fn is_absent_remote_mount(err: &anyhow::Error) -> bool {
-  let msg = format!("{err:#}");
-  msg.contains("FsMount failed with errno 2") || msg.contains("FsMount failed (errno 2)")
-}
-
 #[cfg(test)]
 mod tests {
   use needy_api_proto::v1::{GetConfigResponse, GuestSession, UpperLayer};
 
-  use super::{Session, is_absent_remote_mount};
+  use super::Session;
+  use crate::fs::is_absent_remote_mount;
 
   #[test]
   fn absent_remote_mount_distinguishes_remote_enoent_from_local_erofs() {
