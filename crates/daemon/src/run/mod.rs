@@ -810,102 +810,113 @@ impl Daemon {
     let client_holder = self.state.client_execution_for_run(&run.id).await?;
     // NOTICE: this bounds initial helper startup only. A bound executor's
     // disconnection deadline during commands belongs to the exec policy.
-    if let Some(holder) = &client_holder
-      && self.links.connected(holder, std::time::Duration::from_secs(10)).await.is_none()
-    {
-      bail!("client execution holder is not connected; no control-host fallback is allowed");
-    }
-    // Where everything goes (both actor and executors) is decided before
-    // anything is acquired, so a selector that names no runner fails the
-    // create at once (or waits up to `wait_for_runner_ms` for runners to connect).
-    let wait_deadline = (wait_for_runner_ms > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(wait_for_runner_ms));
-    let (actor_placement, sites) = loop {
-      let runners = self.candidates().await?;
-      let mut retryable = None;
-      let actor_placement =
-        match schedule::placement(run.profile.actor.runner.as_ref(), schedule::Need::Actor(run.profile.actor.driver), &runners) {
-          Ok(placement) => Some(placement),
-          Err(err) => {
-            if wait_deadline.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
-              retryable = Some(anyhow::Error::from(err).context("actor"));
-              None
-            } else {
-              return Err(anyhow::Error::from(err).context("actor"));
-            }
-          }
-        };
-      let mut resolved = Vec::new();
-      if retryable.is_none() {
-        for (exec_name, config) in &run.profile.executors {
-          let placement = if matches!(config.runner, Some(needy_config::profile::RunnerSelector::Client)) {
-            if config.driver != needy_config::profile::ExecutorDriver::Native {
-              bail!("executor {exec_name}: client execution supports native executors; remote container creation is not supported");
-            }
-            Placement::Runner(client_holder.clone().context("client execution capability is required")?)
-          } else {
-            match schedule::placement(config.runner.as_ref(), schedule::Need::Executor(config.driver), &runners) {
-              Ok(placement) => placement,
-              Err(err) => {
-                if wait_deadline.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
-                  retryable = Some(anyhow::Error::from(err).context(format!("executor {exec_name}")));
-                  break;
-                }
-                return Err(anyhow::Error::from(err).context(format!("executor {exec_name}")));
-              }
-            }
-          };
-          let site = match self.site(&placement, config.driver) {
-            Ok(site) => site,
+    // Run the holder wait concurrently with placement, `actor::check_host`,
+    // `image::prepare`, and `sync::check`, none of which require the client
+    // runner link to be connected yet.
+    let wait_holder = async {
+      if let Some(holder) = &client_holder
+        && self.links.connected(holder, std::time::Duration::from_secs(10)).await.is_none()
+      {
+        bail!("client execution holder is not connected; no control-host fallback is allowed");
+      }
+      Ok::<(), anyhow::Error>(())
+    };
+    let prepare_run = async {
+      // Where everything goes (both actor and executors) is decided before
+      // anything is acquired, so a selector that names no runner fails the
+      // create at once (or waits up to `wait_for_runner_ms` for runners to connect).
+      let wait_deadline =
+        (wait_for_runner_ms > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(wait_for_runner_ms));
+      let (actor_placement, sites) = loop {
+        let runners = self.candidates().await?;
+        let mut retryable = None;
+        let actor_placement =
+          match schedule::placement(run.profile.actor.runner.as_ref(), schedule::Need::Actor(run.profile.actor.driver), &runners) {
+            Ok(placement) => Some(placement),
             Err(err) => {
               if wait_deadline.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
-                retryable = Some(anyhow::anyhow!("executor {exec_name}: {err}"));
-                break;
+                retryable = Some(anyhow::Error::from(err).context("actor"));
+                None
+              } else {
+                return Err(anyhow::Error::from(err).context("actor"));
               }
-              return Err(anyhow::anyhow!("executor {exec_name}: {err}"));
             }
           };
-          resolved.push(site);
+        let mut resolved = Vec::new();
+        if retryable.is_none() {
+          for (exec_name, config) in &run.profile.executors {
+            let placement = if matches!(config.runner, Some(needy_config::profile::RunnerSelector::Client)) {
+              if config.driver != needy_config::profile::ExecutorDriver::Native {
+                bail!("executor {exec_name}: client execution supports native executors; remote container creation is not supported");
+              }
+              Placement::Runner(client_holder.clone().context("client execution capability is required")?)
+            } else {
+              match schedule::placement(config.runner.as_ref(), schedule::Need::Executor(config.driver), &runners) {
+                Ok(placement) => placement,
+                Err(err) => {
+                  if wait_deadline.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
+                    retryable = Some(anyhow::Error::from(err).context(format!("executor {exec_name}")));
+                    break;
+                  }
+                  return Err(anyhow::Error::from(err).context(format!("executor {exec_name}")));
+                }
+              }
+            };
+            let site = match self.site(&placement, config.driver) {
+              Ok(site) => site,
+              Err(err) => {
+                if wait_deadline.is_some_and(|deadline| tokio::time::Instant::now() < deadline) {
+                  retryable = Some(anyhow::anyhow!("executor {exec_name}: {err}"));
+                  break;
+                }
+                return Err(anyhow::anyhow!("executor {exec_name}: {err}"));
+              }
+            };
+            resolved.push(site);
+          }
         }
-      }
-      if let Some(err) = retryable {
-        let deadline = wait_deadline.expect("retryable set only when wait_deadline is Some");
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-          return Err(err);
+        if let Some(err) = retryable {
+          let deadline = wait_deadline.expect("retryable set only when wait_deadline is Some");
+          let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+          if remaining.is_zero() {
+            return Err(err);
+          }
+          unwinding(run)?;
+          let notified = self.links.notified();
+          tokio::select! {
+            () = run.cancel.cancelled() => bail!("the daemon shut down while the run was being created"),
+            () = notified => {}
+            () = tokio::time::sleep(remaining.min(std::time::Duration::from_millis(50))) => {}
+          }
+          continue;
         }
+        break (actor_placement.expect("set when retryable is None"), resolved);
+      };
+      let remote_actor_runner = match &actor_placement {
+        Placement::Runner(name) if !self.is_local(name) => Some(name.clone()),
+        _ => None,
+      };
+      *lock(&run.actor_runner) = match &actor_placement {
+        Placement::Runner(name) => Some(name.clone()),
+        Placement::ControlHost => None,
+      };
+      if remote_actor_runner.is_none() {
+        actor::check_host(self, run).await?;
         unwinding(run)?;
-        let notified = self.links.notified();
-        tokio::select! {
-          () = run.cancel.cancelled() => bail!("the daemon shut down while the run was being created"),
-          () = notified => {}
-          () = tokio::time::sleep(remaining.min(std::time::Duration::from_millis(50))) => {}
-        }
-        continue;
+        crate::image::prepare(self, run).await?;
+      } else {
+        // The runner checks its own host when it starts the actor; this host
+        // only plans the image and holds its layers, which needs no KVM
+        // unless a layer must be built.
+        crate::image::prepare_remote(self, run).await?;
       }
-      break (actor_placement.expect("set when retryable is None"), resolved);
+      // Ensure stores for profile- and feature-declared sync mappings
+      // (`<data_dir>/files/<store>`) exist before seeding (must run after
+      // `image::prepare`, which populates feature-declared `sync_files`).
+      crate::sync::check(self, run)?;
+      Ok((remote_actor_runner, sites))
     };
-    let remote_actor_runner = match &actor_placement {
-      Placement::Runner(name) if !self.is_local(name) => Some(name.clone()),
-      _ => None,
-    };
-    *lock(&run.actor_runner) = match &actor_placement {
-      Placement::Runner(name) => Some(name.clone()),
-      Placement::ControlHost => None,
-    };
-    if remote_actor_runner.is_none() {
-      actor::check_host(self, run).await?;
-      unwinding(run)?;
-      crate::image::prepare(self, run).await?;
-    } else {
-      // The runner checks its own host when it starts the actor; this host
-      // only plans the image and holds its layers, which needs no KVM
-      // unless a layer must be built.
-      crate::image::prepare_remote(self, run).await?;
-    }
-    // Ensure stores for profile- and feature-declared sync mappings
-    // (`<data_dir>/files/<store>`) exist before seeding (must run after
-    // `image::prepare`, which populates feature-declared `sync_files`).
-    crate::sync::check(self, run)?;
+    let ((), (remote_actor_runner, sites)) = tokio::try_join!(wait_holder, prepare_run)?;
     // Executors present the actor's hostname, so `uname -n` agrees on both sides.
     let hostname = run.recipe.as_ref().and_then(|r| r.hostname.clone());
     for ((exec_name, config), site) in run.profile.executors.iter().zip(sites) {

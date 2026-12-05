@@ -414,6 +414,7 @@ pub(crate) async fn connect_terminal(
   label: &str,
 ) -> Result<needy_api_client::Client, ControlError> {
   let deadline = tokio::time::Instant::now() + TERMINAL_WAIT;
+  let mut backoff = Duration::from_millis(10);
   loop {
     type Connecting<'a> =
       std::pin::Pin<Box<dyn std::future::Future<Output = Result<needy_api_client::Client, needy_api_client::Error>> + Send + 'a>>;
@@ -442,7 +443,8 @@ pub(crate) async fn connect_terminal(
       return Err(ControlError::Unavailable(format!("the actor of {label} does not serve its terminal: {error}")));
     }
     tracing::debug!("{label}: the actor's terminal is not served yet: {error}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(backoff).await;
+    backoff = (backoff * 2).min(Duration::from_millis(200));
   }
 }
 

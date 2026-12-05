@@ -76,3 +76,40 @@ async fn binds_local_does_not_pull_when_image_is_missing() {
   assert!(err.is_not_found(), "expected NotFound, got {err:?}");
   assert_eq!(fake.calls(), ["remove needy-x-account", "create needy-x-account"]);
 }
+
+#[tokio::test]
+async fn cached_image_id_reuses_account_files_without_scratch_container() {
+  use crate::engine::Image;
+
+  let img = Image {
+    id: "sha256:account-cache-test-id".into(),
+    os: "linux".into(),
+    architecture: "amd64".into(),
+    labels: Default::default(),
+    diff_ids: Vec::new(),
+  };
+  let fake = Fake::new()
+    .with_image("needy-actor:cache-test", img)
+    .with_file("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n")
+    .with_file("/etc/group", "root:x:0:\n");
+  let user = Account {
+    name: "agent",
+    uid: 1000,
+    gid: 1000,
+  };
+
+  let dir1 = tempfile::tempdir().unwrap();
+  binds_local(&fake, "needy-actor:cache-test", "needy-1-account", dir1.path(), &user).await.unwrap();
+  let calls_after_first = fake.calls().len();
+  assert!(calls_after_first >= 5, "first call must read from scratch container");
+
+  let dir2 = tempfile::tempdir().unwrap();
+  let binds2 = binds_local(&fake, "needy-actor:cache-test", "needy-2-account", dir2.path(), &user).await.unwrap();
+  assert_eq!(binds2.len(), 2);
+  assert_eq!(
+    fake.calls().len(),
+    calls_after_first,
+    "second call for the same image ID must hit the cache with zero scratch container calls: {:?}",
+    fake.calls()
+  );
+}
