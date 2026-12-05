@@ -352,7 +352,7 @@ async fn boot(container: bool) -> Result<()> {
 /// so each depth wave can mount concurrently while preserving parent-before-child
 /// ordering for nested mount targets.
 fn mount_depth_groups<T>(mounts: &[T], target: impl Fn(&T) -> &str) -> Vec<&[T]> {
-  let depth = |item: &T| Path::new(target(item)).components().count();
+  let depth = |item: &T| std::path::Path::new(target(item)).components().count();
   let mut groups = Vec::new();
   let mut start = 0;
   while start < mounts.len() {
