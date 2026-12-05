@@ -257,14 +257,10 @@ pub fn enable(route: &Route) -> std::io::Result<()> {
   std::fs::rename(&staged, path)
 }
 
-/// A shim's entry, as the shim stub hands it over: runs the real program,
-/// or hands a routed exec to the proxy.
-pub fn main(stub: Stub) -> ! {
+/// A shim's entry, as the shim stub hands it over with its resolved `real`
+/// program: runs the real program, or hands a routed exec to the proxy.
+pub fn main(stub: Stub, real: PathBuf) -> ! {
   let Stub { exe, execfn } = stub;
-  let Some(real) = real(&exe) else {
-    eprintln!("needy: {} is a shim, but its real program is missing", exe.display());
-    std::process::exit(127);
-  };
   let args: Vec<OsString> = std::env::args_os().collect();
   let route = std::fs::read_to_string(ROUTE_FILE).ok().and_then(|text| Route::parse(&text));
   let argv0 = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();

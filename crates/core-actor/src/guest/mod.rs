@@ -110,8 +110,8 @@ pub fn stub_main(stub: Stub) -> ! {
   if stub.exe == Path::new(PROXY) {
     proxy::main(stub.execfn)
   }
-  if capture::shim::real(&stub.exe).is_some() {
-    capture::shim::main(stub)
+  if let Some(real) = capture::shim::real(&stub.exe) {
+    capture::shim::main(stub, real)
   }
   eprintln!("needy: started by a stub at {}, which is neither {PROXY} nor a shim", stub.exe.display());
   std::process::exit(127)
@@ -143,15 +143,36 @@ fn runtime() -> tokio::runtime::Runtime {
   tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime")
 }
 
-/// Connects to the daemon, which may still be binding its listener while
-/// the actor starts.
-async fn daemon() -> Result<Client> {
-  let endpoint = if in_container() {
+/// Single-threaded runtime for short-lived `proxy` exec invocations so every
+/// shimmed command does not spawn and tear down a full worker thread pool.
+fn proxy_runtime() -> tokio::runtime::Runtime {
+  tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime")
+}
+
+fn daemon_endpoint() -> String {
+  if in_container() {
     format!("unix:{}", container_socket(GUEST_SOCKET).display())
   } else {
     guest_api()
-  };
+  }
+}
+
+/// Connects to the daemon, which may still be binding its listener while
+/// the actor starts.
+async fn daemon() -> Result<Client> {
+  let endpoint = daemon_endpoint();
   // NOTICE: 5 s is well past a VM's boot time (about 200 ms); the daemon
   // binds a container's socket before it creates the container.
   needy_api_client::ready::wait(&endpoint, Duration::from_secs(5)).await.with_context(|| format!("cannot reach the daemon at {endpoint}"))
+}
+
+/// Fast-path daemon connection for `proxy`: skips `ready::wait`'s extra
+/// `Health.Check` RPC because `init` already verified daemon readiness before
+/// enabling routing, falling back to [`daemon`] only if the direct connect fails.
+async fn daemon_direct() -> Result<Client> {
+  let endpoint = daemon_endpoint();
+  match Client::connect(&endpoint).await {
+    Ok(client) => Ok(client),
+    Err(_) => daemon().await,
+  }
 }

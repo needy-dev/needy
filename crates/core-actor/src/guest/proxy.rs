@@ -74,7 +74,7 @@ pub(super) fn main(path: String) -> ! {
 
 /// Decides `invocation` with the daemon and runs it; exits with its status.
 pub(super) fn run(invocation: Invocation) -> ! {
-  let code = super::runtime().block_on(proxy(invocation)).unwrap_or_else(|e| {
+  let code = super::proxy_runtime().block_on(proxy(invocation)).unwrap_or_else(|e| {
     message(format_args!("{e:#}"));
     126
   });
@@ -99,7 +99,7 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
   let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
   let env: HashMap<String, String> = std::env::vars().collect();
   let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-  let client = super::daemon().await?;
+  let client = super::daemon_direct().await?;
   let ancestors = super::ancestry::ancestors(std::path::Path::new("/proc"), std::process::id() as i32);
   let decision = client
     .runs()
