@@ -205,24 +205,33 @@ async fn boot(container: bool) -> Result<()> {
     });
   }
   identity::apply(&config);
-  for m in &config.mounts {
-    let mount = crate::sshfs::Mount {
-      target: m.target.clone(),
-      executor: m.executor.clone(),
-      source: m.source.clone(),
-      writable: m.writable,
-      sftp_command: m.sftp_command.clone(),
-      lazy: m.lazy,
-      hybrid_tmp: m.hybrid_tmp,
-      hybrid_tmp_dir: None,
-    };
-    if let Err(e) = crate::fs::mount_workspace(&client, &mount, user.uid, user.gid).await {
-      if m.lazy && crate::fs::is_absent_remote_mount(&e) {
-        tracing::debug!("skipping absent optional host_fs mount {}: {e:#}", m.target);
-      } else if m.lazy {
-        tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
-      } else {
-        tracing::warn!("mount {}: {e:#}", m.target);
+  // Mount parents before children (the daemon sorts mounts by target depth),
+  // while running sibling mounts at the same depth concurrently so broad
+  // `host_fs` trees do not serialize across WAN round-trips.
+  for group in mount_depth_groups(&config.mounts, |m| m.target.as_str()) {
+    let tasks = group.iter().map(|m| {
+      let client = &client;
+      let mount = crate::sshfs::Mount {
+        target: m.target.clone(),
+        executor: m.executor.clone(),
+        source: m.source.clone(),
+        writable: m.writable,
+        sftp_command: m.sftp_command.clone(),
+        lazy: m.lazy,
+        hybrid_tmp: m.hybrid_tmp,
+        hybrid_tmp_dir: None,
+      };
+      async move { (m, crate::fs::mount_workspace(client, &mount, user.uid, user.gid).await) }
+    });
+    for (m, result) in futures_util::future::join_all(tasks).await {
+      if let Err(e) = result {
+        if m.lazy && crate::fs::is_absent_remote_mount(&e) {
+          tracing::debug!("skipping absent optional host_fs mount {}: {e:#}", m.target);
+        } else if m.lazy {
+          tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
+        } else {
+          tracing::warn!("mount {}: {e:#}", m.target);
+        }
       }
     }
   }
@@ -339,12 +348,54 @@ async fn boot(container: bool) -> Result<()> {
 /// directory does not exist on the executor (e.g. `/opt/homebrew` on a Mac
 /// without Homebrew), as opposed to a local guest mountpoint error (`EROFS`,
 /// `EACCES`, or transport failure) that should surface as a warning.
+/// Groups consecutive mounts that share the same normalized target path depth
+/// so each depth wave can mount concurrently while preserving parent-before-child
+/// ordering for nested mount targets.
+fn mount_depth_groups<T>(mounts: &[T], target: impl Fn(&T) -> &str) -> Vec<&[T]> {
+  let depth = |item: &T| std::path::Path::new(target(item)).components().count();
+  let mut groups = Vec::new();
+  let mut start = 0;
+  while start < mounts.len() {
+    let d = depth(&mounts[start]);
+    let mut end = start + 1;
+    while end < mounts.len() && depth(&mounts[end]) == d {
+      end += 1;
+    }
+    groups.push(&mounts[start..end]);
+    start = end;
+  }
+  groups
+}
+
 #[cfg(test)]
 mod tests {
   use needy_api_proto::v1::{GetConfigResponse, GuestSession, UpperLayer};
 
-  use super::Session;
+  use super::{Session, mount_depth_groups};
   use crate::fs::is_absent_remote_mount;
+
+  #[test]
+  fn mount_depth_groups_batches_siblings_and_preserves_parent_order() {
+    let targets = [
+      "/Users",
+      "/Applications",
+      "/tmp",
+      "/var/folders",
+      "/private/tmp",
+      "/opt/homebrew",
+      "/home/agent/workspace",
+      "/private/var/folders",
+    ];
+    let groups = mount_depth_groups(&targets, |t| t);
+    assert_eq!(
+      groups,
+      vec![
+        &["/Users", "/Applications", "/tmp"][..],
+        &["/var/folders", "/private/tmp", "/opt/homebrew"][..],
+        &["/home/agent/workspace", "/private/var/folders"][..],
+      ]
+    );
+  }
 
   #[test]
   fn absent_remote_mount_distinguishes_remote_enoent_from_local_erofs() {

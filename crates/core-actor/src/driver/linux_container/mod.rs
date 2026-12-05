@@ -387,8 +387,12 @@ impl LinuxContainer {
           });
         }
       };
-      let mut made = Vec::new();
-      for (i, m) in mounts.iter().enumerate() {
+      // Host-side mount points (`mounts_dir/0`, `mounts_dir/1`, ...) are
+      // independent directories on the daemon host, so all `FsMount` handshakes
+      // can run concurrently while preserving the caller's parent-before-child
+      // order in the returned Docker bind list.
+      let tasks = mounts.iter().enumerate().map(|(i, m)| {
+        let client = &client;
         let point = mounts_dir.join(i.to_string());
         let mount = crate::sshfs::Mount {
           target: point.display().to_string(),
@@ -402,30 +406,47 @@ impl LinuxContainer {
           // non-root daemons instead of sharing `/run/needy/tmp-local`.
           hybrid_tmp_dir: m.hybrid_tmp.then(|| dir.join("tmp-local")),
         };
-        if let Err(source) = crate::fs::mount_workspace(&client, &mount, uid, gid).await {
-          if m.lazy && crate::fs::is_absent_remote_mount(&source) {
+        async move {
+          let result = crate::fs::mount_workspace(client, &mount, uid, gid).await;
+          (m, point, result)
+        }
+      });
+      // Await all mount futures before unwinding on error so no in-flight FUSE
+      // mount finishes after cleanup and leaks a host mount point.
+      let results = futures_util::future::join_all(tasks).await;
+      let mut made = Vec::with_capacity(mounts.len());
+      let mut failed_points = Vec::new();
+      let mut first_error: Option<(String, anyhow::Error)> = None;
+      for (m, point, result) in results {
+        match result {
+          Ok(()) => {
+            let mode = if m.writable { "rw" } else { "ro" };
+            made.push((point.clone(), format!("{}:{}:{mode}", point.display(), m.target.trim_end_matches('/'))));
+          }
+          Err(source) if m.lazy && crate::fs::is_absent_remote_mount(&source) => {
             tracing::debug!("skipping absent optional host_fs mount {}: {source:#}", m.target);
             // Best-effort cleanup of the unused empty mount point; mount_workspace
             // may have failed before creating it.
             let _ = std::fs::remove_dir(&point);
-            continue;
           }
-          let mut points: Vec<PathBuf> = made.into_iter().map(|(point, _)| point).collect();
-          for made in &points {
-            if let Err(e) = detach(made) {
-              tracing::warn!("{e:#}");
+          Err(source) => {
+            failed_points.push(point);
+            if first_error.is_none() {
+              first_error = Some((m.target.clone(), source));
             }
           }
-          // The point that did not mount is empty, or gone.
-          points.push(point);
-          remove_points(&points, mounts_dir);
-          return Err(Error::Mount {
-            target: m.target.clone(),
-            source,
-          });
         }
-        let mode = if m.writable { "rw" } else { "ro" };
-        made.push((point.clone(), format!("{}:{}:{mode}", point.display(), m.target.trim_end_matches('/'))));
+      }
+      if let Some((target, source)) = first_error {
+        let mut points: Vec<PathBuf> = made.into_iter().map(|(point, _)| point).collect();
+        for point in &points {
+          if let Err(e) = detach(point) {
+            tracing::warn!("{e:#}");
+          }
+        }
+        points.extend(failed_points);
+        remove_points(&points, mounts_dir);
+        return Err(Error::Mount { target, source });
       }
       Ok(made)
     }
