@@ -148,6 +148,25 @@ pub(super) async fn run_stop_hooks(config: &GetConfigResponse, home: &str) {
   }
 }
 
+/// Actor-local temporary directory on tmpfs, passed as `TMPDIR` to the driving
+/// program and hooks so runtimes (Bun, Node, Python, Rust, Go, SQLite) keep
+/// their transient files and extracted native addons off hybrid `/tmp` FUSE.
+pub(super) const ACTOR_TMPDIR: &str = "/run/needy/tmp";
+
+/// Ensures [`ACTOR_TMPDIR`] exists with sticky world-writable permissions
+/// (`01777`, matching `/tmp`) so the unprivileged run user can write to it.
+pub(super) fn prepare_tmpdir() {
+  use std::os::unix::fs::PermissionsExt;
+  let path = std::path::Path::new(ACTOR_TMPDIR);
+  if let Err(e) = std::fs::create_dir_all(path) {
+    tracing::warn!("cannot create actor tmpdir {ACTOR_TMPDIR}: {e}");
+    return;
+  }
+  if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o1777)) {
+    tracing::warn!("cannot chmod actor tmpdir {ACTOR_TMPDIR}: {e}");
+  }
+}
+
 /// The driving program's environment, shared by [`run`], [`run_hook`], and
 /// [`run_on_terminal`].
 fn environment(config: &GetConfigResponse, home: &str) -> Vec<(String, String)> {
@@ -155,6 +174,7 @@ fn environment(config: &GetConfigResponse, home: &str) -> Vec<(String, String)> 
   let proxy = format!("http://{GATEWAY_LISTEN}");
   let mut env: Vec<(String, String)> = [
     ("HOME", home.to_string()),
+    ("TMPDIR", ACTOR_TMPDIR.into()),
     ("USER", user.name.clone()),
     ("LOGNAME", user.name.clone()),
     ("SHELL", "/bin/bash".into()),

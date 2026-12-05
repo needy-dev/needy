@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::client::FsRpcClient;
-use super::hybrid_tmp::{DEFAULT_BACKING_DIR, HybridTmpOverlay, LocalAttr, LocalKind, S_IFIFO, S_IFMT, S_IFSOCK};
+use super::hybrid_tmp::{DEFAULT_BACKING_DIR, HybridTmpOverlay, LocalAttr, LocalKind, RenameOutcome, S_IFIFO, S_IFMT, S_IFSOCK};
 use super::neg_cache::{DEFAULT_CAPACITY, NegativeCache};
 use super::prefetch::Prefetcher;
 use super::write_behind::WriteBehind;
@@ -955,6 +955,102 @@ fn proto_lock_type_to_posix(kind: i32) -> u32 {
   }
 }
 
+impl NeedyFs {
+  /// Migrates a remote regular file into the local `hybrid_tmp` backing store
+  /// and unlinks the remote source, so atomic `write(temp) -> rename(target)`
+  /// never fails with `EXDEV` across hybrid `/tmp` namespaces.
+  async fn migrate_rename_remote_to_local(
+    &self,
+    hybrid: &HybridTmpOverlay,
+    parent: Inode,
+    name: &str,
+    new_parent: Inode,
+    new_name: &str,
+    noreplace: bool,
+  ) -> FuseResult<()> {
+    let entry = self.client.lookup(parent, name.to_string()).await.map_err(Errno::from)?;
+    let attr = entry.attr.ok_or_else(|| Errno::from(libc::EIO))?;
+    // TODO(hybrid-tmp-rename): cross-layer directory and symlink renames stay
+    // `EXDEV`; only regular files are migrated transparently.
+    if FsFileType::try_from(attr.kind) != Ok(FsFileType::Regular) {
+      return Err(Errno::from(libc::EXDEV));
+    }
+    let opened = self.client.open(attr.ino, needy_core_executor::fs::linux_flags::O_RDONLY, false).await.map_err(Errno::from)?;
+    let mut data = Vec::with_capacity(usize::try_from(attr.size).unwrap_or(0).min(4 * 1024 * 1024));
+    let mut offset = 0u64;
+    let read_res: Result<(), i32> = loop {
+      match self.client.read(attr.ino, opened.fh, offset, 256 * 1024).await {
+        Ok(chunk) if chunk.data.is_empty() => break Ok(()),
+        Ok(chunk) => {
+          offset = offset.saturating_add(chunk.data.len() as u64);
+          data.extend_from_slice(&chunk.data);
+          if chunk.eof {
+            break Ok(());
+          }
+        }
+        Err(e) => break Err(e),
+      }
+    };
+    let _ = self.client.release(attr.ino, opened.fh, 0).await;
+    read_res.map_err(Errno::from)?;
+    let perm = (attr.perm & 0o7777) as u16;
+    hybrid.import_regular(new_parent, new_name, perm, &data, noreplace).map_err(Errno::from)?;
+    self.client.unlink(parent, name.to_string()).await.map_err(Errno::from)?;
+    Ok(())
+  }
+
+  /// Migrates a local `hybrid_tmp` regular file onto the remote filesystem and
+  /// unlinks the local source.
+  #[allow(clippy::too_many_arguments)]
+  async fn migrate_rename_local_to_remote(
+    &self,
+    hybrid: &HybridTmpOverlay,
+    parent: Inode,
+    name: &str,
+    src_path: &Path,
+    perm: u16,
+    new_parent: Inode,
+    new_name: &str,
+    noreplace: bool,
+  ) -> FuseResult<()> {
+    let data = tokio::fs::read(src_path).await.map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    let mut create_flags = needy_core_executor::fs::linux_flags::O_WRONLY
+      | needy_core_executor::fs::linux_flags::O_CREAT
+      | needy_core_executor::fs::linux_flags::O_TRUNC;
+    if noreplace {
+      create_flags |= needy_core_executor::fs::linux_flags::O_EXCL;
+    }
+    let created = self
+      .client
+      .create(FsCreate {
+        parent: new_parent,
+        name: new_name.to_string(),
+        mode: u32::from(perm & 0o7777),
+        flags: create_flags,
+        writeback: self.config.writable,
+      })
+      .await
+      .map_err(Errno::from)?;
+    let dst_ino = created.attr.as_ref().map(|a| a.ino).ok_or_else(|| Errno::from(libc::EIO))?;
+    let mut offset = 0u64;
+    let mut write_err = None;
+    for chunk in data.chunks(256 * 1024) {
+      if let Err(e) = self.client.write(dst_ino, created.fh, offset, chunk.to_vec()).await {
+        write_err = Some(e);
+        break;
+      }
+      offset = offset.saturating_add(chunk.len() as u64);
+    }
+    let _ = self.client.release(dst_ino, created.fh, 0).await;
+    if let Some(e) = write_err {
+      let _ = self.client.unlink(new_parent, new_name.to_string()).await;
+      return Err(Errno::from(e));
+    }
+    hybrid.unlink(parent, name).map_err(Errno::from)?;
+    Ok(())
+  }
+}
+
 impl Filesystem for NeedyFs {
   async fn init(&self, _req: Request) -> FuseResult<ReplyInit> {
     if self.file_root || self.config.lazy {
@@ -1493,14 +1589,42 @@ impl Filesystem for NeedyFs {
   }
 
   async fn rename2(&self, _req: Request, parent: Inode, name: &OsStr, new_parent: Inode, new_name: &OsStr, flags: u32) -> FuseResult<()> {
+    // Source: https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/fs.h#L51-L52
+    // Reference: renameat2(2) (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`).
+    const RENAME_NOREPLACE: u32 = 1 << 0;
+    const RENAME_EXCHANGE: u32 = 1 << 1;
+
     let name = os_str_to_string(name)?;
     let new_name = os_str_to_string(new_name)?;
     self.neg_cache.invalidate(parent, &name);
     self.neg_cache.invalidate(new_parent, &new_name);
-    if let Some(hybrid) = &self.hybrid_tmp
-      && hybrid.rename(parent, &name, new_parent, &new_name).map_err(Errno::from)?
-    {
-      return Ok(());
+    if let Some(hybrid) = &self.hybrid_tmp {
+      match hybrid.rename(parent, &name, new_parent, &new_name).map_err(Errno::from)? {
+        RenameOutcome::Local => return Ok(()),
+        RenameOutcome::Remote => {}
+        RenameOutcome::RemoteToLocal => {
+          if flags & RENAME_EXCHANGE != 0 {
+            return Err(Errno::from(libc::EXDEV));
+          }
+          self.invalidate_dir(parent).await;
+          if new_parent != parent {
+            self.invalidate_dir(new_parent).await;
+          }
+          return self.migrate_rename_remote_to_local(hybrid, parent, &name, new_parent, &new_name, flags & RENAME_NOREPLACE != 0).await;
+        }
+        RenameOutcome::LocalToRemote { src_path, perm } => {
+          if flags & RENAME_EXCHANGE != 0 {
+            return Err(Errno::from(libc::EXDEV));
+          }
+          self.invalidate_dir(parent).await;
+          if new_parent != parent {
+            self.invalidate_dir(new_parent).await;
+          }
+          return self
+            .migrate_rename_local_to_remote(hybrid, parent, &name, &src_path, perm, new_parent, &new_name, flags & RENAME_NOREPLACE != 0)
+            .await;
+        }
+      }
     }
     self.invalidate_dir(parent).await;
     if new_parent != parent {
