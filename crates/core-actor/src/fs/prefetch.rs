@@ -263,7 +263,15 @@ impl HandleState {
   }
 
   fn fill_pipeline<S: ReadSource>(&mut self, source: &Arc<S>, min_size: usize) {
-    while self.queue.len() < MAX_INFLIGHT_PARTS && self.eof_offset.is_none() {
+    // On a cold stream starting at offset 0, issue only Part 0 first so files
+    // smaller than `INITIAL_REQUEST_SIZE` (1.125 MiB — the vast majority of
+    // source files) do not waste a speculative Part 1 WAN RPC that returns EOF.
+    let target_inflight = if self.queue.is_empty() && self.next_request_offset == 0 && min_size <= INITIAL_REQUEST_SIZE {
+      1
+    } else {
+      MAX_INFLIGHT_PARTS
+    };
+    while self.queue.len() < target_inflight && self.eof_offset.is_none() {
       let req_size = self.next_request_size.max(min_size).min(MAX_REQUEST_SIZE);
       let req_offset = self.next_request_offset;
       self.spawn_part(source, req_offset, req_size);
