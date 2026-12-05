@@ -1854,10 +1854,11 @@ fn build_mount_options(config: &MountConfig, allow_other: bool, kind: FsFileType
     .uid(config.uid)
     .gid(config.gid)
     .read_only(!config.writable)
-    // NOTICE: fuse3's default empty check calls read_dir even for a regular
-    // file, failing with ENOTDIR before mount(2). Skip it for file targets.
+    // Declared mounts overlay existing state, including populated directories.
+    // Skip fuse3's empty check: it also rejects regular files with ENOTDIR.
+    // Mounting hides the underlay without replacing its contents.
     // Source: https://docs.rs/fuse3/0.10.0/src/fuse3/raw/session.rs.html
-    .nonempty(kind == FsFileType::Regular)
+    .nonempty(true)
     // NOTICE: fuse3 0.10 formats this integer as decimal text, while Linux
     // parses rootmode as octal. Pass octal digits, not libc::S_IFREG.
     // Source: https://docs.rs/fuse3/0.10.0/src/fuse3/mount_options.rs.html

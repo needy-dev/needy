@@ -344,7 +344,7 @@ pub enum Scenario {
   /// mirror-out from it with and without a filter.
   ExecutorFiles,
   Workspace(Workspace),
-  /// Single-file mounts over a sync directory, read-only and writable.
+  /// File and populated-directory mounts over a sync directory.
   FileMount,
   /// Routed and local placement, exit codes, a denied command.
   Routing,
@@ -467,7 +467,7 @@ impl Cell {
       ],
       Scenario::Workspace(Workspace::Executor(_)) => vec!["workspace from executor (mount)"],
       Scenario::Workspace(Workspace::Host) => vec!["workspace from host (copied in)"],
-      Scenario::FileMount => vec!["single-file mounts (read-only + writable), nested under sync"],
+      Scenario::FileMount => vec!["file and populated-directory mounts, nested under sync"],
       Scenario::FakeAgent => vec![
         "copy-in host->actor nested (filtered)",
         "mirror-out actor->host filtered",
