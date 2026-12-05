@@ -8,10 +8,11 @@
 //!   so Linux `bind(2)`/`connect(2)` resolve against the same kernel VFS inode
 //!   without crossing FUSE RPCs.
 //! - Actor-private top-level prefixes (`cc-socks`, `needy-paste`, `needy-*`,
-//!   `.bun-*`) and extracted Linux shared libraries (`*.so`, `*.so.<ver>`)
-//!   live entirely on the actor's local backing directory (`/run/needy/tmp-local`
-//!   or the driver's per-run `tmp-local`), avoiding WAN traffic and keeping
-//!   actor-internal runtime state out of the user's host `/private/tmp`.
+//!   `.bun-*`) and extracted Linux shared libraries (`*.so`, `*.so.<ver>`,
+//!   `*.node`) live entirely on the actor's local backing directory
+//!   (`/run/needy/tmp-local` or the driver's per-run `tmp-local`), avoiding WAN
+//!   traffic and keeping actor-internal runtime state out of the user's host
+//!   `/private/tmp`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -83,12 +84,31 @@ pub struct LocalDirEntry {
   pub attr: LocalAttr,
 }
 
-/// True when `name` looks like a Linux ELF shared object filename (`*.so` or
-/// `*.so.<version>` such as `libfoo.so.1.2`). Extracted runtime libraries in
-/// `/tmp` (e.g. Bun's `libopentui` `.so` files) are only loadable inside the
-/// Linux actor and should never traverse `FsService` to the executor host.
+/// Outcome of [`HybridTmpOverlay::rename`], telling the FUSE layer whether
+/// the rename completed locally, should proceed remotely, or requires a
+/// cross-layer copy-and-unlink migration for a regular file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameOutcome {
+  /// Completed completely inside the local overlay.
+  Local,
+  /// Both source and destination live on the remote filesystem.
+  Remote,
+  /// Source is on the remote filesystem and destination belongs in the local overlay.
+  RemoteToLocal,
+  /// Source is a local backing regular file and destination is on the remote filesystem.
+  LocalToRemote { src_path: PathBuf, perm: u16 },
+}
+
+/// True when `name` looks like a Linux ELF shared object or native addon
+/// filename (`*.so`, `*.so.<version>` such as `libfoo.so.1.2`, or `*.node`
+/// such as Bun/Node-API native addons). Extracted runtime libraries in `/tmp`
+/// (e.g. Bun's `libopentui` `.so` and `.node` files) are only loadable inside
+/// the Linux actor and should never traverse `FsService` to the executor host.
 fn is_shared_library(name: &str) -> bool {
   if name.ends_with(".so") && name.len() > 3 {
+    return true;
+  }
+  if name.ends_with(".node") && name.len() > 5 {
     return true;
   }
   if let Some((stem, ver)) = name.rsplit_once(".so.") {
@@ -644,10 +664,10 @@ impl HybridTmpOverlay {
     Ok(true)
   }
 
-  /// Renames a local entry. Returns `Ok(true)` if handled locally, `Ok(false)`
-  /// if both sides belong to the remote filesystem, or `Err(EXDEV)` across
-  /// local and remote stores.
-  pub fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<bool, i32> {
+  /// Renames a local entry or classifies a cross-layer rename so the FUSE
+  /// layer can transparently copy-and-unlink regular files instead of failing
+  /// with `EXDEV`.
+  pub fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<RenameOutcome, i32> {
     validate_name(name)?;
     validate_name(new_name)?;
     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -660,14 +680,22 @@ impl HybridTmpOverlay {
         return Err(errno::ENOENT);
       }
       if dst_in_local_ns || state.children.get(&new_parent).is_some_and(|m| m.contains_key(new_name)) {
-        return Err(errno::EXDEV);
+        return Ok(RenameOutcome::RemoteToLocal);
       }
-      return Ok(false);
+      return Ok(RenameOutcome::Remote);
     };
 
-    let src_has_backing = state.nodes.get(&src_ino).is_some_and(|n| n.path.is_some());
+    let src_node = state.nodes.get(&src_ino).ok_or(errno::ENOENT)?;
+    let src_has_backing = src_node.path.is_some();
     if src_has_backing && !dst_in_local_ns {
-      return Err(errno::EXDEV);
+      // TODO(hybrid-tmp-rename): cross-layer directory and symlink renames stay
+      // `EXDEV`; only regular files are migrated transparently.
+      if src_node.kind != LocalKind::Regular {
+        return Err(errno::EXDEV);
+      }
+      let src_path = src_node.path.clone().ok_or(errno::EIO)?;
+      let perm = state.node_attr(src_node).map(|a| a.perm).unwrap_or(src_node.perm);
+      return Ok(RenameOutcome::LocalToRemote { src_path, perm });
     }
 
     if src_has_backing {
@@ -695,7 +723,54 @@ impl HybridTmpOverlay {
       node.name = new_name.to_string();
     }
     state.children.entry(new_parent).or_default().insert(new_name.to_string(), src_ino);
-    Ok(true)
+    Ok(RenameOutcome::Local)
+  }
+
+  /// Atomically imports a regular file's bytes into the local backing store
+  /// at `(parent, name)` during a remote-to-local cross-layer rename.
+  pub fn import_regular(&self, parent: u64, name: &str, perm: u16, data: &[u8], noreplace: bool) -> Result<LocalAttr, i32> {
+    validate_name(name)?;
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    if noreplace && state.children.get(&parent).is_some_and(|m| m.contains_key(name)) {
+      return Err(errno::EEXIST);
+    }
+    let dir = state.parent_backing_dir(parent)?;
+    let ino = state.alloc_ino();
+    let dst_path = dir.join(name);
+    let tmp_path = dir.join(format!(".needy-migrate-{ino:x}"));
+    let write_res = (|| -> std::io::Result<()> {
+      let mut file = OpenOptions::new().create_new(true).write(true).mode(u32::from(perm & 0o7777)).open(&tmp_path)?;
+      use std::io::Write as _;
+      file.write_all(data)?;
+      file.flush()?;
+      drop(file);
+      let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(u32::from(perm & 0o7777)));
+      fs::rename(&tmp_path, &dst_path)?;
+      Ok(())
+    })();
+    if let Err(err) = write_res {
+      let _ = fs::remove_file(&tmp_path);
+      return Err(io_errno(&err));
+    }
+    if let Some(old_ino) = state.children.get_mut(&parent).and_then(|m| m.remove(name)) {
+      state.nodes.remove(&old_ino);
+    }
+    let now = now_ts();
+    let node = LocalNode {
+      ino,
+      parent,
+      name: name.to_string(),
+      kind: LocalKind::Regular,
+      perm: perm & 0o7777,
+      path: Some(dst_path),
+      atime: now,
+      mtime: now,
+      ctime: now,
+    };
+    let attr = state.node_attr(&node)?;
+    state.nodes.insert(ino, node);
+    state.children.entry(parent).or_default().insert(name.to_string(), ino);
+    Ok(attr)
   }
 
   /// Returns all local children of `parent` for `readdirplus` serving or merge.
@@ -778,12 +853,17 @@ mod tests {
     assert!(is_local_prefix("needy-paste"));
     assert!(is_local_prefix("needy-proxy-123"));
     assert!(is_local_prefix(".bun-1000-73b412e2ff3bc470.so"));
+    assert!(is_local_prefix(".bun-1000-71b650bef1b3e52c.node"));
     assert!(is_local_prefix(".bun-1000-cache"));
     assert!(is_local_prefix(".6b5a044e09bfc2f0-0.so"));
+    assert!(is_local_prefix(".6958303271f94817-2.node"));
+    assert!(is_local_prefix("addon.node"));
     assert!(is_local_prefix("libopentui.so"));
     assert!(is_local_prefix("libfoo.so.1.2"));
     assert!(!is_local_prefix(".so"));
+    assert!(!is_local_prefix(".node"));
     assert!(!is_local_prefix("notes.so.txt"));
+    assert!(!is_local_prefix("notes.node.txt"));
     assert!(!is_local_prefix("foo.socket"));
     assert!(!is_local_prefix("ordinary.txt"));
     assert!(!is_local_prefix("claude-1000"));
@@ -880,11 +960,17 @@ mod tests {
     assert_eq!(link.kind, LocalKind::Symlink);
     assert_eq!(overlay.readlink(link.ino).unwrap(), b"renamed.txt");
 
-    // Rename inside local subtree works; rename across local -> remote fails EXDEV.
-    assert_eq!(overlay.rename(cc_dir.ino, "token.txt", cc_dir.ino, "renamed.txt"), Ok(true));
+    // Rename inside local subtree works; regular file local -> remote returns
+    // `LocalToRemote` for FUSE migration, while symlink/dir stays `EXDEV`.
+    assert_eq!(overlay.rename(cc_dir.ino, "token.txt", cc_dir.ino, "renamed.txt"), Ok(RenameOutcome::Local));
     assert_eq!(overlay.lookup(cc_dir.ino, "token.txt"), Err(errno::ENOENT));
     assert!(overlay.lookup(cc_dir.ino, "renamed.txt").unwrap().is_some());
-    assert_eq!(overlay.rename(cc_dir.ino, "renamed.txt", ROOT_INO, "escape.txt"), Err(errno::EXDEV));
+    assert!(matches!(
+      overlay.rename(cc_dir.ino, "renamed.txt", ROOT_INO, "escape.txt"),
+      Ok(RenameOutcome::LocalToRemote { perm: 0o640, .. })
+    ));
+    assert_eq!(overlay.rename(cc_dir.ino, "latest", ROOT_INO, "escape-link"), Err(errno::EXDEV));
+    assert_eq!(overlay.rename(ROOT_INO, "cc-socks", ROOT_INO, "escape-dir"), Err(errno::EXDEV));
 
     // Non-empty rmdir fails with ENOTEMPTY; emptying then rmdir succeeds.
     assert_eq!(overlay.rmdir(ROOT_INO, "cc-socks"), Err(errno::ENOTEMPTY));
@@ -893,5 +979,48 @@ mod tests {
     assert_eq!(overlay.unlink(cc_dir.ino, "renamed.txt"), Ok(true));
     assert_eq!(overlay.rmdir(ROOT_INO, "cc-socks"), Ok(true));
     assert_eq!(overlay.lookup(ROOT_INO, "cc-socks"), Err(errno::ENOENT));
+  }
+
+  // ROOT CAUSE:
+  //
+  // Bun extracts native `.node` addons by writing a temp file `.<hex>-2.node`
+  // under `/tmp` and calling `rename("/tmp/.<hex>-2.node", "/tmp/.bun-<uid>-<hash>.node")`.
+  // When the source temp name landed on the remote filesystem and the target
+  // landed in the local prefix namespace, `hybrid_tmp::rename` returned `EXDEV`,
+  // stalling `opencode` startup with a blank TUI screen.
+  //
+  // Before the fix, `*.node` was not in `is_shared_library` and cross-layer
+  // renames always returned `EXDEV`.
+  // The fix keeps `*.node` local (same-layer atomic rename) and classifies
+  // arbitrary remote <-> local regular-file renames for transparent FUSE migration.
+  #[test]
+  fn cross_layer_rename_classification_and_import_regular() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = HybridTmpOverlay::new(dir.path().to_path_buf(), 1000, 1000);
+
+    // Bun-style `.node` temp -> `.bun-*` rename stays completely local.
+    let (_attr, fh) = overlay.create(ROOT_INO, ".6958303271f94817-2.node", 0o600, linux_flags::O_RDWR).unwrap();
+    overlay.write(fh, 0, b"elf-addon").unwrap();
+    overlay.release(fh);
+    assert_eq!(overlay.rename(ROOT_INO, ".6958303271f94817-2.node", ROOT_INO, ".bun-1000-71b650bef1b3e52c.node"), Ok(RenameOutcome::Local));
+    let moved = overlay.lookup(ROOT_INO, ".bun-1000-71b650bef1b3e52c.node").unwrap().expect("moved .node");
+    assert_eq!(moved.size, 9);
+
+    // Remote temp file -> local prefix classifies as `RemoteToLocal`.
+    assert_eq!(overlay.rename(ROOT_INO, "temp-1234.part", ROOT_INO, ".bun-1000-imported"), Ok(RenameOutcome::RemoteToLocal));
+    // Both remote -> `Remote`.
+    assert_eq!(overlay.rename(ROOT_INO, "a.txt", ROOT_INO, "b.txt"), Ok(RenameOutcome::Remote));
+
+    // `import_regular` writes atomically, honors `noreplace`, and allows overwrite.
+    let imported = overlay.import_regular(ROOT_INO, ".bun-1000-imported", 0o640, b"migrated", true).unwrap();
+    assert_eq!(imported.size, 8);
+    assert_eq!(imported.perm, 0o640);
+    assert_eq!(overlay.import_regular(ROOT_INO, ".bun-1000-imported", 0o640, b"dup", true), Err(errno::EEXIST));
+    let replaced = overlay.import_regular(ROOT_INO, ".bun-1000-imported", 0o600, b"replaced-body", false).unwrap();
+    assert_eq!(replaced.size, 13);
+    assert_eq!(replaced.perm, 0o600);
+    let fh = overlay.open(replaced.ino, linux_flags::O_RDONLY).unwrap();
+    assert_eq!(overlay.read(fh, 0, 64).unwrap(), b"replaced-body");
+    overlay.release(fh);
   }
 }

@@ -271,6 +271,9 @@ async fn boot(container: bool) -> Result<()> {
   let (stop, stops) = tokio::sync::watch::channel(None);
   tokio::spawn(control::follow(client.clone(), user.uid, config.image_path.clone(), session.routing, container, stop));
 
+  // Ensure actor-local `TMPDIR` exists before hooks or the driving program run.
+  program::prepare_tmpdir();
+
   // Lifecycle `start` hooks run after workspace/sync mounts, copy-in, and
   // routing are active, and before the driving program starts.
   if let Err(e) = program::run_start_hooks(&stops, &config, &home).await {

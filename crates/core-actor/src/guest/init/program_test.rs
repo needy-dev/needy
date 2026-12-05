@@ -131,6 +131,27 @@ fn the_driving_program_gets_image_path_and_actor_env_path_replaces_it() {
   assert_eq!(path(&overridden).as_deref(), Some("/custom/bin"));
 }
 
+// ROOT CAUSE:
+//
+// Without an actor-local `TMPDIR`, runtimes (such as Bun-bundled `opencode`)
+// extract temporary `.so`/`.node` binaries and caches into `/tmp`, which under
+// `host_fs` hybrid `/tmp` crosses WAN FUSE to the host's `/private/tmp`.
+//
+// Before the fix, `environment()` did not set `TMPDIR`.
+// The fix defaults `TMPDIR` to `/run/needy/tmp` on actor-local tmpfs while
+// still allowing a profile's `actor.env` to override it.
+#[test]
+fn the_driving_program_defaults_tmpdir_to_actor_local_tmpfs() {
+  let tmpdir = |config: &GetConfigResponse| environment(config, "/home/user").into_iter().rev().find(|(k, _)| k == "TMPDIR").map(|(_, v)| v);
+  assert_eq!(tmpdir(&GetConfigResponse::default()).as_deref(), Some(ACTOR_TMPDIR));
+
+  let overridden = GetConfigResponse {
+    env: [("TMPDIR".to_string(), "/tmp/custom".to_string())].into(),
+    ..GetConfigResponse::default()
+  };
+  assert_eq!(tmpdir(&overridden).as_deref(), Some("/tmp/custom"));
+}
+
 #[test]
 fn environment_sets_expected_defaults_and_applies_config_env() {
   let config = GetConfigResponse {
@@ -152,6 +173,7 @@ fn environment_sets_expected_defaults_and_applies_config_env() {
   let proxy = format!("http://{GATEWAY_LISTEN}");
   let expected_prefix: Vec<(String, String)> = [
     ("HOME", "/home/agent".to_string()),
+    ("TMPDIR", ACTOR_TMPDIR.to_string()),
     ("USER", "agent".to_string()),
     ("LOGNAME", "agent".to_string()),
     ("SHELL", "/bin/bash".to_string()),
