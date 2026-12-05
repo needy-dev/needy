@@ -796,6 +796,13 @@ impl LocalLockTable {
   }
 }
 
+/// FUSE `FOPEN_KEEP_CACHE` flag (`include/uapi/linux/fuse.h`).
+// Source: https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/fuse.h#L368
+const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+
+/// Maximum cached symlink targets per mount.
+const READLINK_CACHE_MAX_ENTRIES: usize = 8192;
+
 /// Async FUSE3 filesystem backed by an [`FsRpcClient`] session.
 pub struct NeedyFs {
   client: Arc<FsRpcClient>,
@@ -807,6 +814,8 @@ pub struct NeedyFs {
   dir_cache: Arc<DirCache>,
   small_files: Arc<SmallFileCache>,
   attr_cache: Arc<AttrCache>,
+  readlink_cache: std::sync::Mutex<HashMap<Inode, (Instant, Bytes)>>,
+  statfs_cache: std::sync::Mutex<Option<(Instant, ReplyStatFs)>>,
   prefetch_gate: Arc<PrefetchGate>,
   local_locks: LocalLockTable,
   hybrid_tmp: Option<HybridTmpOverlay>,
@@ -834,6 +843,8 @@ impl NeedyFs {
       dir_cache: Arc::new(DirCache::new()),
       small_files: Arc::new(SmallFileCache::new()),
       attr_cache: Arc::new(AttrCache::new()),
+      readlink_cache: std::sync::Mutex::new(HashMap::new()),
+      statfs_cache: std::sync::Mutex::new(None),
       prefetch_gate: Arc::new(PrefetchGate::new()),
       local_locks: LocalLockTable::default(),
       hybrid_tmp,
@@ -857,6 +868,8 @@ impl NeedyFs {
       self.dir_cache.clear(&self.client).await;
       self.small_files.clear().await;
       self.attr_cache.clear().await;
+      needy_common::sync::lock(&self.readlink_cache).clear();
+      *needy_common::sync::lock(&self.statfs_cache) = None;
     }
   }
 
@@ -1248,9 +1261,16 @@ impl Filesystem for NeedyFs {
     // adjusted POSIX `O_*` bits) misinterprets `O_WRONLY` as `FOPEN_DIRECT_IO`,
     // `O_RDWR` as `FOPEN_KEEP_CACHE`, and `O_EXCL` (0x80) as `FOPEN_PASSTHROUGH`
     // (1 << 7), causing Linux 6.9+ kernels to reject the open with `EIO`.
+    let open_flags = if self.file_root {
+      FOPEN_DIRECT_IO
+    } else if !self.config.writable {
+      FOPEN_KEEP_CACHE
+    } else {
+      0
+    };
     Ok(ReplyOpen {
       fh: opened.fh,
-      flags: if self.file_root { FOPEN_DIRECT_IO } else { 0 },
+      flags: open_flags,
     })
   }
 
@@ -1302,14 +1322,15 @@ impl Filesystem for NeedyFs {
       }
       return Ok(());
     }
-    let had_writes = self.write_behind.has_written(fh).await;
+    let _had_writes = self.write_behind.has_written(fh).await;
     self.write_behind.flush(fh).await.map_err(Errno::from)?;
     if self.config.lock_mode != FsLockMode::Remote {
       self.local_locks.unlock_owner(inode, lock_owner);
     }
-    // Guard zero-byte `dup` + `close`: only issue a remote flush RPC when data
-    // was written or remote POSIX locks must be released for `lock_owner`.
-    if had_writes || self.config.lock_mode == FsLockMode::Remote {
+    // Under local lock mode, `write_behind.flush(fh)` has already awaited every
+    // remote `FsWrite` (`pwrite_all`), so an extra `FsFlush` RPC is a no-op
+    // `dup+close` round trip over WAN (`fsync` still issues `FsFsync`).
+    if self.config.lock_mode == FsLockMode::Remote {
       self.client.flush(inode, fh, lock_owner).await.map_err(Errno::from)?;
     }
     Ok(())
@@ -1340,17 +1361,17 @@ impl Filesystem for NeedyFs {
       }
       return Ok(());
     }
-    let had_writes = self.write_behind.has_written(fh).await;
+    let _had_writes = self.write_behind.has_written(fh).await;
     let wb_res = self.write_behind.release(fh).await;
     self.prefetcher.release_handle(fh).await;
     if self.config.lock_mode != FsLockMode::Remote {
       self.local_locks.unlock_owner(inode, lock_owner);
-    }
-    if !had_writes && self.config.lock_mode != FsLockMode::Remote {
-      // Read-only handles without remote locks do not need to stall `close(2)`
-      // on a WAN round trip; release the executor FD asynchronously.
+      // All buffered writes have already been drained by `write_behind.release`
+      // above, and there are no remote POSIX locks to release synchronously;
+      // close the executor FD asynchronously instead of stalling `close(2)`.
       let client = Arc::clone(&self.client);
       tokio::spawn(async move {
+        // Best-effort remote FD close; session teardown cleans up any remainder.
         let _ = client.release(inode, fh, lock_owner).await;
       });
       return wb_res.map_err(Errno::from);
@@ -1532,10 +1553,23 @@ impl Filesystem for NeedyFs {
         data: Bytes::from(data),
       });
     }
+    self.sync_epoch().await;
+    let now = Instant::now();
+    if let Some((expires, data)) = needy_common::sync::lock(&self.readlink_cache).get(&inode).cloned()
+      && now < expires
+    {
+      return Ok(ReplyData { data });
+    }
     let target = self.client.readlink(inode).await.map_err(Errno::from)?;
-    Ok(ReplyData {
-      data: Bytes::from(target.into_bytes()),
-    })
+    let data = Bytes::from(target.into_bytes());
+    {
+      let mut cache = needy_common::sync::lock(&self.readlink_cache);
+      if cache.len() >= READLINK_CACHE_MAX_ENTRIES && !cache.contains_key(&inode) {
+        cache.clear();
+      }
+      cache.insert(inode, (now + self.config.entry_ttl, data.clone()));
+    }
+    Ok(ReplyData { data })
   }
 
   async fn link(&self, _req: Request, inode: Inode, new_parent: Inode, new_name: &OsStr) -> FuseResult<ReplyEntry> {
@@ -1552,8 +1586,15 @@ impl Filesystem for NeedyFs {
   }
 
   async fn statfs(&self, _req: Request, inode: Inode) -> FuseResult<ReplyStatFs> {
+    self.sync_epoch().await;
+    let now = Instant::now();
+    if let Some((expires, cached)) = *needy_common::sync::lock(&self.statfs_cache)
+      && now < expires
+    {
+      return Ok(cached);
+    }
     let st = self.client.statfs(inode).await.map_err(Errno::from)?;
-    Ok(ReplyStatFs {
+    let reply = ReplyStatFs {
       blocks: st.blocks,
       bfree: st.bfree,
       bavail: st.bavail,
@@ -1562,7 +1603,9 @@ impl Filesystem for NeedyFs {
       bsize: st.bsize,
       namelen: st.namelen,
       frsize: st.frsize,
-    })
+    };
+    *needy_common::sync::lock(&self.statfs_cache) = Some((now + self.config.attr_ttl, reply));
+    Ok(reply)
   }
 
   async fn getlk(

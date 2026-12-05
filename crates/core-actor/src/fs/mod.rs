@@ -120,14 +120,22 @@ pub struct MountConfig {
 }
 
 impl MountConfig {
-  /// Default kernel attribute cache TTL.
+  /// Default kernel attribute cache TTL for writable mounts.
   pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(15);
-  /// Default kernel directory entry cache TTL.
+  /// Default kernel directory entry cache TTL for writable mounts.
   pub const DEFAULT_ENTRY_TTL: Duration = Duration::from_secs(15);
+  /// Default kernel attribute and entry cache TTL for read-only mounts
+  /// (e.g. `/Applications`, `/opt/homebrew`), which change rarely.
+  pub const DEFAULT_READONLY_TTL: Duration = Duration::from_secs(300);
 
-  /// Creates a `MountConfig` with default 15-second attribute/entry TTLs and
-  /// local kernel VFS locking.
+  /// Creates a `MountConfig` with default attribute/entry TTLs (15s writable,
+  /// 300s read-only) and local kernel VFS locking.
   pub fn new(target: impl Into<String>, executor: impl Into<String>, source: impl Into<String>, writable: bool, uid: u32, gid: u32) -> Self {
+    let (attr_ttl, entry_ttl) = if writable {
+      (Self::DEFAULT_ATTR_TTL, Self::DEFAULT_ENTRY_TTL)
+    } else {
+      (Self::DEFAULT_READONLY_TTL, Self::DEFAULT_READONLY_TTL)
+    };
     Self {
       target: target.into(),
       executor: executor.into(),
@@ -136,8 +144,8 @@ impl MountConfig {
       lock_mode: FsLockMode::Local,
       uid,
       gid,
-      attr_ttl: Self::DEFAULT_ATTR_TTL,
-      entry_ttl: Self::DEFAULT_ENTRY_TTL,
+      attr_ttl,
+      entry_ttl,
       case_insensitive: false,
       lazy: false,
       hybrid_tmp: false,
