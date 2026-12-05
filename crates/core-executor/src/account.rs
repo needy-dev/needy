@@ -10,12 +10,46 @@
 //! `getent passwd` and the `HOME` the engine sets from passwd then name the
 //! profile's user, which owns the workspace on both sides.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use needy_common::account::{Account, FILES};
 
 use crate::engine::{Engine, Error, models::ContainerCreateBody};
+
+/// Maximum number of immutable image IDs whose raw `/etc/{passwd,group,shadow}`
+/// files are retained in memory.
+const ACCOUNT_CACHE_MAX_ENTRIES: usize = 64;
+
+type CachedAccountFiles = Vec<Option<String>>;
+
+fn account_cache() -> &'static Mutex<HashMap<String, CachedAccountFiles>> {
+  static CACHE: OnceLock<Mutex<HashMap<String, CachedAccountFiles>>> = OnceLock::new();
+  CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(image_id: &str) -> Option<CachedAccountFiles> {
+  if image_id.is_empty() {
+    return None;
+  }
+  needy_common::sync::lock(account_cache()).get(image_id).cloned()
+}
+
+fn cache_insert(image_id: String, files: CachedAccountFiles) {
+  if image_id.is_empty() {
+    return;
+  }
+  let mut cache = needy_common::sync::lock(account_cache());
+  if cache.len() >= ACCOUNT_CACHE_MAX_ENTRIES && !cache.contains_key(&image_id) {
+    // Simple bounded eviction: drop one entry when over cap.
+    if let Some(oldest) = cache.keys().next().cloned() {
+      cache.remove(&oldest);
+    }
+  }
+  cache.insert(image_id, files);
+}
 
 /// Writes the account files of `image`, rewritten for `user`, into `dir`
 /// and returns their binds (`SOURCE:/etc/NAME:ro`). `scratch` names the
@@ -41,28 +75,42 @@ async fn binds_with_pull(
   user: &Account<'_>,
   pull_if_missing: bool,
 ) -> Result<Vec<String>, Error> {
-  let body = ContainerCreateBody {
-    image: Some(image.to_string()),
-    // Never started; a command only satisfies an image without one.
-    entrypoint: Some(vec!["/bin/true".into()]),
-    cmd: Some(Vec::new()),
-    ..Default::default()
-  };
-  // One left by an earlier daemon would block the name.
-  engine.remove(scratch).await?;
-  match engine.create(scratch, body.clone()).await {
-    Err(e) if pull_if_missing && e.is_not_found() => {
-      engine.pull(image).await?;
-      engine.create(scratch, body).await?;
+  // Fast path: `/etc/{passwd,group,shadow}` depend only on the immutable OCI
+  // image ID. Reuse cached copies to avoid creating and deleting a scratch
+  // container (6 Docker API calls) on every run.
+  let mut image_id = engine.inspect_image(image).await.ok().flatten().map(|info| info.id).unwrap_or_default();
+
+  let raw_files = if let Some(cached) = cache_get(&image_id) {
+    cached
+  } else {
+    let body = ContainerCreateBody {
+      image: Some(image.to_string()),
+      // Never started; a command only satisfies an image without one.
+      entrypoint: Some(vec!["/bin/true".into()]),
+      cmd: Some(Vec::new()),
+      ..Default::default()
+    };
+    // One left by an earlier daemon would block the name.
+    engine.remove(scratch).await?;
+    match engine.create(scratch, body.clone()).await {
+      Err(e) if pull_if_missing && e.is_not_found() => {
+        engine.pull(image).await?;
+        image_id = engine.inspect_image(image).await.ok().flatten().map(|info| info.id).unwrap_or_default();
+        engine.create(scratch, body).await?;
+      }
+      created => created?,
     }
-    created => created?,
-  }
-  let read = read_files(engine, scratch).await;
-  if let Err(e) = engine.remove(scratch).await {
-    tracing::warn!("cannot remove {scratch}: {e}");
-  }
+    let read = read_files(engine, scratch).await;
+    if let Err(e) = engine.remove(scratch).await {
+      tracing::warn!("cannot remove {scratch}: {e}");
+    }
+    let files = read?;
+    cache_insert(image_id, files.clone());
+    files
+  };
+
   let mut binds = Vec::new();
-  for ((name, rewrite), text) in FILES.iter().zip(read?) {
+  for ((name, rewrite), text) in FILES.iter().zip(raw_files) {
     let Some(text) = text else {
       continue;
     };

@@ -520,6 +520,7 @@ impl Runner {
       grace: self.grace,
       orphaned: Mutex::default(),
       activity_hook: self.activity_hook.clone(),
+      active_client: None,
       #[cfg(unix)]
       actor: self.actor.clone(),
     };
@@ -567,6 +568,10 @@ struct Dialer {
   /// processes of runs that the grace period would end.
   orphaned: Mutex<Option<CancellationToken>>,
   activity_hook: Option<Arc<ActivityHook>>,
+  /// Shared active HTTP/2 channel published while [`Self::session`] is connected
+  /// so sibling loops (such as client execution holder heartbeats) reuse the
+  /// same transport instead of spawning a second connector process.
+  active_client: Option<tokio::sync::watch::Sender<Option<Client>>>,
   #[cfg(unix)]
   actor: Option<ActorConfig>,
 }
@@ -665,6 +670,20 @@ impl Dialer {
         Client::connect_kept_alive(&self.control).await.with_context(|| format!("cannot reach the control plane at {}", self.control))?
       }
     };
+    struct ActiveClientGuard<'a>(Option<&'a tokio::sync::watch::Sender<Option<Client>>>);
+    impl Drop for ActiveClientGuard<'_> {
+      fn drop(&mut self) {
+        if let Some(tx) = self.0 {
+          // Receiver may already be dropped on shutdown.
+          let _ = tx.send(None);
+        }
+      }
+    }
+    if let Some(tx) = &self.active_client {
+      // Receiver may already be dropped on shutdown.
+      let _ = tx.send(Some(client.clone()));
+    }
+    let _active_guard = ActiveClientGuard(self.active_client.as_ref());
     let (results, rx) = mpsc::channel(RESULTS);
     // The first message says what the runner still runs for runs.
     let report = ControlRequest {
@@ -1191,19 +1210,34 @@ pub async fn serve_client_execution(config: ClientExecutionConfig) -> Result<()>
     grace: DISCONNECT_GRACE,
     orphaned: Mutex::default(),
     activity_hook: None,
+    active_client: None,
     #[cfg(unix)]
     actor: None,
   };
+  let (client_tx, mut client_rx) = tokio::sync::watch::channel::<Option<Client>>(None);
+  let mut dialer = dialer;
+  dialer.active_client = Some(client_tx);
   let tasks = dialer.tasks.clone();
   let heartbeats = async {
     loop {
-      let beat = async {
-        let client = match &config.command {
-          Some(command) => Client::connect_command(command.clone()).await?,
-          None => Client::connect(config.control.as_deref().context("holder has no control transport")?).await?,
+      // Wait until the primary dialer has an established HTTP/2 channel rather
+      // than spawning a duplicate connector command (e.g. a second cloudflared)
+      // just for heartbeats.
+      let base_client = loop {
+        if let Some(c) = client_rx.borrow().clone() {
+          break c;
         }
-        .with_headers(&config.headers)?
-        .with_token(&config.capability)?;
+        tokio::select! {
+          () = stop.cancelled() => return Ok::<_, anyhow::Error>(()),
+          changed = client_rx.changed() => {
+            if changed.is_err() {
+              return Ok(());
+            }
+          }
+        }
+      };
+      let beat = async {
+        let client = base_client.with_headers(&config.headers)?.with_token(&config.capability)?;
         client
           .runners()
           .heartbeat(HeartbeatRequest {
