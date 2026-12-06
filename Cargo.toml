@@ -3,6 +3,7 @@ members = [
     "crates/api-client",
     "crates/api-proto",
     "crates/api-server",
+    "crates/chaos",
     "crates/cli",
     "crates/common",
     "crates/config",
@@ -87,6 +88,7 @@ vte = "0.15"
 procfs-core = { version = "0.18", default-features = false }
 prost = "0.14"
 prost-types = "0.14"
+proptest = "1"
 rand = "0.9"
 # Test certificates only (`oci-registry`'s test registry), on `ring`.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
@@ -141,6 +143,7 @@ oci-registry = { path = "crates/oci-registry", version = "0.0.38" }
 needy-api-client = { path = "crates/api-client", version = "0.0.38" }
 needy-api-proto = { path = "crates/api-proto", version = "0.0.38" }
 needy-api-server = { path = "crates/api-server", version = "0.0.38" }
+needy-chaos = { path = "crates/chaos", version = "0.0.38" }
 needy-common = { path = "crates/common", version = "0.0.38" }
 needy-config = { path = "crates/config", version = "0.0.38" }
 needy-core = { path = "crates/core", version = "0.0.38" }

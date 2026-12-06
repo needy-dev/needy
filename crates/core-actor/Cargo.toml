@@ -29,6 +29,7 @@ hyper-util.workspace = true
 needy-api-proto.workspace = true
 needy-common.workspace = true
 needy-config.workspace = true
+needy-chaos.workspace = true
 needy-core.workspace = true
 # The Docker-compatible engine client the `linux-container` driver shares with
 # the executor's (`engine`); the dependency points this way only.
@@ -91,5 +92,6 @@ oci-registry = { workspace = true, features = ["test-support"] }
 needy-common = { workspace = true, features = ["testing"] }
 needy-core-executor = { workspace = true, features = ["test-support"] }
 needy-trace = { workspace = true, features = ["memory", "timing"] }
+proptest.workspace = true
 serde_yaml.workspace = true
 tonic.workspace = true

@@ -326,58 +326,80 @@ impl Pool {
   /// Restores one invocation's hold while retaining key sharing and reference
   /// counts. A missing service fails recovery instead of starting replacement work.
   pub(crate) async fn restore(&self, saved: Saved, config: &profile::Executor) -> Result<Arc<Instance>> {
-    let cell = lock(&self.instances).entry(saved.key.clone()).or_default().clone();
-    let instance = cell
-      .get_or_try_init(|| async {
-        let (mut handle, driver): (driver::Instance, Option<Arc<dyn Driver>>) = match saved.driver.as_str() {
-          "native" => (self.native.machine(), Some(self.native.clone())),
-          "runner" => {
-            (runner_handle(&saved.id, &self.links, saved.sftp.clone(), saved.workspace.clone(), config.unavailable_timeout.into()), None)
+    loop {
+      let cell = lock(&self.instances).entry(saved.key.clone()).or_default().clone();
+      let restored = cell
+        .get_or_try_init(|| async {
+          let (mut handle, driver): (driver::Instance, Option<Arc<dyn Driver>>) = match saved.driver.as_str() {
+            "native" => (self.native.machine(), Some(self.native.clone())),
+            "runner" => {
+              (runner_handle(&saved.id, &self.links, saved.sftp.clone(), saved.workspace.clone(), config.unavailable_timeout.into()), None)
+            }
+            "linux-container" => {
+              let driver = self.container.as_ref().context("the original container executor's engine is unavailable")?;
+              (driver.reconnect(&saved.id, saved.sftp.clone(), saved.workspace.clone()).await?, Some(driver.clone()))
+            }
+            // TODO(endpoint-restore): an endpoint's processes end with the
+            // session, so a restarted daemon has nothing to restore; reconnect
+            // once `exec.hold` lets it attach to them again.
+            ENDPOINT => bail!("executor {} was served by an endpoint; its processes ended with the daemon", saved.name),
+            _ => bail!("executor {} has an unknown saved driver", saved.name),
+          };
+          if handle.id != saved.id {
+            bail!("executor {} changed identity", saved.name);
           }
-          "linux-container" => {
-            let driver = self.container.as_ref().context("the original container executor's engine is unavailable")?;
-            (driver.reconnect(&saved.id, saved.sftp.clone(), saved.workspace.clone()).await?, Some(driver.clone()))
+          handle.workspace = saved.workspace.clone();
+          handle.sftp = saved.sftp.clone();
+          Ok::<_, anyhow::Error>(Arc::new(Instance {
+            name: saved.name.clone(),
+            key: saved.key.clone(),
+            handle,
+            driver,
+            path_map: saved.path_map.clone(),
+            home: saved.home.clone(),
+            max_procs: saved.max_procs,
+            on_full: saved.on_full,
+            refs: AtomicUsize::new(0),
+          }))
+        })
+        .await;
+      let mut instances = lock(&self.instances);
+      let current = instances.get(&saved.key).is_some_and(|c| Arc::ptr_eq(c, &cell));
+      match restored {
+        Ok(instance) if current => {
+          if instance.handle.id != saved.id || instance.handle.driver != saved.driver {
+            bail!("executor pool key names a different surviving instance");
           }
-          // TODO(endpoint-restore): an endpoint's processes end with the
-          // session, so a restarted daemon has nothing to restore; reconnect
-          // once `exec.hold` lets it attach to them again.
-          ENDPOINT => bail!("executor {} was served by an endpoint; its processes ended with the daemon", saved.name),
-          _ => bail!("executor {} has an unknown saved driver", saved.name),
-        };
-        if handle.id != saved.id {
-          bail!("executor {} changed identity", saved.name);
+          if instance.max_procs != saved.max_procs || instance.on_full != saved.on_full {
+            bail!("executor pool key has inconsistent saved capacity policy");
+          }
+          instance.refs.fetch_add(1, Ordering::SeqCst);
+          return Ok(instance.clone());
         }
-        handle.workspace = saved.workspace.clone();
-        handle.sftp = saved.sftp.clone();
-        Ok::<_, anyhow::Error>(Arc::new(Instance {
-          name: saved.name.clone(),
-          key: saved.key.clone(),
-          handle,
-          driver,
-          path_map: saved.path_map.clone(),
-          home: saved.home.clone(),
-          max_procs: saved.max_procs,
-          on_full: saved.on_full,
-          refs: AtomicUsize::new(0),
-        }))
-      })
-      .await?;
-    if instance.handle.id != saved.id || instance.handle.driver != saved.driver {
-      bail!("executor pool key names a different surviving instance");
+        // Released between `get_or_try_init` and taking the lock; retry so we
+        // never hand out an already-destroyed instance.
+        Ok(_) => continue,
+        Err(e) => {
+          if current && !cell.initialized() {
+            instances.remove(&saved.key);
+          }
+          return Err(e);
+        }
+      }
     }
-    if instance.max_procs != saved.max_procs || instance.on_full != saved.on_full {
-      bail!("executor pool key has inconsistent saved capacity policy");
-    }
-    instance.refs.fetch_add(1, Ordering::SeqCst);
-    Ok(instance.clone())
   }
 
   /// Gives back one hold on `instance`; the last one destroys it.
   pub async fn release(&self, instance: &Arc<Instance>) {
     {
       let mut instances = lock(&self.instances);
-      if instance.refs.fetch_sub(1, Ordering::SeqCst) > 1 {
-        return;
+      let prev = instance.refs.try_update(Ordering::SeqCst, Ordering::SeqCst, |r| r.checked_sub(1));
+      match prev {
+        // Still held by other runs, or already at 0 (defensive guard against
+        // double-release underflow and double-destroy).
+        Ok(n) if n > 1 => return,
+        Err(_) => return,
+        Ok(_) => {}
       }
       instances.retain(|_, cell| !cell.get().is_some_and(|v| Arc::ptr_eq(v, instance)));
     }

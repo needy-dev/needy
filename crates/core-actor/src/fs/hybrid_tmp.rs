@@ -704,6 +704,18 @@ impl HybridTmpOverlay {
       let src_path = state.nodes.get(&src_ino).and_then(|n| n.path.clone()).ok_or(errno::EIO)?;
       fs::rename(&src_path, &dst_path).map_err(|e| io_errno(&e))?;
       state.rewrite_subtree_paths(src_ino, dst_path);
+    } else if let Some(old_dst_ino) = state.children.get(&new_parent).and_then(|m| m.get(new_name).copied())
+      && old_dst_ino != src_ino
+      && let Some(old_dst) = state.nodes.get(&old_dst_ino)
+    {
+      // A virtual non-directory (socket/FIFO) cannot overwrite a directory,
+      // and overwriting a backed file must remove its backing file on disk.
+      if old_dst.kind == LocalKind::Directory {
+        return Err(errno::EISDIR);
+      }
+      if let Some(old_path) = &old_dst.path {
+        fs::remove_file(old_path).map_err(|e| io_errno(&e))?;
+      }
     }
 
     // Remove any replaced local destination node.

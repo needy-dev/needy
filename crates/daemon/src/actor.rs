@@ -302,7 +302,7 @@ fn schedule_sensor_faults(
       continue;
     }
     let at = fault.at.map(Duration::from).unwrap_or_default().saturating_sub(elapsed);
-    let temp_mc = needy_core::chaos::sensor_temp_mc(&fault);
+    let temp_mc = needy_chaos::sensor_temp_mc(&fault);
     let (task_run, driver, actor) = (run.clone(), driver.clone(), actor.clone());
     run.tasks.spawn(async move {
       let run = task_run;
@@ -573,7 +573,7 @@ fn run_gateway(daemon: &Daemon, run: &Arc<Run>, cancel: CancellationToken) -> Ar
 pub(crate) fn gateway(
   network: &needy_config::profile::ActorNetwork,
   trace: needy_trace::Dispatch,
-  injector: Arc<needy_core::chaos::Injector>,
+  injector: Arc<needy_chaos::Injector>,
   blocked_cidrs: Vec<gateway::IpCidr>,
   upstream: gateway::Upstream,
   cancel: CancellationToken,

@@ -35,4 +35,5 @@ tracing.workspace = true
 # NOTICE: the crate's own tests need every sink; a dev-dependency on itself
 # turns the features on for `cargo test` only.
 needy-trace = { path = ".", features = ["sqlite", "jsonl", "memory", "timing"] }
+proptest.workspace = true
 tempfile.workspace = true

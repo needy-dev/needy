@@ -68,11 +68,11 @@ fn merge_map(mut parent: Mapping, child: Mapping, rules: &Rules, path: &mut Vec<
 }
 
 /// The parent's entries, each replaced by the child's entry of the same key,
-/// then the child's other entries in their order.
+/// then the child's other entries in their order (deduplicating duplicate keys
+/// within `child` as well so later entries win).
 fn append_keyed(mut parent: Vec<Value>, child: Vec<Value>, key: fn(&Value) -> Option<String>) -> Vec<Value> {
-  let inherited = parent.len();
   for entry in child {
-    let same = key(&entry).and_then(|k| parent[..inherited].iter().position(|old| key(old).as_deref() == Some(k.as_str())));
+    let same = key(&entry).and_then(|k| parent.iter().position(|old| key(old).as_deref() == Some(k.as_str())));
     match same {
       Some(index) => parent[index] = entry,
       None => parent.push(entry),

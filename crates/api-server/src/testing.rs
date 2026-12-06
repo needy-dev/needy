@@ -217,7 +217,7 @@ impl Runs for Fake {
         name: "curl-down".into(),
         domain: "exec".into(),
         fault_yaml: "exec: curl **\nexit: 7\n".into(),
-        source: needy_core::chaos::FaultSource::Added,
+        source: needy_chaos::FaultSource::Added,
         matched: 2,
         fired: 1,
       }],

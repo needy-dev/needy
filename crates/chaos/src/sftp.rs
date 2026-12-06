@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{Injector, Subject};
-use crate::intercept::file::{Filtered, Later, Outbound, StreamFilter};
-use crate::types::Fired;
 use needy_common::sftp::{SSH_FXP_OPEN, read_u32, status_reply, take_packets};
+use needy_core::intercept::file::{Filtered, Later, Outbound, StreamFilter};
+use needy_core::types::Fired;
 
 /// SFTP status code for an errno. sshfs maps unknown codes to EIO.
 // Source: https://github.com/libfuse/sshfs/blob/sshfs-3.7.6/sshfs.c#L1766-L1779
@@ -171,6 +171,12 @@ impl StreamFilter for FileFaults {
   fn outbound(&self, bytes: &[u8]) -> Outbound {
     self.tap.server_bytes(bytes)
   }
+}
+
+/// The `file.open` chain of the SFTP stream of a workspace mount of the
+/// executor's `root` at `target` in the actor: chaos's file faults.
+pub fn file_chain(injector: &Arc<Injector>, root: &str, target: &str) -> Arc<dyn StreamFilter> {
+  Arc::new(FileFaults::new(root, target, injector.clone()))
 }
 
 #[cfg(test)]

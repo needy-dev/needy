@@ -202,6 +202,9 @@ pub fn route_names_for<'a>(profile: &Profile, exec_faults: impl IntoIterator<Ite
     names.extend(Pattern::compile(pattern).command_names()?);
   }
   if !names.is_empty() {
+    for resolver in &profile.resolvers {
+      names.extend(Pattern::compile(&resolver.matcher).command_names()?);
+    }
     names.extend(shell::SHELLS.iter().map(|s| s.to_string()));
   }
   names.sort();

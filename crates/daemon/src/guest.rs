@@ -111,7 +111,7 @@ impl Guest for Daemon {
       .into_iter()
       .map(|(name, f)| GuestFault {
         at_ms: f.at.map(|d| d.as_millis() as i64).unwrap_or(0),
-        temp_mc: needy_core::chaos::sensor_temp_mc(&f),
+        temp_mc: needy_chaos::sensor_temp_mc(&f),
         name,
       })
       .collect();

@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use needy_config::profile::ActorNetwork;
 
-use crate::chaos::Injector;
-use crate::intercept::net::{Chain, NetContext, NetOutcome};
+use crate::intercept::net::{Chain, NetContext, NetDecide, NetDecision, NetOutcome};
 use crate::types::Network;
 
 use super::*;
@@ -51,13 +50,18 @@ fn a_host_matching_a_pattern_or_a_service_s_host_is_allowed() {
 }
 
 #[test]
-fn chaos_follows_the_allowlist() {
-  let chaos = serde_yaml::from_str("faults: { busy: { net: { request: model.needy }, status: 503 } }").unwrap();
-  let chain = Chain::new(&policy(), Some(Arc::new(Injector::new(&chaos))));
+fn extra_interceptor_follows_the_allowlist() {
+  struct DenyModel;
+  impl NetDecide for DenyModel {
+    fn decide(&self, ctx: &NetContext, mut decision: NetDecision) -> NetDecision {
+      if decision.outcome == NetOutcome::Allow && ctx.host == "model.needy" {
+        decision.outcome = NetOutcome::Fault("busy".into());
+      }
+      decision
+    }
+  }
+  let chain = Chain::new(&policy(), Some(Arc::new(DenyModel)));
 
-  let decision = chain.decide(&request("model.needy"));
-
-  assert_eq!(decision.outcome, NetOutcome::Fault("busy".into()));
-  assert_eq!(decision.fault().and_then(|f| f.effect.status), Some(503));
+  assert_eq!(chain.decide(&request("model.needy")).outcome, NetOutcome::Fault("busy".into()));
   assert_eq!(chain.decide(&request("example.org")).outcome, NetOutcome::Deny);
 }

@@ -621,7 +621,7 @@ fn serve_gateway(
     .iter()
     .map(|cidr| cidr.parse::<IpCidr>().map_err(|e| anyhow::anyhow!("the control plane named an invalid blocked CIDR {cidr:?}: {e}")))
     .collect::<Result<Vec<_>>>()?;
-  let injector = Arc::new(needy_core::chaos::Injector::since_ms(&profile.chaos, attached.created_ms));
+  let injector = Arc::new(needy_chaos::Injector::since_ms(&profile.chaos, attached.created_ms));
   let (events, forwarded) = mpsc::channel(GATEWAY_EVENTS_QUEUE);
   let trace = needy_trace::Dispatch::new(
     attached.run_id.clone(),

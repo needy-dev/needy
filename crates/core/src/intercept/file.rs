@@ -7,12 +7,8 @@
 
 pub mod jail;
 
-use std::sync::Arc;
-use std::time::Duration;
-
-use crate::chaos::Injector;
-use crate::chaos::sftp::FileFaults;
 use crate::types::Fired;
+use std::time::Duration;
 
 /// A `file.open` interceptor: a filter on one exec stream's bytes, in both
 /// directions. It may pass bytes on, hold them until a whole message has
@@ -51,15 +47,4 @@ pub struct Outbound {
   pub now: Vec<u8>,
   /// Bytes for the caller after a fault's delay.
   pub later: Vec<Later>,
-}
-
-/// The `file.open` chain of the SFTP stream of a workspace mount of the
-/// executor's `root` at `target` in the actor: chaos's file faults.
-// NOTICE: installed whether or not the run has file faults now, because
-// `needy chaos add` may add one while the mount is open; framing a stream
-// that no fault matches only buffers partial packets. One filter is the
-// whole chain today; a second `file.open` interceptor would make this a
-// filter that runs several in order.
-pub fn chain(injector: &Arc<Injector>, root: &str, target: &str) -> Arc<dyn StreamFilter> {
-  Arc::new(FileFaults::new(root, target, injector.clone()))
 }
