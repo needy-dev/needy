@@ -399,9 +399,14 @@ fn file_mount(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()>
   let writable = env.file("inputs/settings.json", "initial\n", 0o644)?;
   let readonly = env.file("inputs/readonly.json", "readonly\n", 0o644)?;
   env.file("inputs/private.json", "private\n", 0o644)?;
+  // ROOT CAUSE: fuse3 rejected populated directory targets before mounting.
+  // The executor overlay must receive writes while its sync underlay stays intact.
+  let directory = env.mkdir("inputs/preferences", 0o755)?;
+  env.file("inputs/preferences/keep.txt", "directory-source\n", 0o644)?;
   let store = env.mkdir("store", 0o755)?;
   env.file("store/settings.json", "underlying\n", 0o644)?;
   env.file("store/history.json", "history\n", 0o644)?;
+  env.file("store/preferences/keep.txt", "directory-underlying\n", 0o644)?;
   let (block, _) = executor(env, Executor::Native)?;
   let update = py(&format!(
     "import os; p={:?}; print(\"E2E executor-read=\" + open(p).read().strip()); open(p + \".tmp\",\"w\").write(\"from-executor\\n\"); os.replace(p + \".tmp\",p)",
@@ -424,6 +429,8 @@ echo "E2E sibling=$(cat history.json)"
 if test -e private.json; then echo "E2E isolated=no"; else echo "E2E isolated=yes"; fi
 echo new-history > new.json
 echo "E2E sibling-write=$(cat new.json)"
+echo "E2E directory-read=$(cat preferences/keep.txt)"
+echo directory-write > preferences/written.txt
 exit 0
 "#
   );
@@ -435,6 +442,7 @@ exit 0
     "files": {
       "settings": { "mode": "mount", "from": format!("executor:{X}:{}", writable.display()), "to": "actor:~/.config/e2e/settings.json", "writable": true },
       "readonly": { "mode": "mount", "from": format!("executor:{X}:{}", readonly.display()), "to": "actor:~/.config/e2e/readonly.json" },
+      "preferences": { "mode": "mount", "from": format!("executor:{X}:{}", directory.display()), "to": "actor:~/.config/e2e/preferences", "writable": true },
       "state": { "mode": "sync", "from": format!("host:{}", store.display()), "to": "actor:~/.config/e2e", "filter": ["- /readonly.json"] }
     }
   });
@@ -452,6 +460,7 @@ exit 0
     ("sibling", "history"),
     ("isolated", "yes"),
     ("sibling-write", "new-history"),
+    ("directory-read", "directory-source"),
   ] {
     checks.value(&console, key, value);
   }
@@ -460,6 +469,17 @@ exit 0
   checks.eq("underlying sync file unchanged", "underlying\n".to_string(), std::fs::read_to_string(store.join("settings.json"))?);
   checks.eq("sibling sync still works", "new-history\n".to_string(), std::fs::read_to_string(store.join("new.json"))?);
   checks.check("filtered mount placeholder stays out of sync store", !store.join("readonly.json").exists(), "readonly.json excluded");
+  checks.eq(
+    "directory overlay writes reach the executor",
+    Some("directory-write\n".to_string()),
+    std::fs::read_to_string(directory.join("written.txt")).ok(),
+  );
+  checks.eq(
+    "populated directory underlay remains unchanged",
+    "directory-underlying\n".to_string(),
+    std::fs::read_to_string(store.join("preferences/keep.txt"))?,
+  );
+  checks.check("directory overlay writes stay out of the sync store", !store.join("preferences/written.txt").exists(), "overlay write");
   Ok(())
 }
 
