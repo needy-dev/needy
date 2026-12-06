@@ -26,13 +26,13 @@ use needy_api_server::control::{
   ControlError, FaultAdded, GuestSession, Logs, NewRun, ProfileCheck, ProfileToCheck, Route, RunEvents, RunFaults, RunInfo, Runs, StopMode,
   StoredEvent,
 };
+use needy_chaos::Injector;
 use needy_common::process::Exit;
 use needy_common::sync::lock;
 use needy_common::time::now_ms;
 use needy_config::Source;
 use needy_config::profile::{FaultDomain, Profile, TraceSink};
 use needy_config::validate::{self, Severity};
-use needy_core::chaos::Injector;
 use needy_core::event::{self, ActorStop, Event, ExecutorRef, RunCreate, RunFail, RunStop};
 use needy_core::intercept::exec::ExecContext;
 use needy_core::recipe::{CompiledRecipe, PerRun};

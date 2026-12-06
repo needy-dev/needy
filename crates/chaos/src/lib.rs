@@ -17,10 +17,10 @@ use needy_common::seed::mix;
 use needy_config::profile::{Chaos, Fault, FaultDomain};
 use serde::{Deserialize, Serialize};
 
-use crate::intercept::exec::{Decision, ExecContext, ExecDecide};
-use crate::intercept::net::{NetContext, NetDecide, NetDecision, NetOutcome};
-use crate::pattern::Pattern;
-use crate::types::{Effect, Fired, Outcome};
+use needy_core::intercept::exec::{Decision, ExecContext, ExecDecide};
+use needy_core::intercept::net::{NetContext, NetDecide, NetDecision, NetOutcome};
+use needy_core::pattern::Pattern;
+use needy_core::types::{Effect, Fired, Outcome};
 
 /// What a fault is checked against.
 #[derive(Debug, Clone, Copy)]
@@ -287,6 +287,12 @@ impl Injector {
     match (fault.nth, fault.probability) {
       (Some(nth), _) => entry.matched == nth,
       (None, Some(p)) => {
+        if p <= 0.0 {
+          return false;
+        }
+        if p >= 1.0 {
+          return true;
+        }
         let roll = mix(self.seed, mix(name_key(name), entry.matched)) as f64 / u64::MAX as f64;
         roll < p
       }

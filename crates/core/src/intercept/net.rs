@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use crate::chaos::Injector;
 use crate::network::{Allowlist, Policy};
 use crate::types::{Fired, Network};
 
@@ -77,24 +76,24 @@ pub fn decide(chain: &[&dyn NetDecide], ctx: &NetContext, start: NetDecision) ->
 /// chaos.
 pub struct Chain {
   allowlist: Allowlist,
-  injector: Option<Arc<Injector>>,
+  extra: Option<Arc<dyn NetDecide + Send + Sync>>,
 }
 
 impl Chain {
-  /// The chain for a network with `policy`, and the run's faults in
-  /// `injector` when it has any.
-  pub fn new(policy: &Policy, injector: Option<Arc<Injector>>) -> Self {
+  /// The chain for a network with `policy`, and an optional additional
+  /// interceptor `extra` (e.g. `needy_chaos::Injector`).
+  pub fn new(policy: &Policy, extra: Option<Arc<dyn NetDecide + Send + Sync>>) -> Self {
     Self {
       allowlist: Allowlist::new(policy),
-      injector,
+      extra,
     }
   }
 
   /// Decides the request or tunnel `ctx`, from allowed.
   pub fn decide(&self, ctx: &NetContext) -> NetDecision {
     let mut chain: Vec<&dyn NetDecide> = vec![&self.allowlist];
-    if let Some(injector) = &self.injector {
-      chain.push(injector.as_ref());
+    if let Some(extra) = &self.extra {
+      chain.push(extra.as_ref());
     }
     decide(&chain, ctx, NetDecision::allowed())
   }

@@ -1,0 +1,20 @@
+[package]
+name = "needy-chaos"
+description = "Deterministic chaos engineering and fault injection for Needy (exec, net, file, and sensor faults)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+glob-match.workspace = true
+needy-common.workspace = true
+needy-config.workspace = true
+needy-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_yaml.workspace = true

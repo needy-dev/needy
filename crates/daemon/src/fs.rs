@@ -14,7 +14,7 @@ use needy_api_client::proto::v1::{
   FsError, FsForgetItem, FsTaskRequest, SessionRequest, SessionResponse, fs_task_request, session_request, session_response,
 };
 use needy_api_server::control::{Caller, ControlError, FromRunner, Fs, ToRunner};
-use needy_core::chaos::Subject;
+use needy_chaos::Subject;
 use needy_core::event::Event;
 use needy_core_executor::fs::{HostFs, ROOT_INO, errno, linux_flags};
 use tokio::sync::mpsc;

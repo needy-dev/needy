@@ -4,8 +4,8 @@
 //! in the run's event sequence, so a replay applies it there.
 
 use needy_api_server::control::{ControlError, FaultAdded, FaultInfo, RunFaults};
+use needy_chaos::AddError;
 use needy_config::profile::{Fault, FaultDomain, valid_fault_name};
-use needy_core::chaos::AddError;
 use needy_core::event::{ChaosAdd, ChaosRemove, Event};
 use needy_core::types::Principal;
 

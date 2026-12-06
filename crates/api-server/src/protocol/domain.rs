@@ -469,7 +469,7 @@ pub fn profile_to_check(request: v1::CheckProfileRequest) -> ProfileToCheck {
 
 impl From<RunFaults> for v1::ListFaultsResponse {
   fn from(faults: RunFaults) -> Self {
-    use needy_core::chaos::FaultSource;
+    use needy_chaos::FaultSource;
     Self {
       run_id: faults.run,
       faults: faults

@@ -89,14 +89,33 @@ impl Match {
         out.extend(self.rest.iter().cloned());
         continue;
       }
-      let mut text = word.clone();
-      for (name, value) in &self.captures {
-        text = text.replace(&format!("{{{name}}}"), value);
-      }
-      out.push(text);
+      out.push(expand_word(word, &self.captures));
     }
     out
   }
+}
+
+/// Single-pass `{name}` expansion so substituted capture values cannot trigger
+/// further placeholder expansion.
+fn expand_word(word: &str, captures: &BTreeMap<String, String>) -> String {
+  let mut out = String::with_capacity(word.len());
+  let mut rest = word;
+  while let Some(open) = rest.find('{') {
+    out.push_str(&rest[..open]);
+    let after_open = &rest[open + 1..];
+    if let Some(close) = after_open.find('}') {
+      let name = &after_open[..close];
+      if let Some(value) = captures.get(name) {
+        out.push_str(value);
+        rest = &after_open[close + 1..];
+        continue;
+      }
+    }
+    out.push('{');
+    rest = after_open;
+  }
+  out.push_str(rest);
+  out
 }
 
 /// The program name of a command word: its last path component.

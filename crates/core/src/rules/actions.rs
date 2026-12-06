@@ -27,8 +27,12 @@ pub(super) fn combine(profile: &Profile, own: &Actions) -> Actions {
     ..Actions::default()
   };
   for part in parts.iter().copied().chain(std::iter::once(own)) {
-    out.to = out.to.or_else(|| part.to.clone());
-    out.executor = out.executor.or_else(|| part.executor.clone());
+    // Keep `to` and `executor` as one placement decision so a rule's own
+    // `executor` is never shadowed by a preset's `to` (or vice versa).
+    if out.to.is_none() && out.executor.is_none() {
+      out.to = part.to.clone();
+      out.executor = part.executor.clone();
+    }
     out.deny = out.deny.or_else(|| part.deny.clone());
     out.timeout = out.timeout.or(part.timeout);
     out.cwd = out.cwd.or_else(|| part.cwd.clone());

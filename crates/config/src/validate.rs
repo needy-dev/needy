@@ -136,16 +136,18 @@ pub fn profile(profile: &Profile) -> Vec<Finding> {
         Some(_) => {}
       }
     }
-    let actor_home = profile.user.home();
-    let actor_home_trimmed = trim(&actor_home);
+    let actor_home = normalize_actor_path(&profile.user.home(), &profile.user.home());
     for root in &host_fs.roots {
       let trimmed = root.trim();
       if !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")) {
         findings.push(Finding::error(format!("host_fs.roots entry {root:?} must be absolute or start with `~`")));
-      } else if crate::profile::is_protected_actor_root(trimmed) {
-        findings.push(Finding::error(format!("host_fs.roots cannot shadow actor system root {trimmed:?}")));
-      } else if trim(trimmed) == actor_home_trimmed {
-        findings.push(Finding::error(format!("host_fs.roots cannot shadow the actor's own home directory {actor_home_trimmed:?}")));
+      } else {
+        let canonical = normalize_actor_path(trimmed, &actor_home);
+        if crate::profile::is_protected_actor_root(&canonical) {
+          findings.push(Finding::error(format!("host_fs.roots cannot shadow actor system root {trimmed:?}")));
+        } else if canonical == actor_home {
+          findings.push(Finding::error(format!("host_fs.roots cannot shadow the actor's own home directory {actor_home:?}")));
+        }
       }
     }
   }
@@ -195,8 +197,9 @@ pub fn profile(profile: &Profile) -> Vec<Finding> {
 // REVIEW: whether two copy-ins or mounts at one path become errors too is
 // the owner's call.
 fn claimed_twice(profile: &Profile, findings: &mut Vec<Finding>) {
+  let actor_home = normalize_actor_path(&profile.user.home(), &profile.user.home());
   let target = |mapping: &crate::profile::FileMapping| match (&mapping.mode, &mapping.to) {
-    (FileMode::CopyIn | FileMode::Mount | FileMode::Sync, Side::Actor(path)) => Some(trim(path).to_string()),
+    (FileMode::CopyIn | FileMode::Mount | FileMode::Sync, Side::Actor(path)) => Some(normalize_actor_path(path, &actor_home)),
     _ => None,
   };
   for (name, mapping) in &profile.files.mappings {
@@ -211,12 +214,28 @@ fn claimed_twice(profile: &Profile, findings: &mut Vec<Finding>) {
   }
 }
 
-/// `path` without trailing slashes, except the root.
-fn trim(path: &str) -> &str {
-  match path.trim_end_matches('/') {
-    "" => path,
-    trimmed => trimmed,
+/// Canonicalizes an actor POSIX path: expands leading `~`/`~/` against
+/// `actor_home`, collapses `//` and `.`, resolves `..`, and strips trailing `/`.
+fn normalize_actor_path(path: &str, actor_home: &str) -> String {
+  let trimmed = path.trim();
+  let expanded = if trimmed == "~" {
+    actor_home.to_string()
+  } else if let Some(rest) = trimmed.strip_prefix("~/") {
+    format!("{actor_home}/{rest}")
+  } else {
+    trimmed.to_string()
+  };
+  let mut parts: Vec<&str> = Vec::new();
+  for part in expanded.split('/') {
+    match part {
+      "" | "." => {}
+      ".." => {
+        parts.pop();
+      }
+      part => parts.push(part),
+    }
   }
+  format!("/{}", parts.join("/"))
 }
 
 /// What is wrong with a service named `name` that forwards to `url`, if

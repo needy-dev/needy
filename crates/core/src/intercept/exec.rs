@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use needy_config::profile::Profile;
 
-use crate::chaos::Injector;
 use crate::rules::Rules;
 use crate::types::{Fired, Outcome, Placement};
 
@@ -90,23 +89,24 @@ pub fn decide(chain: &[&dyn ExecDecide], ctx: &ExecContext, start: Decision) -> 
 // would be recorded for replay and off by default.
 pub struct Chain<'a> {
   rules: Option<Rules<'a>>,
-  injector: &'a Injector,
+  extra: &'a dyn ExecDecide,
   start: Placement,
 }
 
 impl<'a> Chain<'a> {
-  /// The chain for a command of a run with `profile` and `injector`;
-  /// `executor` is the executor the caller placed it on by name, if any.
-  pub fn new(profile: &'a Profile, injector: &'a Injector, executor: Option<&str>) -> Self {
+  /// The chain for a command of a run with `profile` and an additional
+  /// interceptor `extra` (e.g. `needy_chaos::Injector`); `executor` is the
+  /// executor the caller placed it on by name, if any.
+  pub fn new(profile: &'a Profile, extra: &'a dyn ExecDecide, executor: Option<&str>) -> Self {
     match executor {
       None => Self {
         rules: Some(Rules::new(profile)),
-        injector,
+        extra,
         start: Placement::Actor,
       },
       Some(name) => Self {
         rules: None,
-        injector,
+        extra,
         start: Placement::Executor(name.into()),
       },
     }
@@ -118,7 +118,7 @@ impl<'a> Chain<'a> {
     if let Some(rules) = &self.rules {
       chain.push(rules);
     }
-    chain.push(self.injector);
+    chain.push(self.extra);
     decide(&chain, ctx, Decision::unchanged(ctx, self.start.clone()))
   }
 }

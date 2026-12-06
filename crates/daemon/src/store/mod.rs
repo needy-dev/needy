@@ -165,7 +165,7 @@ impl Store {
     // concurrency.
     options.sqlx_logging(false).max_connections(1).min_connections(1);
     let db = Database::connect(options).await?;
-    db.execute_unprepared("PRAGMA journal_mode=WAL").await?;
+    db.execute_unprepared("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;").await?;
     if has_other_schema(&db).await? {
       return Err(Error::Schema(path.to_path_buf()));
     }

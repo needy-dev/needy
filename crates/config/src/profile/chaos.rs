@@ -174,7 +174,7 @@ pub struct Readings {
 /// errnos: these four by their own code, and every other code into `EIO`.
 // Source: https://github.com/libfuse/sshfs/blob/sshfs-3.7.6/sshfs.c#L1766-L1779
 // (`sftp_error_to_errno`: 2 ENOENT, 3 EACCES, 4 EPERM, 8 EOPNOTSUPP, any
-// other EIO); `needy_core::chaos::sftp` holds the inverse table.
+// other EIO); `needy_chaos::sftp` holds the inverse table.
 pub const FILE_ERRNOS: [&str; 5] = ["ENOENT", "EACCES", "EPERM", "EOPNOTSUPP", "EIO"];
 
 /// The signals an exec fault may end a command with: the standard signals

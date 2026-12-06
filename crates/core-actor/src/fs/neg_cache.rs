@@ -105,6 +105,12 @@ impl NegativeCache {
 
     inner.entries.insert(key.clone(), expires_at);
     inner.order.push_back((key, expires_at));
+    // Bound stale queue entries produced by repeated refreshes/invalidations.
+    let inner = &mut *inner;
+    if inner.order.len() > inner.capacity.saturating_mul(2) {
+      let entries = &inner.entries;
+      inner.order.retain(|(k, exp)| entries.get(k) == Some(exp));
+    }
   }
 
   /// Removes a single entry (e.g. on `create`, `mkdir`, `symlink`, `link`, `rename`).

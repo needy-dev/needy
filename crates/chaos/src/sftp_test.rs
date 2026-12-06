@@ -5,7 +5,7 @@ use needy_config::profile::{Chaos, FaultDomain};
 use needy_common::sftp::SSH_FXP_STATUS;
 
 use super::*;
-use crate::chaos::Injector;
+use crate::Injector;
 
 fn chaos(yaml: &str) -> Chaos {
   serde_yaml::from_str(yaml).unwrap()

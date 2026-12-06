@@ -224,3 +224,35 @@ commands:
   assert_eq!(route.argv, ["python3", "/b/x.py"]);
   assert_eq!(route.cwd, "/b");
 }
+
+mod props {
+  use crate::routing::{map_path, normalize_posix};
+  use proptest::prelude::*;
+  use std::collections::BTreeMap;
+
+  proptest! {
+    #[test]
+    fn map_path_handles_trailing_slash_keys_and_component_boundaries(
+      seg in "[a-z]{1,6}",
+      sub in "[a-z]{1,6}",
+    ) {
+      let mut pm = BTreeMap::new();
+      pm.insert(format!("/{seg}/"), "/host/mapped/".to_string());
+      // Exact match without trailing slash must still map.
+      prop_assert_eq!(map_path(&pm, &format!("/{seg}")), "/host/mapped");
+      // Child path maps cleanly.
+      prop_assert_eq!(map_path(&pm, &format!("/{seg}/{sub}")), format!("/host/mapped/{sub}"));
+      // Sibling with shared prefix does NOT map.
+      prop_assert_eq!(map_path(&pm, &format!("/{seg}2/{sub}")), format!("/{seg}2/{sub}"));
+    }
+
+    #[test]
+    fn normalize_posix_eliminates_dotdot_escapes(
+      a in "[a-z]{1,6}",
+      b in "[a-z]{1,6}",
+    ) {
+      let escaped = format!("/host/{a}/../../{b}");
+      prop_assert_eq!(normalize_posix(&escaped), format!("/{b}"));
+    }
+  }
+}

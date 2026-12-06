@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use needy_api_server::control::{ExecFault, Guest, GuestControl, GuestControls, Runs, StopMode, Target};
-use needy_core::chaos::FaultSource;
+use needy_chaos::FaultSource;
 use needy_core::intercept::exec::ExecContext;
 use needy_core::types::Principal;
 
