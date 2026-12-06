@@ -377,9 +377,16 @@ pub(super) async fn launch(ctx: &Context, selection: &Resolved, client: &Client)
     directory: directory.clone(),
     kept: false,
   };
+  let (control, command) = match (&selection.address, &selection.proxy_command) {
+    (None, Some(argv)) => match crate::proxy_command::ensure_address(argv).await {
+      Some(mux_addr) => (Some(mux_addr), None),
+      None => (None, Some(argv.clone())),
+    },
+    (addr, cmd) => (addr.clone(), cmd.clone()),
+  };
   let config = ClientExecutionConfig {
-    control: selection.address.clone(),
-    command: selection.command.clone(),
+    control,
+    command,
     headers: selection.headers().clone(),
     holder: reserved.holder,
     capability: reserved.capability.clone(),

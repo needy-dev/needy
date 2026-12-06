@@ -484,7 +484,7 @@ async fn join(args: JoinArgs, ctx: &Context) -> Result<i32> {
       }
     } else {
       let record = config.contexts.get(name).ok_or_else(|| anyhow::anyhow!("unknown context {name:?}; use `needy config context ls`"))?;
-      match (&record.address, &record.command) {
+      match (&record.address, &record.proxy_command) {
         (Some(address), None) => address.clone(),
         (None, Some(command)) => format!("exec:{}", shell_words::join(command)),
         _ => bail!("the selected context has an invalid transport"),
