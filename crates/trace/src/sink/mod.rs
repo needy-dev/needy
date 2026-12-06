@@ -14,6 +14,15 @@ use crate::{Error, Event};
 pub trait Sink: Send {
   async fn write(&mut self, event: &Event) -> Result<(), Error>;
 
+  /// Writes a batch of events in order. Sinks with transactional storage
+  /// override this to amortize commit overhead across bursts.
+  async fn write_batch(&mut self, events: &[Event]) -> Result<(), Error> {
+    for event in events {
+      self.write(event).await?;
+    }
+    Ok(())
+  }
+
   /// Makes what was written durable or visible to readers.
   async fn flush(&mut self) -> Result<(), Error> {
     Ok(())
