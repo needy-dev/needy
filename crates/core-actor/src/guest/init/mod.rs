@@ -250,15 +250,38 @@ async fn boot(container: bool) -> Result<()> {
       }
     }
   }
-  for copy in &config.copy_in {
-    if let Err(e) = files::copy_in(&client, &copy.name, &copy.path, &home, user.uid, user.gid).await {
-      tracing::warn!("copy-in {}: {e:#}", copy.name);
+  let copy_futs = config.copy_in.iter().map(|copy| {
+    let client = &client;
+    let home = &home;
+    async move {
+      if let Err(e) = files::copy_in(client, &copy.name, &copy.path, home, user.uid, user.gid).await {
+        tracing::warn!("copy-in {}: {e:#}", copy.name);
+      }
     }
-  }
+  });
+  futures_util::future::join_all(copy_futs).await;
   // A workspace no mount or copy-in provides is a fresh directory.
   files::working_directory(&config.cwd, &home, user.uid, user.gid);
   identity::schedule_faults(&client, &config);
-  // Route only after setup so init's own helpers stay local.
+  // Ensure actor-local `TMPDIR` and the shared FUSE exec-epoch marker exist
+  // before hooks or the driving program run.
+  program::prepare_tmpdir();
+  crate::fs::init_exec_epoch();
+
+  // `needy chaos add` and `rm` may change the route list while the program
+  // runs, and `run stop` may ask for a graceful stop.
+  let (stop, stops) = tokio::sync::watch::channel(None);
+
+  // Lifecycle `start` hooks (e.g. devcontainer feature setup scripts) run after
+  // workspace/sync mounts and copy-in, but BEFORE user command routing is
+  // enabled so catch-all rules like `match: "**"` never hijack image hooks.
+  if let Err(e) = program::run_start_hooks(&stops, &config, &home).await {
+    mounts::detach(config.mounts.iter().rev().map(|m| m.target.as_str()));
+    return Err(e);
+  }
+
+  // Route only after setup and start hooks so init's and image features' own
+  // helpers stay local.
   if session.routing {
     let route = super::capture::Route {
       uid: user.uid,
@@ -266,20 +289,7 @@ async fn boot(container: bool) -> Result<()> {
     };
     super::capture::enable(&route, container);
   }
-  // `needy chaos add` and `rm` may change the route list while the program
-  // runs, and `run stop` may ask for a graceful stop.
-  let (stop, stops) = tokio::sync::watch::channel(None);
   tokio::spawn(control::follow(client.clone(), user.uid, config.image_path.clone(), session.routing, container, stop));
-
-  // Ensure actor-local `TMPDIR` exists before hooks or the driving program run.
-  program::prepare_tmpdir();
-
-  // Lifecycle `start` hooks run after workspace/sync mounts, copy-in, and
-  // routing are active, and before the driving program starts.
-  if let Err(e) = program::run_start_hooks(&stops, &config, &home).await {
-    mounts::detach(config.mounts.iter().rev().map(|m| m.target.as_str()));
-    return Err(e);
-  }
 
   let driven = match &config.tty {
     Some(window) => {

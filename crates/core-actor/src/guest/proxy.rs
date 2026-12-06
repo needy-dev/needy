@@ -178,7 +178,12 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
     stdin: true,
     ..Default::default()
   };
-  let exit = match relay::run(stream, options).await {
+  let result = relay::run(stream, options).await;
+  // A routed command may have modified files on the executor (e.g. `git`,
+  // formatters, build tools); bump the shared marker so writable FUSE3 mounts
+  // invalidate their read-through caches immediately.
+  crate::fs::bump_exec_epoch();
+  let exit = match result {
     Ok(relay::Ended::Exited(exit)) => exit,
     Ok(relay::Ended::Detached { .. }) => {
       target_message(&target, "the routed command detached without a detach request; the command outcome is unknown");

@@ -154,6 +154,46 @@ impl MountConfig {
   }
 }
 
+/// Shared tmpfs marker bumped by guest `proxy` whenever a routed command
+/// finishes on an executor, so writable FUSE3 mounts immediately invalidate
+/// their read-through caches without waiting for `attr_ttl`.
+#[cfg(target_os = "linux")]
+pub const EXEC_EPOCH_PATH: &str = "/run/needy/fs-epoch";
+
+/// Creates [`EXEC_EPOCH_PATH`] as world-writable (`0o666`) so non-root guest
+/// proxy invocations can bump it after a routed command finishes.
+#[cfg(target_os = "linux")]
+pub fn init_exec_epoch() {
+  use std::os::unix::fs::PermissionsExt;
+  let path = std::path::Path::new(EXEC_EPOCH_PATH);
+  if let Some(parent) = path.parent() {
+    let _ = std::fs::create_dir_all(parent);
+  }
+  if std::fs::write(path, b"0").is_ok() {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+  }
+}
+
+/// Bumps [`EXEC_EPOCH_PATH`] (appending 1 byte so `len()` strictly increases
+/// even within the same coarse filesystem timestamp tick) after a routed
+/// command finishes on an executor. Best-effort: never fails the command.
+#[cfg(target_os = "linux")]
+pub fn bump_exec_epoch() {
+  let _ =
+    std::fs::OpenOptions::new().append(true).create(true).open(EXEC_EPOCH_PATH).and_then(|mut f| std::io::Write::write_all(&mut f, b"1"));
+}
+
+/// Returns a stamp derived from [`EXEC_EPOCH_PATH`]'s length and `mtime`,
+/// or `0` if the marker does not exist.
+#[cfg(target_os = "linux")]
+pub fn read_exec_epoch() -> u64 {
+  use std::os::unix::fs::MetadataExt;
+  match std::fs::metadata(EXEC_EPOCH_PATH) {
+    Ok(meta) => meta.len().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((meta.mtime() as u64).wrapping_shl(32)) ^ (meta.mtime_nsec() as u64),
+    Err(_) => 0,
+  }
+}
+
 /// Detaches the FUSE mount at `target` so the kernel stops forwarding requests
 /// and the serving session exits cleanly.
 ///

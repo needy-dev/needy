@@ -87,8 +87,14 @@ struct SmallFileEntry {
   fetched_at: Instant,
 }
 
+/// Maximum file size cached on read-through in [`SmallFileCache`].
+const SMALL_FILE_CACHE_MAX_BYTES: usize = 256 * 1024;
+/// Maximum number of inodes kept in [`SmallFileCache`].
+const SMALL_FILE_CACHE_MAX_ENTRIES: usize = 2048;
+
 /// Bounded TTL cache of inlined read-only small files populated by
-/// `PrefetchTree` and invalidated on any local write or attribute mutation.
+/// `PrefetchTree` and on-demand full reads, invalidated on any local write or
+/// attribute mutation.
 struct SmallFileCache {
   files: Mutex<HashMap<u64, SmallFileEntry>>,
   handles: Mutex<HashMap<u64, Bytes>>,
@@ -115,6 +121,9 @@ impl SmallFileCache {
     let mut files = self.files.lock().await;
     let now = Instant::now();
     for item in items {
+      if files.len() >= SMALL_FILE_CACHE_MAX_ENTRIES && !files.contains_key(&item.ino) {
+        break;
+      }
       files.insert(
         item.ino,
         SmallFileEntry {
@@ -123,6 +132,31 @@ impl SmallFileCache {
         },
       );
     }
+  }
+
+  async fn insert_read_through(&self, ino: u64, data: Bytes) {
+    if data.len() > SMALL_FILE_CACHE_MAX_BYTES {
+      return;
+    }
+    let mut files = self.files.lock().await;
+    if files.len() >= SMALL_FILE_CACHE_MAX_ENTRIES && !files.contains_key(&ino) {
+      // Evict expired entries first; if still full, drop an arbitrary entry to
+      // keep memory strictly bounded.
+      let cutoff = Instant::now();
+      files.retain(|_, e| cutoff.duration_since(e.fetched_at) < Duration::from_secs(30));
+      if files.len() >= SMALL_FILE_CACHE_MAX_ENTRIES
+        && let Some(&evict) = files.keys().next()
+      {
+        files.remove(&evict);
+      }
+    }
+    files.insert(
+      ino,
+      SmallFileEntry {
+        data,
+        fetched_at: Instant::now(),
+      },
+    );
   }
 
   async fn try_open_readonly(&self, ino: u64, ttl: Duration) -> Option<u64> {
@@ -808,6 +842,7 @@ pub struct NeedyFs {
   client: Arc<FsRpcClient>,
   config: MountConfig,
   last_epoch: AtomicU64,
+  last_exec_epoch: AtomicU64,
   neg_cache: NegativeCache,
   prefetcher: Prefetcher<FsRpcClient>,
   write_behind: WriteBehind<FsRpcClient>,
@@ -826,6 +861,7 @@ impl NeedyFs {
   /// Constructs a [`NeedyFs`] instance from an already-mounted [`FsRpcClient`].
   pub fn new(client: Arc<FsRpcClient>, config: MountConfig) -> Self {
     let last_epoch = AtomicU64::new(client.session_epoch());
+    let last_exec_epoch = AtomicU64::new(crate::fs::read_exec_epoch());
     let prefetcher = Prefetcher::new(Arc::clone(&client));
     let write_behind = WriteBehind::new(Arc::clone(&client));
     let neg_cache = NegativeCache::with_case_sensitivity(DEFAULT_CAPACITY, config.entry_ttl, config.case_insensitive);
@@ -837,6 +873,7 @@ impl NeedyFs {
       client,
       config,
       last_epoch,
+      last_exec_epoch,
       neg_cache,
       prefetcher,
       write_behind,
@@ -870,6 +907,21 @@ impl NeedyFs {
       self.attr_cache.clear().await;
       needy_common::sync::lock(&self.readlink_cache).clear();
       *needy_common::sync::lock(&self.statfs_cache) = None;
+      return;
+    }
+    // A routed command finished on an executor and may have mutated files on
+    // the remote host (e.g. `git checkout`, `cargo fmt`, `sed -i`); clear
+    // writable mount caches immediately so subsequent reads never see stale data.
+    if self.config.writable {
+      let exec_epoch = crate::fs::read_exec_epoch();
+      let prev_exec = self.last_exec_epoch.load(Ordering::Acquire);
+      if exec_epoch != prev_exec && self.last_exec_epoch.compare_exchange(prev_exec, exec_epoch, Ordering::AcqRel, Ordering::Acquire).is_ok()
+      {
+        self.neg_cache.clear();
+        self.prefetcher.clear().await;
+        self.small_files.clear().await;
+        self.attr_cache.clear().await;
+      }
     }
   }
 
@@ -1339,7 +1391,12 @@ impl Filesystem for NeedyFs {
     let access_mode = (flags as libc::c_int) & libc::O_ACCMODE;
     let is_readonly = access_mode == libc::O_RDONLY && ((flags as libc::c_int) & libc::O_TRUNC) == 0;
     if is_readonly {
-      if let Some(local_fh) = self.small_files.try_open_readonly(inode, self.config.attr_ttl).await {
+      let small_file_ttl = if self.config.writable {
+        Duration::from_secs(5).min(self.config.attr_ttl)
+      } else {
+        self.config.attr_ttl
+      };
+      if let Some(local_fh) = self.small_files.try_open_readonly(inode, small_file_ttl).await {
         return Ok(ReplyOpen {
           fh: local_fh,
           flags: 0,
@@ -1385,6 +1442,19 @@ impl Filesystem for NeedyFs {
     }
     self.sync_epoch().await;
     let data = self.prefetcher.read(inode, fh, offset, size).await.map_err(Errno::from)?;
+    // Populate `SmallFileCache` on complete small-file reads (short read from
+    // offset 0 means EOF was reached in one RPC), so repeat read-only opens
+    // over WAN hit memory with 0 RPCs until `attr_ttl` expires or a write
+    // invalidates the inode.
+    if !self.file_root
+      && offset == 0
+      && data.len() <= SMALL_FILE_CACHE_MAX_BYTES
+      && (data.len() < size as usize
+        || self.attr_cache.get(inode, self.config.attr_ttl).await.is_some_and(|a| a.size as usize == data.len()))
+      && !self.write_behind.has_written(fh).await
+    {
+      self.small_files.insert_read_through(inode, data.clone()).await;
+    }
     Ok(ReplyData { data })
   }
 
