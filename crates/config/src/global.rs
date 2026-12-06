@@ -37,8 +37,8 @@ impl Default for Config {
 pub struct Context {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub address: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub command: Option<Vec<String>>,
+  #[serde(default, alias = "command", skip_serializing_if = "Option::is_none")]
+  pub proxy_command: Option<Vec<String>>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub headers: BTreeMap<String, String>,
   pub identity: Identity,
@@ -210,10 +210,10 @@ pub fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), Error>
 
 impl Context {
   pub fn validate(&self) -> Result<(), Error> {
-    match (&self.address, &self.command) {
+    match (&self.address, &self.proxy_command) {
       (Some(address), None) => validate_address(address, false)?,
       (None, Some(command)) if !command.is_empty() && command.iter().all(|s| !s.contains('\0')) && !command[0].is_empty() => {}
-      _ => return Err(Error::invalid("transport", "a context requires exactly one address or nonempty connector argv")),
+      _ => return Err(Error::invalid("transport", "a context requires exactly one address or nonempty proxy_command argv")),
     }
     validate_headers(&self.headers)?;
     if self.identity.client_id.is_empty() {

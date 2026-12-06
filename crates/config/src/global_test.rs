@@ -106,3 +106,38 @@ fn insecure_registries_read_from_the_settings_file_and_refuse_a_url() {
     assert_eq!(err.field(), "daemon.insecure_registries", "{bad:?}");
   }
 }
+
+#[test]
+fn context_accepts_proxy_command_and_legacy_command_alias() {
+  let legacy_yaml = r#"
+version: 1
+current_context: remote
+contexts:
+  remote:
+    command: ["ssh", "-W", "127.0.0.1:7400", "bastion"]
+    identity:
+      client_id: "c1"
+      name: "dev"
+      access: runs
+      paired_at_ms: 100
+    credential: "tok"
+"#;
+  let parsed: Config = serde_yaml::from_str(legacy_yaml).expect("legacy command alias parses");
+  parsed.validate().expect("legacy command validates");
+  let expected = Some(vec![
+    "ssh".into(),
+    "-W".into(),
+    "127.0.0.1:7400".into(),
+    "bastion".into(),
+  ]);
+  assert_eq!(parsed.contexts["remote"].proxy_command, expected);
+
+  // Re-serializing uses the canonical `proxy_command` key.
+  let serialized = serde_yaml::to_string(&parsed).unwrap();
+  assert!(serialized.contains("proxy_command:"), "{serialized}");
+  assert!(!serialized.contains("\n    command:"), "{serialized}");
+
+  let canonical: Config = serde_yaml::from_str(&serialized).expect("canonical proxy_command parses");
+  canonical.validate().expect("canonical proxy_command validates");
+  assert_eq!(canonical.contexts["remote"].proxy_command, expected);
+}

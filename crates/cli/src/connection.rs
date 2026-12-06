@@ -21,7 +21,8 @@ pub struct Execution {
   pub config_file: PathBuf,
   pub context: Option<String>,
   pub address: Option<String>,
-  pub command: Option<Vec<String>>,
+  #[serde(default, alias = "command", skip_serializing_if = "Option::is_none")]
+  pub proxy_command: Option<Vec<String>>,
   pub run: Option<String>,
 }
 
@@ -42,7 +43,7 @@ pub struct Resolved {
   pub context: Option<String>,
   pub source: &'static str,
   pub address: Option<String>,
-  pub command: Option<Vec<String>>,
+  pub proxy_command: Option<Vec<String>>,
   headers: BTreeMap<String, String>,
   credential: Option<String>,
   config_file: Option<PathBuf>,
@@ -55,16 +56,15 @@ impl Resolved {
   }
 
   pub fn display(&self) -> String {
-    self
-      .address
-      .clone()
-      .unwrap_or_else(|| format!("connector: {}", self.command.as_ref().and_then(|c| c.first()).map(String::as_str).unwrap_or("unknown")))
+    self.address.clone().unwrap_or_else(|| {
+      format!("proxy_command: {}", self.proxy_command.as_ref().and_then(|c| c.first()).map(String::as_str).unwrap_or("unknown"))
+    })
   }
 
   pub async fn connect(&self) -> Result<Client> {
-    let client = match (&self.address, &self.command) {
+    let client = match (&self.address, &self.proxy_command) {
       (Some(address), None) => Client::connect(address).await,
-      (None, Some(command)) => Client::connect_command(command.clone()).await,
+      (None, Some(command)) => crate::proxy_command::connect(command.clone()).await,
       _ => bail!("the selected connection has no valid transport"),
     }
     .map_err(|cause| {
@@ -170,7 +170,7 @@ impl Resolved {
       config_file,
       context: self.context.clone(),
       address: self.address.clone(),
-      command: self.command.clone(),
+      proxy_command: self.proxy_command.clone(),
       run,
     })?))
   }
@@ -188,7 +188,7 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
       context: None,
       source: "--address",
       address: Some(address.clone()),
-      command: None,
+      proxy_command: None,
       headers: BTreeMap::new(),
       credential,
       expected_instance: None,
@@ -221,8 +221,8 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
       Some(name) => (name.clone(), "inherited execution context"),
       None => {
         let address = execution.address.clone();
-        let command = execution.command.clone();
-        match (&address, &command) {
+        let proxy_command = execution.proxy_command.clone();
+        match (&address, &proxy_command) {
           (Some(a), None) => needy_config::global::validate_address(a, false)?,
           (None, Some(c)) if !c.is_empty() && !c[0].is_empty() => {}
           _ => bail!("invalid inherited transport; select --context or --address explicitly"),
@@ -231,7 +231,7 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
           context: None,
           source: "inherited execution context",
           address,
-          command,
+          proxy_command,
           headers: BTreeMap::new(),
           credential: None,
           expected_instance: None,
@@ -263,10 +263,10 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
         .fact("context", &name)
         .check("List connections with needy config context ls and select an existing name.")
     })?;
-    (record.address.clone(), record.command.clone(), record.headers.clone(), Some(record.credential.clone()), None)
+    (record.address.clone(), record.proxy_command.clone(), record.headers.clone(), Some(record.credential.clone()), None)
   };
   if let Some(execution) = &inherited
-    && (execution.address != address || execution.command != command)
+    && (execution.address != address || execution.proxy_command != command)
   {
     bail!("the inherited connection transport changed; select --context or --address explicitly before continuing");
   }
@@ -274,7 +274,7 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
     context: Some(name),
     source,
     address,
-    command,
+    proxy_command: command,
     headers,
     credential,
     expected_instance,

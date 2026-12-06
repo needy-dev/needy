@@ -343,7 +343,7 @@ fn context_rows(config: &Config) -> Vec<ContextRow> {
     name: name.clone(),
     current: config.current_context == *name,
     transport: configuration::safe_text(
-      &entry.address.clone().unwrap_or_else(|| shell_words::join(entry.command.as_ref().unwrap())),
+      &entry.address.clone().unwrap_or_else(|| shell_words::join(entry.proxy_command.as_ref().unwrap())),
       &secrets,
     ),
     identity: format!("{} ({})", entry.identity.name, entry.identity.client_id),
@@ -485,7 +485,7 @@ async fn context(command: ContextCommand, ctx: &Context, path: &std::path::Path)
       let mut locked = Locked::open(path)?;
       let record = locked.config.contexts.get_mut(&name).ok_or_else(|| missing(&name))?;
       record.address = transport.address;
-      record.command = (!transport.command.is_empty()).then_some(transport.command);
+      record.proxy_command = (!transport.command.is_empty()).then_some(transport.command);
       locked.save()?;
       updated("Context updated.", path)?;
     }
@@ -551,7 +551,7 @@ async fn context(command: ContextCommand, ctx: &Context, path: &std::path::Path)
         let id = client.id.clone();
         let record = global::Context {
           address: transport.address,
-          command: (!transport.command.is_empty()).then_some(transport.command),
+          proxy_command: (!transport.command.is_empty()).then_some(transport.command),
           headers: Default::default(),
           credential: paired.token,
           identity: Identity {
@@ -606,7 +606,7 @@ async fn context(command: ContextCommand, ctx: &Context, path: &std::path::Path)
         record.map(|r| r.address.clone().unwrap_or_else(|| "connector".into())).unwrap_or_else(|| "local discovery".into())
       });
       let progress = output::Progress::new(
-        ctx.show_progress(matches!(output, OutputFormat::Table)) && record.is_none_or(|r| r.command.is_none()),
+        ctx.show_progress(matches!(output, OutputFormat::Table)) && record.is_none_or(|r| r.proxy_command.is_none()),
         "Checking connection...",
       );
       let probe = async {
@@ -615,7 +615,7 @@ async fn context(command: ContextCommand, ctx: &Context, path: &std::path::Path)
         } else if let Some(record) = record {
           Transport {
             address: record.address.clone(),
-            command: record.command.clone().unwrap_or_default(),
+            command: record.proxy_command.clone().unwrap_or_default(),
           }
           .connect()
           .await?

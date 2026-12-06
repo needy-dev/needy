@@ -12,6 +12,7 @@ mod diagnostics;
 mod logging;
 mod output;
 mod paths;
+mod proxy_command;
 mod runs;
 
 fn main() {

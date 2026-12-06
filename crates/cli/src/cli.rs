@@ -77,13 +77,16 @@ enum Command {
   Fs(fs::Args),
   /// Pull, list, build, edit, export, and remove actor images.
   Image(image::Args),
+  /// Internal HTTP/2 multiplexer for `proxy_command` transports.
+  #[command(name = "proxy-command", hide = true)]
+  Proxy(crate::proxy_command::Args),
 }
 
 impl Command {
   fn connection(&self) -> ConnectionArgs {
     match self {
       Command::Config(args) => args.connection(),
-      Command::Daemon(_) => ConnectionArgs::default(),
+      Command::Daemon(_) | Command::Proxy(_) => ConnectionArgs::default(),
       Command::Client(args) => args.connection.clone(),
       Command::Runner(args) => args.connection(),
       Command::Run(args) => args.connection.clone(),
@@ -117,7 +120,7 @@ impl Context {
   /// If selection cannot be inspected, omit animation; the connection boundary
   /// still reports the original selection error when the command connects.
   pub(crate) fn connection_feedback(&self) -> bool {
-    self.show_progress(true) && crate::connection::resolve(self).is_ok_and(|selected| selected.command.is_none())
+    self.show_progress(true) && crate::connection::resolve(self).is_ok_and(|selected| selected.proxy_command.is_none())
   }
 
   /// Whether animated progress may be shown while talking to a control daemon
@@ -293,6 +296,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
       Command::Proc(args) => proc::run(args, &ctx).await,
       Command::Fs(args) => fs::run(args, &ctx).await,
       Command::Image(args) => image::run(args, &ctx).await,
+      Command::Proxy(args) => crate::proxy_command::run(args).await,
     }
   });
   // NOTICE: a task may still block on reading stdin, which a runtime drop
