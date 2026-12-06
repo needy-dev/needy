@@ -79,6 +79,7 @@ pub async fn run(args: Args) -> Result<i32> {
 }
 
 /// Deterministic Unix socket path for a `proxy_command` argv under `dir`.
+#[cfg(any(unix, test))]
 pub(crate) fn socket_path(dir: &Path, argv: &[String]) -> PathBuf {
   use sha2::{Digest as _, Sha256};
   let encoded = serde_json::to_vec(argv).unwrap_or_default();
@@ -174,19 +175,30 @@ mod unix {
 
     let exe = std::env::current_exe().ok()?;
     let payload = serde_json::to_vec(argv).ok()?;
-    if let Err(error) = spawn_mux(&exe, &sock, &payload) {
-      tracing::debug!("proxy-command mux: spawn failed: {error:#}");
-      drop(lock_file);
-      return None;
-    }
+    let mut child = match spawn_mux(&exe, &sock, &payload) {
+      Ok(child) => child,
+      Err(error) => {
+        tracing::debug!("proxy-command mux: spawn failed: {error:#}");
+        drop(lock_file);
+        return None;
+      }
+    };
 
-    // Wait briefly for the mux server to bind and accept on the Unix socket.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut backoff = Duration::from_millis(10);
+    // Wait for the mux server to establish the upstream HTTP/2 tunnel and bind
+    // its Unix socket. If the mux exits early (e.g. broken proxy_command or
+    // interactive auth prompt), return `None` right away so the caller falls
+    // back to `Client::connect_command` with inherited stderr.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut backoff = Duration::from_millis(15);
     while Instant::now() < deadline {
       if UnixStream::connect(&sock).await.is_ok() {
         drop(lock_file);
         return Some(addr);
+      }
+      if let Ok(Some(status)) = child.try_wait() {
+        tracing::debug!("proxy-command mux exited before binding ({status}); falling back to direct connect");
+        drop(lock_file);
+        return None;
       }
       tokio::time::sleep(backoff).await;
       backoff = (backoff * 2).min(Duration::from_millis(50));
@@ -197,7 +209,7 @@ mod unix {
     None
   }
 
-  fn spawn_mux(exe: &Path, sock: &Path, payload: &[u8]) -> Result<()> {
+  fn spawn_mux(exe: &Path, sock: &Path, payload: &[u8]) -> Result<std::process::Child> {
     let mut cmd = Command::new(exe);
     cmd.args(["proxy-command", "--socket"]).arg(sock).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     // Detach into its own session so Ctrl+C in the calling CLI does not kill
@@ -222,7 +234,7 @@ mod unix {
       let _ = child.wait();
       return Err(error).context("cannot write proxy_command argv to mux");
     }
-    Ok(())
+    Ok(child)
   }
 
   pub(super) async fn run(args: Args) -> Result<i32> {
@@ -230,6 +242,15 @@ mod unix {
     std::io::stdin().read_to_end(&mut raw).context("cannot read proxy_command argv from stdin")?;
     let argv: Vec<String> = serde_json::from_slice(&raw).context("invalid proxy_command argv JSON")?;
     anyhow::ensure!(!argv.is_empty() && !argv[0].is_empty(), "proxy_command argv cannot be empty");
+
+    // Verify the upstream HTTP/2 tunnel is actually speaking gRPC before
+    // binding the Unix socket: `hyper`'s h2 handshake returns as soon as the
+    // client preface is buffered, before the peer's SETTINGS arrive. Sending a
+    // role-neutral `Health.Check` ensures a failing or interactive
+    // `proxy_command` exits early so the calling CLI falls back to
+    // `Client::connect_command` with inherited stderr.
+    let upstream = Arc::new(Upstream::new(argv));
+    upstream.probe_health().await?;
 
     if let Some(parent) = args.socket.parent().filter(|p| !p.as_os_str().is_empty()) {
       needy_api_server::create_private_dir(parent)?;
@@ -239,13 +260,17 @@ mod unix {
     let _ = std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600));
 
     let idle = Duration::from_secs(args.idle_secs.max(1));
-    let code = serve_listener(listener, argv, idle).await;
+    let code = serve_listener_with_upstream(listener, upstream, idle).await;
     let _ = std::fs::remove_file(&args.socket);
     code
   }
 
+  #[cfg(test)]
   pub(super) async fn serve_listener(listener: UnixListener, argv: Vec<String>, idle: Duration) -> Result<i32> {
-    let upstream = Arc::new(Upstream::new(argv));
+    serve_listener_with_upstream(listener, Arc::new(Upstream::new(argv)), idle).await
+  }
+
+  async fn serve_listener_with_upstream(listener: UnixListener, upstream: Arc<Upstream>, idle: Duration) -> Result<i32> {
     let activity = Arc::new(Activity::new());
     let shutdown = Arc::new(Notify::new());
 
@@ -409,8 +434,40 @@ mod unix {
     }
   }
 
+  enum ProxyBody {
+    Incoming(Incoming),
+    Static(Option<hyper::body::Bytes>),
+  }
+
+  impl Body for ProxyBody {
+    type Data = hyper::body::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+      match &mut *self {
+        Self::Incoming(inner) => Pin::new(inner).poll_frame(cx),
+        Self::Static(bytes) => Poll::Ready(bytes.take().map(|b| Ok(Frame::data(b)))),
+      }
+    }
+
+    fn is_end_stream(&self) -> bool {
+      match self {
+        Self::Incoming(inner) => inner.is_end_stream(),
+        Self::Static(bytes) => bytes.is_none(),
+      }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+      match self {
+        Self::Incoming(inner) => inner.size_hint(),
+        Self::Static(Some(b)) => SizeHint::with_exact(b.len() as u64),
+        Self::Static(None) => SizeHint::with_exact(0),
+      }
+    }
+  }
+
   struct UpstreamConn {
-    sender: hyper::client::conn::http2::SendRequest<Incoming>,
+    sender: hyper::client::conn::http2::SendRequest<ProxyBody>,
     driver: tokio::task::JoinHandle<()>,
   }
 
@@ -427,7 +484,7 @@ mod unix {
       }
     }
 
-    async fn get_sender(&self) -> Result<hyper::client::conn::http2::SendRequest<Incoming>> {
+    async fn get_sender(&self) -> Result<hyper::client::conn::http2::SendRequest<ProxyBody>> {
       let mut slot = self.conn.lock().await;
       if let Some(existing) = slot.as_ref()
         && !existing.sender.is_closed()
@@ -454,11 +511,28 @@ mod unix {
       self.invalidate().await;
     }
 
+    /// Sends a role-neutral gRPC `Health.Check` on the warmed HTTP/2 tunnel to
+    /// verify the `proxy_command` actually reached a speaking gRPC server.
+    async fn probe_health(&self) -> Result<()> {
+      let mut sender = self.get_sender().await?;
+      sender.ready().await.context("upstream HTTP/2 tunnel not ready")?;
+      let req = Request::builder()
+        .method(http::Method::POST)
+        .uri("http://proxy-command.invalid/needy.v1.HealthService/Check")
+        .header(http::header::CONTENT_TYPE, "application/grpc")
+        .header(http::header::TE, "trailers")
+        .body(ProxyBody::Static(Some(hyper::body::Bytes::from_static(&[0, 0, 0, 0, 0]))))?;
+      let resp = sender.send_request(req).await.context("upstream Health.Check failed")?;
+      anyhow::ensure!(resp.status().is_success(), "upstream Health.Check returned HTTP {}", resp.status());
+      Ok(())
+    }
+
     async fn forward(&self, mut req: Request<Incoming>) -> Result<Response<Incoming>> {
       // Rewrite URI to a canonical origin-form HTTP/2 request targeting the
       // tunnelled authority so hyper's h2 client accepts it cleanly.
       let path = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
       *req.uri_mut() = http::Uri::builder().scheme("http").authority("proxy-command.invalid").path_and_query(path).build()?;
+      let req = req.map(ProxyBody::Incoming);
 
       let mut sender = self.get_sender().await?;
       if sender.ready().await.is_err() {
