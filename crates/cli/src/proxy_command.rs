@@ -7,7 +7,9 @@
 //! streams finish and the socket stays idle for [`DEFAULT_IDLE_SECS`], the
 //! background proxy removes its socket, terminates the proxy command, and exits.
 
-use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use needy_api_client::Client;
@@ -97,7 +99,9 @@ mod unix {
   use std::io::{Read as _, Write as _};
   use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
   use std::os::unix::process::CommandExt as _;
-  use std::path::{Path, PathBuf};
+  #[cfg(any(unix, test))]
+  use std::path::Path;
+  use std::path::PathBuf;
   use std::pin::Pin;
   use std::process::{Command, Stdio};
   use std::sync::atomic::{AtomicUsize, Ordering};
