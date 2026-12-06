@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
   ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait, Order, QueryFilter, QueryOrder,
-  QuerySelect,
+  QuerySelect, TransactionTrait,
 };
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 use serde_json::value::RawValue;
@@ -32,10 +32,10 @@ impl Store {
     // dispatchers, and SQLite serializes writers anyway.
     options.sqlx_logging(false).max_connections(1).min_connections(1);
     let db = Database::connect(options).await?;
-    // NOTICE: WAL lets `needy report` read while the daemon writes. It is a
-    // property of the database file, so setting it once per connection is
-    // enough.
-    db.execute_unprepared("PRAGMA journal_mode=WAL").await?;
+    // NOTICE: WAL lets `needy report` read while the daemon writes;
+    // `synchronous=NORMAL` is WAL-safe against process crashes and avoids an
+    // `fsync()` on every transaction commit.
+    db.execute_unprepared("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;").await?;
     if has_other_schema(&db).await? {
       return Err(Error::Schema(path.to_path_buf()));
     }
@@ -98,15 +98,24 @@ pub struct Sqlite {
 #[async_trait::async_trait]
 impl Sink for Sqlite {
   async fn write(&mut self, event: &Event) -> Result<(), Error> {
+    self.write_batch(std::slice::from_ref(event)).await
+  }
+
+  async fn write_batch(&mut self, events: &[Event]) -> Result<(), Error> {
+    if events.is_empty() {
+      return Ok(());
+    }
+    let txn = self.db.begin().await?;
     if !self.registered {
+      let first = &events[0];
       let row = entity::run::ActiveModel {
-        id: Set(event.run.clone()),
-        first_ms: Set(event.time_ms),
+        id: Set(first.run.clone()),
+        first_ms: Set(first.time_ms),
       };
-      entity::run::Entity::insert(row).on_conflict_do_nothing_on([entity::run::Column::Id]).exec(&self.db).await?;
+      entity::run::Entity::insert(row).on_conflict_do_nothing_on([entity::run::Column::Id]).exec(&txn).await?;
       self.registered = true;
     }
-    entity::event::Entity::insert(entity::event::ActiveModel {
+    let models = events.iter().map(|event| entity::event::ActiveModel {
       run: Set(event.run.clone()),
       seq: Set(i64::try_from(event.seq).unwrap_or(i64::MAX)),
       time_ms: Set(event.time_ms),
@@ -114,9 +123,9 @@ impl Sink for Sqlite {
       version: Set(i64::from(event.version)),
       payload: Set(event.payload.get().to_string()),
       ..Default::default()
-    })
-    .exec(&self.db)
-    .await?;
+    });
+    entity::event::Entity::insert_many(models).exec(&txn).await?;
+    txn.commit().await?;
     Ok(())
   }
 }

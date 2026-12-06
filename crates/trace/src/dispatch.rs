@@ -209,11 +209,30 @@ struct Worker {
 
 impl Worker {
   async fn run(mut self) {
+    const MAX_BATCH: usize = 64;
+    let mut batch = Vec::with_capacity(MAX_BATCH);
     while let Some(message) = self.rx.recv().await {
       match message {
-        Message::Event(event) => {
-          self.write(&event).await;
+        Message::Event(first) => {
+          batch.clear();
+          batch.push(first);
+          let mut pending_flush: Option<oneshot::Sender<()>> = None;
+          while batch.len() < MAX_BATCH {
+            match self.rx.try_recv() {
+              Ok(Message::Event(ev)) => batch.push(ev),
+              Ok(Message::Flush(done)) => {
+                pending_flush = Some(done);
+                break;
+              }
+              Err(_) => break,
+            }
+          }
+          self.write_batch(&batch).await;
           self.write_gap().await;
+          if let Some(done) = pending_flush {
+            self.close_out().await;
+            let _ = done.send(());
+          }
         }
         Message::Flush(done) => {
           self.write_gap().await;
@@ -244,25 +263,33 @@ impl Worker {
     }
   }
 
-  /// Writes the timing summary and flushes the sinks.
+  /// Writes the timing summary (when the queue is empty, preserving strict
+  /// `seq` monotonicity) and flushes the sinks.
   async fn close_out(&mut self) {
     #[cfg(feature = "timing")]
     if let Some(timing) = &self.shared.timing {
-      let summary = lock(timing).take();
-      if let Some(payload) = summary {
-        let event = {
-          let mut counters = lock(&self.shared.counters);
-          let seq = counters.seq;
-          counters.seq += 1;
-          Event {
-            run: self.run.clone(),
-            seq,
-            time_ms: now_ms(),
-            kind: event::TIMING.to_string(),
-            version: self.version,
-            payload,
-          }
-        };
+      let event = {
+        let mut counters = lock(&self.shared.counters);
+        // Only emit `trace.timing` once no earlier-numbered event is still
+        // sitting behind this `Flush` in `self.rx`, matching `write_gap`.
+        if self.rx.is_empty() {
+          lock(timing).take().map(|payload| {
+            let seq = counters.seq;
+            counters.seq += 1;
+            Event {
+              run: self.run.clone(),
+              seq,
+              time_ms: now_ms(),
+              kind: event::TIMING.to_string(),
+              version: self.version,
+              payload,
+            }
+          })
+        } else {
+          None
+        }
+      };
+      if let Some(event) = event {
         self.write(&event).await;
       }
     }
@@ -277,6 +304,18 @@ impl Worker {
     for sink in &mut self.sinks {
       if let Err(e) = sink.write(event).await {
         tracing::warn!("run {}: trace {} #{}: {e}", self.run, event.kind, event.seq);
+      }
+    }
+  }
+
+  async fn write_batch(&mut self, events: &[Event]) {
+    if events.len() == 1 {
+      self.write(&events[0]).await;
+      return;
+    }
+    for sink in &mut self.sinks {
+      if let Err(e) = sink.write_batch(events).await {
+        tracing::warn!("run {}: trace batch ({} events): {e}", self.run, events.len());
       }
     }
   }
