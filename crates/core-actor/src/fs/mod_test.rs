@@ -313,6 +313,60 @@ async fn write_behind_propagates_first_error_on_flush() {
   assert_eq!(err, ENOSPC);
 }
 
+// ROOT CAUSE:
+//
+// Path-based `stat(path)` issues FUSE `getattr(inode, fh = None)` right after a
+// write. Previously `WriteBehind` only flushed by `fh`, so `getattr(inode, None)`
+// did not wait for in-flight write-behind RPCs on `inode`, causing remote
+// `getattr` to observe a stale `0`-byte size and poison `attr_cache`.
+//
+// Before the fix, there was no inode-level write-behind barrier.
+// The fix adds `WriteBehind::flush_inode(ino)` so `getattr`/`lookup`/`read`/
+// `setattr` drain all in-flight writes for that inode without blocking on other
+// inodes or swallowing deferred handle errors meant for `flush`/`release`.
+#[tokio::test]
+async fn write_behind_flush_inode_drains_matching_inode_only() {
+  let gate = Arc::new(Notify::new());
+  let sink = MockWriteSink::new(Some(Arc::clone(&gate)), None);
+  let wb = WriteBehind::new(Arc::clone(&sink));
+
+  assert!(!wb.flush_inode(42).await);
+
+  wb.write(42, 10, 0, vec![0xaa; 512]).await.unwrap();
+  wb.write(42, 11, 512, vec![0xbb; 512]).await.unwrap();
+  // Unrelated inode with no writes must not report flushed.
+  assert!(!wb.flush_inode(99).await);
+
+  let (flushed, ()) = tokio::join!(wb.flush_inode(42), async {
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    gate.notify_waiters();
+  });
+  assert!(flushed);
+
+  {
+    let recorded = sink.writes.lock().unwrap();
+    assert_eq!(recorded.get(&0).unwrap(), &vec![0xaa; 512]);
+    assert_eq!(recorded.get(&512).unwrap(), &vec![0xbb; 512]);
+  }
+
+  wb.release(10).await.unwrap();
+  wb.release(11).await.unwrap();
+  assert!(!wb.flush_inode(42).await);
+}
+
+#[tokio::test]
+async fn write_behind_flush_inode_preserves_deferred_error_for_handle_flush() {
+  const ENOSPC: i32 = 28;
+  let sink = MockWriteSink::new(None, Some((0, ENOSPC)));
+  let wb = WriteBehind::new(Arc::clone(&sink));
+
+  wb.write(7, 20, 0, vec![1; 512]).await.unwrap();
+  assert!(wb.flush_inode(7).await);
+
+  let err = wb.flush(20).await.unwrap_err();
+  assert_eq!(err, ENOSPC);
+}
+
 // ---------------------------------------------------------------------------
 // FsRpcClient tests
 // ---------------------------------------------------------------------------

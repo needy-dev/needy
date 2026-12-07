@@ -42,6 +42,7 @@ pub struct WriteBehind<S: WriteSink = FsRpcClient> {
 }
 
 struct HandleWriteState {
+  ino: u64,
   dirty_bytes_sem: Arc<Semaphore>,
   inflight_sem: Arc<Semaphore>,
   written_any: AtomicBool,
@@ -50,8 +51,9 @@ struct HandleWriteState {
 }
 
 impl HandleWriteState {
-  fn new(max_dirty_bytes: usize, max_inflight: usize) -> Self {
+  fn new(ino: u64, max_dirty_bytes: usize, max_inflight: usize) -> Self {
     Self {
+      ino,
       dirty_bytes_sem: Arc::new(Semaphore::new(max_dirty_bytes.max(1))),
       inflight_sem: Arc::new(Semaphore::new(max_inflight.max(1))),
       written_any: AtomicBool::new(false),
@@ -76,7 +78,7 @@ impl HandleWriteState {
     self.first_error.lock().ok().and_then(|mut g| g.take())
   }
 
-  async fn drain_tasks(&self) -> Result<(), i32> {
+  async fn drain_tasks_only(&self) {
     let pending: Vec<JoinHandle<()>> = {
       let mut tasks = self.tasks.lock().await;
       tasks.drain(..).collect()
@@ -86,6 +88,10 @@ impl HandleWriteState {
         self.record_error(EIO);
       }
     }
+  }
+
+  async fn drain_tasks(&self) -> Result<(), i32> {
+    self.drain_tasks_only().await;
     if let Some(errno) = self.take_error() {
       Err(errno)
     } else {
@@ -111,9 +117,9 @@ impl<S: WriteSink> WriteBehind<S> {
     }
   }
 
-  async fn get_or_create_handle(&self, fh: u64) -> Arc<HandleWriteState> {
+  async fn get_or_create_handle(&self, ino: u64, fh: u64) -> Arc<HandleWriteState> {
     let mut map = self.handles.lock().await;
-    Arc::clone(map.entry(fh).or_insert_with(|| Arc::new(HandleWriteState::new(self.max_dirty_bytes, self.max_inflight))))
+    Arc::clone(map.entry(fh).or_insert_with(|| Arc::new(HandleWriteState::new(ino, self.max_dirty_bytes, self.max_inflight))))
   }
 
   /// Enqueues `data` at `offset` on `(ino, fh)` asynchronously.
@@ -127,7 +133,7 @@ impl<S: WriteSink> WriteBehind<S> {
       return Ok(0);
     }
 
-    let state = self.get_or_create_handle(fh).await;
+    let state = self.get_or_create_handle(ino, fh).await;
     state.written_any.store(true, Ordering::Release);
 
     if let Some(errno) = state.peek_error() {
@@ -202,6 +208,26 @@ impl<S: WriteSink> WriteBehind<S> {
       Some(state) => state.drain_tasks().await,
       None => Ok(()),
     }
+  }
+
+  /// Waits for all in-flight writes on any open handle belonging to `ino`
+  /// without consuming deferred handle errors (so the writer's `flush` /
+  /// `release` still surfaces them on `close(2)`).
+  ///
+  /// Returns `true` if at least one handle for `ino` had issued writes and was
+  /// drained, or `false` when no open handle for `ino` has written data.
+  pub async fn flush_inode(&self, ino: u64) -> bool {
+    let states: Vec<Arc<HandleWriteState>> = {
+      let map = self.handles.lock().await;
+      map.values().filter(|s| s.ino == ino && s.written_any.load(Ordering::Acquire)).cloned().collect()
+    };
+    if states.is_empty() {
+      return false;
+    }
+    for state in states {
+      state.drain_tasks_only().await;
+    }
+    true
   }
 
   /// Returns `true` if any write has been issued on `fh` since it was opened.
