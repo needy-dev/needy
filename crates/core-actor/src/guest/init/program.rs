@@ -148,10 +148,21 @@ pub(super) async fn run_stop_hooks(config: &GetConfigResponse, home: &str) {
   }
 }
 
-/// Actor-local temporary directory on tmpfs, passed as `TMPDIR` to the driving
-/// program and hooks so runtimes (Bun, Node, Python, Rust, Go, SQLite) keep
-/// their transient files and extracted native addons off hybrid `/tmp` FUSE.
+/// Actor-local temporary directory on tmpfs, used as the fallback `TMPDIR`
+/// when no hybrid `/tmp` mount is configured.
 pub(super) const ACTOR_TMPDIR: &str = "/run/needy/tmp";
+
+/// Default `TMPDIR` for the driving program and hooks.
+///
+/// When a hybrid `/tmp` mount is configured, use its mount target (typically
+/// `/tmp`) so files created via `$TMPDIR` (such as Claude Code's
+/// `claude-*-cwd` working-directory tracker) are visible to both the actor and
+/// routed executors, while `HybridTmpOverlay` keeps sockets, FIFOs, `.bun-*`,
+/// and extracted `*.so`/`*.node` libraries actor-local. Without a hybrid `/tmp`
+/// mount, fall back to [`ACTOR_TMPDIR`] on actor-local tmpfs.
+fn default_tmpdir(config: &GetConfigResponse) -> &str {
+  config.mounts.iter().find(|m| m.hybrid_tmp && !m.target.is_empty()).map(|m| m.target.as_str()).unwrap_or(ACTOR_TMPDIR)
+}
 
 /// Ensures [`ACTOR_TMPDIR`] exists with sticky world-writable permissions
 /// (`01777`, matching `/tmp`) so the unprivileged run user can write to it.
@@ -174,7 +185,7 @@ fn environment(config: &GetConfigResponse, home: &str) -> Vec<(String, String)> 
   let proxy = format!("http://{GATEWAY_LISTEN}");
   let mut env: Vec<(String, String)> = [
     ("HOME", home.to_string()),
-    ("TMPDIR", ACTOR_TMPDIR.into()),
+    ("TMPDIR", default_tmpdir(config).into()),
     ("USER", user.name.clone()),
     ("LOGNAME", user.name.clone()),
     ("SHELL", "/bin/bash".into()),
