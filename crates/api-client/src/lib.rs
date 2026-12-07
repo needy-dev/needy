@@ -109,10 +109,27 @@ impl From<Channel> for Client {
   }
 }
 
-// NOTICE: HTTP/2 pings every 20 s, answered within 20 s, find a connection
+// NOTICE: HTTP/2 pings every 20 s, answered within 30 s, find a connection
 // that died without a reset (a sleeping laptop, a dropped tunnel) in under a
-// minute; the server pings at the same interval.
-const KEEP_ALIVE: Duration = Duration::from_secs(20);
+// minute while tolerating brief WAN jitter; the server uses the same values.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn configure_endpoint(endpoint: Endpoint, keep_alive: bool) -> Endpoint {
+  // NOTICE: HTTP/2's 64 KiB default flow-control window starves high-BDP WAN
+  // streams (e.g. `FsService` 16 MiB prefetch over 200 ms RTT drops to ~0.09 MB/s).
+  // Enable adaptive windowing with 16 MiB stream / 32 MiB connection initial windows.
+  let endpoint = endpoint
+    .http2_adaptive_window(true)
+    .initial_stream_window_size(16 * 1024 * 1024)
+    .initial_connection_window_size(32 * 1024 * 1024)
+    .tcp_nodelay(true);
+  if keep_alive {
+    endpoint.http2_keep_alive_interval(KEEP_ALIVE_INTERVAL).keep_alive_timeout(KEEP_ALIVE_TIMEOUT).keep_alive_while_idle(true)
+  } else {
+    endpoint
+  }
+}
 
 impl Client {
   /// Connects to a daemon endpoint. HTTPS uses the platform's root
@@ -133,21 +150,7 @@ impl Client {
     let normalized = url.strip_prefix("tcp://").map(|rest| format!("http://{rest}"));
     let url = normalized.as_deref().unwrap_or(url);
 
-    // NOTICE: HTTP/2's 64 KiB default flow-control window starves high-BDP WAN
-    // streams (e.g. `FsService` 16 MiB prefetch over 200 ms RTT drops to ~0.09 MB/s).
-    // Enable adaptive windowing with 16 MiB stream / 32 MiB connection initial windows.
-    let configure = move |endpoint: Endpoint| {
-      let endpoint = endpoint
-        .http2_adaptive_window(true)
-        .initial_stream_window_size(16 * 1024 * 1024)
-        .initial_connection_window_size(32 * 1024 * 1024)
-        .tcp_nodelay(true);
-      if keep_alive {
-        endpoint.http2_keep_alive_interval(KEEP_ALIVE).keep_alive_timeout(KEEP_ALIVE).keep_alive_while_idle(true)
-      } else {
-        endpoint
-      }
-    };
+    let configure = move |endpoint: Endpoint| configure_endpoint(endpoint, keep_alive);
     if let Some(path) = url.strip_prefix("unix:") {
       return Ok(Self::from_channel(connect_unix(configure(placeholder()), path.strip_prefix("//").unwrap_or(path).to_string()).await?));
     }
@@ -177,10 +180,20 @@ impl Client {
 
   /// Connects through the exact argv vector; no shell parsing is performed.
   pub async fn connect_command(argv: Vec<String>) -> Result<Self> {
+    Self::connect_command_with(argv, false).await
+  }
+
+  /// [`Client::connect_command`] with HTTP/2 keepalive pings for long-lived
+  /// interactive or control streams.
+  pub async fn connect_command_kept_alive(argv: Vec<String>) -> Result<Self> {
+    Self::connect_command_with(argv, true).await
+  }
+
+  async fn connect_command_with(argv: Vec<String>, keep_alive: bool) -> Result<Self> {
     if argv.is_empty() {
       return Err(Error::InvalidEndpoint("empty connector argv".into()));
     }
-    Ok(Self::from_channel(command::connect(placeholder(), argv).await?))
+    Ok(Self::from_channel(command::connect(configure_endpoint(placeholder(), keep_alive), argv).await?))
   }
 
   /// Connects to a guest's vsock `port` through the host side of a

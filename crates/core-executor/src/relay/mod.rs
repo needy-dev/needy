@@ -67,6 +67,10 @@ pub struct Options {
   /// Stage dragged local image files on bracketed paste when the server
   /// advertises `supports_stage_file`.
   pub paste_files: bool,
+  /// Optional flag set to `true` once the server delivers `Event::Started`
+  /// on this stream (used by callers to reset reconnect backoff only after
+  /// the attachment actually became active).
+  pub started: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -189,6 +193,9 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
       Event::Started(started) => {
         process = started.process_id;
         bridge.supports_stage_file.store(started.supports_stage_file, Ordering::SeqCst);
+        if let Some(flag) = &options.started {
+          flag.store(true, Ordering::Release);
+        }
       }
       Event::ClipboardRequest(request) => {
         let input = stream_input.clone();

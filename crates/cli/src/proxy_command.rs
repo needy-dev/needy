@@ -35,15 +35,33 @@ pub struct Args {
 /// the local HTTP/2 proxy when available and falling back to a direct
 /// `Client::connect_command` connection otherwise.
 pub async fn connect(argv: Vec<String>) -> needy_api_client::Result<Client> {
+  connect_with(argv, false).await
+}
+
+/// [`connect`] with HTTP/2 keepalive enabled for long-lived interactive streams.
+pub async fn connect_kept_alive(argv: Vec<String>) -> needy_api_client::Result<Client> {
+  connect_with(argv, true).await
+}
+
+async fn connect_with(argv: Vec<String>, keep_alive: bool) -> needy_api_client::Result<Client> {
   if let Some(addr) = ensure_address(&argv).await {
-    match Client::connect(&addr).await {
+    let connected = if keep_alive {
+      Client::connect_kept_alive(&addr).await
+    } else {
+      Client::connect(&addr).await
+    };
+    match connected {
       Ok(client) => return Ok(client),
       Err(error) => {
         tracing::debug!("proxy-command mux at {addr} failed, falling back to direct connect: {error}");
       }
     }
   }
-  Client::connect_command(argv).await
+  if keep_alive {
+    Client::connect_command_kept_alive(argv).await
+  } else {
+    Client::connect_command(argv).await
+  }
 }
 
 /// Ensures a local HTTP/2 multiplexing proxy is running for `argv` and returns
@@ -330,7 +348,7 @@ mod unix {
               async move { handle_request(upstream, activity, req).await }
             });
             let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-            builder.timer(TokioTimer::new()).keep_alive_interval(Duration::from_secs(30)).keep_alive_timeout(Duration::from_secs(15));
+            builder.timer(TokioTimer::new()).keep_alive_interval(Duration::from_secs(20)).keep_alive_timeout(Duration::from_secs(30));
             if let Err(error) = builder.serve_connection(io, svc).await {
               tracing::debug!("proxy-command mux downstream closed: {error}");
             }
@@ -544,8 +562,13 @@ mod unix {
         sender = self.get_sender().await?;
         sender.ready().await?;
       }
-      let resp = sender.send_request(req).await?;
-      Ok(resp)
+      match sender.send_request(req).await {
+        Ok(resp) => Ok(resp),
+        Err(error) => {
+          self.invalidate().await;
+          Err(error.into())
+        }
+      }
     }
 
     async fn dial(argv: &[String]) -> Result<UpstreamConn> {
@@ -564,8 +587,8 @@ mod unix {
       let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
       builder
         .timer(TokioTimer::new())
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(15))
+        .keep_alive_interval(Duration::from_secs(20))
+        .keep_alive_timeout(Duration::from_secs(30))
         .keep_alive_while_idle(true);
       let (sender, connection) = builder.handshake(io).await.context("HTTP/2 handshake through proxy_command failed")?;
       // Hold `child` inside the driver task so aborting or finishing the

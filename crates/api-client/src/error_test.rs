@@ -64,3 +64,56 @@ fn a_closed_invocation_can_confirm_that_a_late_command_never_started() {
   ));
   assert!(confirmed.not_started());
 }
+
+// ROOT CAUSE:
+//
+// When tonic surfaces an HTTP/2 read failure (`h2 protocol error: error
+// reading a body from connection`), it builds a `Status` with `Code::Unknown`
+// and attaches the underlying transport error as `source()`.
+//
+// Before the fix, `Error::kind()` mapped that status to `Kind::Other` and had
+// no way to distinguish local transport loss from a server-returned status.
+// The fix treats transport-sourced statuses without a server diagnostic as
+// `Kind::Unavailable` and classifies them as `is_transport_loss()`.
+#[test]
+fn transport_loss_distinguishes_local_io_failures_from_terminal_server_statuses() {
+  let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "h2 protocol error: error reading a body from connection");
+  let h2_status = Error::from(tonic::Status::from_error(Box::new(io_err)));
+  assert_eq!(h2_status.kind(), Kind::Unavailable);
+  assert!(h2_status.is_transport_loss());
+
+  assert!(Error::from(tonic::Status::unavailable("proxy returned 502")).is_transport_loss());
+  assert!(Error::Ended { reason: None }.is_transport_loss());
+  assert!(
+    !Error::Ended {
+      reason: Some("run stopped".into()),
+    }
+    .is_transport_loss()
+  );
+
+  // Server-returned statuses (no transport `source()`) are terminal.
+  assert!(!Error::from(tonic::Status::not_found("no such process")).is_transport_loss());
+  assert!(!Error::from(tonic::Status::unauthenticated("token revoked")).is_transport_loss());
+  assert!(!Error::from(tonic::Status::permission_denied("denied")).is_transport_loss());
+  assert!(!Error::from(tonic::Status::internal("server panic")).is_transport_loss());
+
+  // Explicit terminal diagnostic on Unavailable does not retry, whereas
+  // transient runner offline does.
+  let run_ended = Error::from(crate::diagnostic::with_status(
+    tonic::Status::unavailable("run ended"),
+    needy_api_proto::v1::ErrorDiagnostic {
+      reason: "run.ended".into(),
+      facts: Default::default(),
+    },
+  ));
+  assert!(!run_ended.is_transport_loss());
+
+  let runner_offline = Error::from(crate::diagnostic::with_status(
+    tonic::Status::unavailable("runner disconnected"),
+    needy_api_proto::v1::ErrorDiagnostic {
+      reason: "runner.offline".into(),
+      facts: Default::default(),
+    },
+  ));
+  assert!(runner_offline.is_transport_loss());
+}

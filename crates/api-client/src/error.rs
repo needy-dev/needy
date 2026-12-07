@@ -156,7 +156,13 @@ impl Error {
 
   pub fn kind(&self) -> Kind {
     match self {
-      Self::Status(status) => status.code().into(),
+      Self::Status(status) => {
+        if status_is_transport_error(status) {
+          Kind::Unavailable
+        } else {
+          status.code().into()
+        }
+      }
       Self::Transport(_) | Self::Unreachable { .. } | Self::Connector { .. } => Kind::Unavailable,
       Self::InvalidEndpoint(_) | Self::InvalidToken | Self::InvalidHeader { .. } | Self::IdentityMismatch { .. } => Kind::Invalid,
       Self::Failed { .. } => Kind::Failed,
@@ -170,6 +176,42 @@ impl Error {
   pub fn is_transient(&self) -> bool {
     self.kind() == Kind::Unavailable
   }
+
+  /// Whether this error represents a lost transport or dead tunnel rather than
+  /// a terminal server refusal or explicit server-side end. Safe to use as the
+  /// reconnect trigger for idempotent viewer attachments (`ExecAttach`); never
+  /// authorizes replaying `Start` or previously sent input.
+  pub fn is_transport_loss(&self) -> bool {
+    match self {
+      Self::Transport(_) | Self::Unreachable { .. } | Self::Connector { .. } => true,
+      // A stream that hit EOF without an explicit `ExecEnded(reason)` lost its transport.
+      Self::Ended { reason: None } => true,
+      Self::Status(status) => {
+        if status_is_transport_error(status) {
+          return true;
+        }
+        if status.code() == tonic::Code::Unavailable {
+          return crate::diagnostic::from_status(status)
+            .is_none_or(|d| d.reason.starts_with("connection.") || d.reason == "runner.offline" || d.reason == "runner.not_connected");
+        }
+        false
+      }
+      _ => false,
+    }
+  }
+}
+
+/// Tonic wraps local HTTP/2, hyper, and I/O failures (such as `h2 protocol
+/// error: error reading a body from connection` or keepalive timeouts) into a
+/// `Status` with a concrete `source()` error, whereas server-returned gRPC
+/// statuses decoded from trailers have no `source()`.
+fn status_is_transport_error(status: &tonic::Status) -> bool {
+  std::error::Error::source(status).is_some()
+    && crate::diagnostic::from_status(status).is_none()
+    && matches!(
+      status.code(),
+      tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    )
 }
 
 impl From<tonic::Status> for Error {
