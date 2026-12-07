@@ -1167,7 +1167,11 @@ impl Filesystem for NeedyFs {
 
     match self.client.lookup(parent, name.clone()).await {
       Ok(entry) => {
-        let attr = entry.attr.ok_or_else(|| Errno::from(libc::EIO))?;
+        let mut attr = entry.attr.ok_or_else(|| Errno::from(libc::EIO))?;
+        if self.write_behind.flush_inode(attr.ino).await {
+          self.attr_cache.invalidate(attr.ino).await;
+          attr = self.client.getattr(attr.ino, None).await.map_err(Errno::from)?;
+        }
         self.attr_cache.insert(attr).await;
         Ok(ReplyEntry {
           ttl: self.config.entry_ttl,
@@ -1224,7 +1228,12 @@ impl Filesystem for NeedyFs {
       self.write_behind.flush(fh).await.map_err(Errno::from)?;
       flushed = true;
     }
-    if !flushed && let Some(attr) = self.attr_cache.get(inode, self.config.attr_ttl).await {
+    if self.write_behind.flush_inode(inode).await {
+      flushed = true;
+    }
+    if flushed {
+      self.attr_cache.invalidate(inode).await;
+    } else if let Some(attr) = self.attr_cache.get(inode, self.config.attr_ttl).await {
       return Ok(ReplyAttr {
         ttl: self.config.attr_ttl,
         attr: self.to_file_attr(&attr),
@@ -1255,6 +1264,8 @@ impl Filesystem for NeedyFs {
     if set_attr.size.is_some() {
       if let Some(fh) = remote_fh {
         self.write_behind.flush(fh).await.map_err(Errno::from)?;
+      } else {
+        self.write_behind.flush_inode(inode).await;
       }
       self.prefetcher.invalidate_inode(inode).await;
       self.small_files.invalidate(inode).await;
@@ -1441,6 +1452,7 @@ impl Filesystem for NeedyFs {
       return Ok(ReplyData { data });
     }
     self.sync_epoch().await;
+    let flushed = self.write_behind.flush_inode(inode).await;
     let data = self.prefetcher.read(inode, fh, offset, size).await.map_err(Errno::from)?;
     // Populate `SmallFileCache` on complete small-file reads (short read from
     // offset 0 means EOF was reached in one RPC), so repeat read-only opens
@@ -1451,6 +1463,7 @@ impl Filesystem for NeedyFs {
       && data.len() <= SMALL_FILE_CACHE_MAX_BYTES
       && (data.len() < size as usize
         || self.attr_cache.get(inode, self.config.attr_ttl).await.is_some_and(|a| a.size as usize == data.len()))
+      && !flushed
       && !self.write_behind.has_written(fh).await
     {
       self.small_files.insert_read_through(inode, data.clone()).await;
@@ -1488,8 +1501,11 @@ impl Filesystem for NeedyFs {
       }
       return Ok(());
     }
-    let _had_writes = self.write_behind.has_written(fh).await;
+    let had_writes = self.write_behind.has_written(fh).await;
     self.write_behind.flush(fh).await.map_err(Errno::from)?;
+    if had_writes {
+      self.attr_cache.invalidate(inode).await;
+    }
     if self.config.lock_mode != FsLockMode::Remote {
       self.local_locks.unlock_owner(inode, lock_owner);
     }
@@ -1506,7 +1522,11 @@ impl Filesystem for NeedyFs {
     if HybridTmpOverlay::is_local_fh(fh) || SmallFileCache::is_local_fh(fh) {
       return Ok(());
     }
+    let had_writes = self.write_behind.has_written(fh).await;
     self.write_behind.flush(fh).await.map_err(Errno::from)?;
+    if had_writes {
+      self.attr_cache.invalidate(inode).await;
+    }
     self.client.fsync(inode, fh, datasync).await.map_err(Errno::from)
   }
 
@@ -1527,8 +1547,11 @@ impl Filesystem for NeedyFs {
       }
       return Ok(());
     }
-    let _had_writes = self.write_behind.has_written(fh).await;
+    let had_writes = self.write_behind.has_written(fh).await;
     let wb_res = self.write_behind.release(fh).await;
+    if had_writes {
+      self.attr_cache.invalidate(inode).await;
+    }
     self.prefetcher.release_handle(fh).await;
     if self.config.lock_mode != FsLockMode::Remote {
       self.local_locks.unlock_owner(inode, lock_owner);
