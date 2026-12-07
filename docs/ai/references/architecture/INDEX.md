@@ -54,3 +54,4 @@ Cross-cutting design decisions, shared vocabulary and project scope.
 | 2026-11-27 | [An agent platform's execution mesh over needy (proposed design)](2026-11-27-agent-platform-execution-mesh-design.md) | design |
 | 2026-11-27 | [Dynamic executor binding and runner brokers (proposed spec)](2026-11-27-dynamic-executor-binding-and-brokers-spec.md) | spec |
 | 2026-11-27 | [RBEP v1 (proposed spec)](2026-11-27-rbep-protocol-spec.md) | spec |
+| 2026-12-06 | [Boxide decoupling and end-user needy roadmap](2026-12-06-boxide-decoupling-and-needy-ux.md) | design |
