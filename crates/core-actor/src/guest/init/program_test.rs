@@ -133,19 +133,45 @@ fn the_driving_program_gets_image_path_and_actor_env_path_replaces_it() {
 
 // ROOT CAUSE:
 //
-// Without an actor-local `TMPDIR`, runtimes (such as Bun-bundled `opencode`)
-// extract temporary `.so`/`.node` binaries and caches into `/tmp`, which under
-// `host_fs` hybrid `/tmp` crosses WAN FUSE to the host's `/private/tmp`.
+// When a run has a hybrid `/tmp` mount, setting `TMPDIR` to actor-only
+// `/run/needy/tmp` breaks driving programs (such as Claude Code's
+// `$TMPDIR/claude-*-cwd` working-directory tracker) that pass `$TMPDIR` paths
+// into commands routed to an executor: the executor (for example, macOS where
+// `/run` does not exist) cannot write `/run/needy/tmp/...`.
 //
-// Before the fix, `environment()` did not set `TMPDIR`.
-// The fix defaults `TMPDIR` to `/run/needy/tmp` on actor-local tmpfs while
-// still allowing a profile's `actor.env` to override it.
+// Before the fix, `environment()` unconditionally set `TMPDIR=/run/needy/tmp`,
+// bypassing the hybrid `/tmp` mount.
+// The fix defaults `TMPDIR` to the hybrid `/tmp` mount target when present
+// (while `HybridTmpOverlay` keeps sockets, `.bun-*`, and `*.so`/`*.node`
+// actor-local), falls back to `/run/needy/tmp` when no hybrid `/tmp` mount is
+// configured, and still allows `actor.env` to override `TMPDIR`.
 #[test]
-fn the_driving_program_defaults_tmpdir_to_actor_local_tmpfs() {
+fn the_driving_program_defaults_tmpdir_to_hybrid_mount_or_actor_local_tmpfs() {
   let tmpdir = |config: &GetConfigResponse| environment(config, "/home/user").into_iter().rev().find(|(k, _)| k == "TMPDIR").map(|(_, v)| v);
   assert_eq!(tmpdir(&GetConfigResponse::default()).as_deref(), Some(ACTOR_TMPDIR));
 
+  let with_non_hybrid_mount = GetConfigResponse {
+    mounts: vec![needy_api_proto::v1::GuestMount {
+      target: "/tmp".into(),
+      hybrid_tmp: false,
+      ..Default::default()
+    }],
+    ..GetConfigResponse::default()
+  };
+  assert_eq!(tmpdir(&with_non_hybrid_mount).as_deref(), Some(ACTOR_TMPDIR));
+
+  let with_hybrid_tmp = GetConfigResponse {
+    mounts: vec![needy_api_proto::v1::GuestMount {
+      target: "/tmp".into(),
+      hybrid_tmp: true,
+      ..Default::default()
+    }],
+    ..GetConfigResponse::default()
+  };
+  assert_eq!(tmpdir(&with_hybrid_tmp).as_deref(), Some("/tmp"));
+
   let overridden = GetConfigResponse {
+    mounts: with_hybrid_tmp.mounts.clone(),
     env: [("TMPDIR".to_string(), "/tmp/custom".to_string())].into(),
     ..GetConfigResponse::default()
   };
