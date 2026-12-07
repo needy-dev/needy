@@ -5,7 +5,7 @@
 //! The gateway is mechanism only: each request ([`http`]) and tunnel
 //! ([`connect`]) runs the net domain's chain
 //! ([`needy_core::intercept::net::Chain`]: the allowlist, then chaos, which
-//! live in `needy_core::network` and `needy_core::chaos`), applies the
+//! live in `needy_core::network` and `needy_chaos`), applies the
 //! decision and records typed `net.*` and `fault.injected` events in the
 //! run's trace. A plain-HTTP request to a service's host (`NAME.needy`) goes
 //! to the service's URL, which this machine resolves: the gateway runs next
@@ -47,7 +47,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioIo;
-use needy_core::chaos::Injector;
+use needy_chaos::Injector;
 use needy_core::event::{Event, NetDeny};
 use needy_core::intercept::net::{Chain, NetContext, NetDecision, NetOutcome};
 use needy_core::network::Policy;
@@ -200,7 +200,7 @@ impl Gateway {
     Self {
       trace,
       network,
-      chain: Chain::new(&policy, injector),
+      chain: Chain::new(&policy, injector.map(|i| i as Arc<dyn needy_core::intercept::net::NetDecide + Send + Sync>)),
       policy,
       egress,
       upstream,

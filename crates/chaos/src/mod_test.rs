@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use needy_config::profile::{Chaos, FaultDomain, Profile};
 
 use super::*;
-use crate::intercept::exec::{Decision, ExecContext};
-use crate::intercept::net::{NetContext, NetDecide, NetDecision, NetOutcome};
-use crate::intercept::{exec, net as net_domain};
-use crate::rules::Rules;
-use crate::types::{Effect, Network, Outcome, Placement};
+use needy_core::intercept::exec::{Decision, ExecContext};
+use needy_core::intercept::net::{NetContext, NetDecide, NetDecision, NetOutcome};
+use needy_core::intercept::{exec, net as net_domain};
+use needy_core::rules::Rules;
+use needy_core::types::{Effect, Network, Outcome, Placement};
 
 fn chaos(yaml: &str) -> Chaos {
   serde_yaml::from_str(yaml).unwrap()

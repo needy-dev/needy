@@ -163,15 +163,29 @@ impl FromStr for ByteSize {
     let text = text.trim();
     let split = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
     let (number, unit) = text.split_at(split);
-    let number: f64 = number.parse().map_err(|_| ValueError(format!("invalid size {text:?}")))?;
-    let unit_bytes = match unit.trim() {
+    let unit_bytes: u64 = match unit.trim() {
+      "B" => 1,
+      "K" | "KiB" | "KB" => 1 << 10,
       "" | "M" | "MiB" | "MB" => MIB,
       "G" | "GiB" | "GB" => 1 << 30,
       "T" | "TiB" | "TB" => 1 << 40,
-      other => return Err(ValueError(format!("invalid size unit {other:?} in {text:?}; use MiB, GiB or TiB"))),
+      other => return Err(ValueError(format!("invalid size unit {other:?} in {text:?}; use B, KiB, MiB, GiB or TiB"))),
     };
+    if !number.contains('.') {
+      let exact: u64 = number.parse().map_err(|_| ValueError(format!("invalid size {text:?}")))?;
+      let bytes = exact.checked_mul(unit_bytes).ok_or_else(|| ValueError(format!("size {text:?} overflows u64")))?;
+      return Ok(Self { bytes });
+    }
+    let number: f64 = number.parse().map_err(|_| ValueError(format!("invalid size {text:?}")))?;
+    if !number.is_finite() || number < 0.0 {
+      return Err(ValueError(format!("invalid size {text:?}")));
+    }
+    let scaled = (number * unit_bytes as f64).round();
+    if !scaled.is_finite() || scaled < 0.0 || scaled >= u64::MAX as f64 {
+      return Err(ValueError(format!("size {text:?} overflows u64")));
+    }
     Ok(Self {
-      bytes: (number * unit_bytes as f64).round() as u64,
+      bytes: scaled as u64,
     })
   }
 }
@@ -187,7 +201,7 @@ impl<'de> Deserialize<'de> for ByteSize {
       }
 
       fn visit_u64<E: de::Error>(self, mib: u64) -> Result<ByteSize, E> {
-        Ok(ByteSize::from_mib(mib))
+        mib.checked_mul(MIB).map(|bytes| ByteSize { bytes }).ok_or_else(|| E::custom(format!("size {mib}MiB overflows u64")))
       }
 
       fn visit_str<E: de::Error>(self, text: &str) -> Result<ByteSize, E> {
@@ -392,14 +406,27 @@ impl Template {
     &self.0
   }
 
-  /// Replaces each `{name}` with its value; unknown placeholders stay as
-  /// written.
+  /// Replaces each `{name}` with its value in a single pass; unknown
+  /// placeholders stay as written, and substituted values are never re-expanded.
   pub fn render(&self, values: &[(&str, &str)]) -> String {
-    let mut text = self.0.clone();
-    for (name, value) in values {
-      text = text.replace(&format!("{{{name}}}"), value);
+    let mut out = String::with_capacity(self.0.len());
+    let mut rest = self.0.as_str();
+    while let Some(open) = rest.find('{') {
+      out.push_str(&rest[..open]);
+      let after_open = &rest[open + 1..];
+      if let Some(close) = after_open.find('}') {
+        let name = &after_open[..close];
+        if let Some((_, value)) = values.iter().find(|(k, _)| *k == name) {
+          out.push_str(value);
+          rest = &after_open[close + 1..];
+          continue;
+        }
+      }
+      out.push('{');
+      rest = after_open;
     }
-    text
+    out.push_str(rest);
+    out
   }
 }
 

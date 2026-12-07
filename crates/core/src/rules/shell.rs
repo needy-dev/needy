@@ -137,10 +137,10 @@ pub(super) fn is_assignment(word: &str) -> bool {
 /// Guest clipboard shim tool names installed under `/run/needy/tools`.
 const CLIPBOARD_TOOLS: &[&str] = &["xclip", "wl-paste"];
 /// Read-only text/probe utilities commonly piped with `xclip` or `wl-paste`
-/// by Linux TUIs such as Claude Code.
+/// by Linux TUIs such as Claude Code. Excludes scriptable tools (`awk`, `sed`)
+/// that can execute arbitrary commands or write files.
 const CLIPBOARD_FILTERS: &[&str] = &[
-  "grep", "egrep", "fgrep", "head", "tail", "cat", "tr", "sed", "awk", "wc", "base64", "cut", "test", "[", "true", "false", "command",
-  "which",
+  "grep", "egrep", "fgrep", "head", "tail", "cat", "tr", "wc", "base64", "cut", "test", "[", "true", "false", "which",
 ];
 
 /// Returns `true` when `argv` is an actor-intrinsic clipboard query: either a
@@ -176,6 +176,12 @@ fn is_clipboard_shell_script(script: &str) -> bool {
     let name = basename(program);
     if program.starts_with("/run/needy/tools/") || CLIPBOARD_TOOLS.contains(&name) {
       saw_clipboard = true;
+    } else if name == "command" {
+      // Only allow read-only `command -v` / `command -V` probes; bare
+      // `command <prog>` would bypass the filter allowlist.
+      if !matches!(cmd.get(1).map(String::as_str), Some("-v" | "-V")) {
+        return false;
+      }
     } else if !CLIPBOARD_FILTERS.contains(&name) {
       return false;
     }

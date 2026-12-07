@@ -73,6 +73,9 @@ impl Jail {
   /// Whether `path`, absolute or relative to the root, names the root or
   /// something under it, without following links.
   fn inside(&self, path: &str) -> bool {
+    if path.contains('\0') {
+      return false;
+    }
     let absolute = if path.starts_with('/') {
       normalize(path)
     } else {
@@ -85,6 +88,9 @@ impl Jail {
   /// inside the root by its absolute path, or a relative one that only
   /// goes down, so moving the link never makes it point out.
   fn link_inside(&self, target: &str, path: &str) -> bool {
+    if target.contains('\0') || path.contains('\0') {
+      return false;
+    }
     let target_inside = if target.starts_with('/') {
       self.inside(target)
     } else {

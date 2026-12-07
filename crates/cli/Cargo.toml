@@ -35,6 +35,7 @@ needy-api-server.workspace = true
 needy-common.workspace = true
 needy-config.workspace = true
 serde_yaml.workspace = true
+needy-chaos.workspace = true
 needy-core.workspace = true
 needy-core-actor.workspace = true
 # `--insecure-registry` hosts are checked as registry access reads them.

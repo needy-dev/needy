@@ -21,7 +21,7 @@ use crate::run::Run;
 /// latency, without the delays, is the `exec.decide` timing.
 async fn decide(run: &Run, ctx: &ExecContext, executor: Option<&str>) -> Decision {
   let started = std::time::Instant::now();
-  let decision = Chain::new(&run.profile, &run.injector, executor).decide(ctx);
+  let decision = Chain::new(&run.profile, run.injector.as_ref(), executor).decide(ctx);
   run.trace.time("exec.decide", started.elapsed());
   for fired in &decision.fired {
     run.emit(&Event::FaultInjected(fired.clone()));
@@ -210,8 +210,33 @@ fn changed_env(decision: &Decision, asked: &BTreeMap<String, String>) -> HashMap
 /// outside every path the instance's path map maps to, so that it is the
 /// actor's own path.
 pub(crate) fn unmapped(instance: &Instance, cwd: &str) -> bool {
-  let within = |to: &String| cwd == to || cwd.starts_with(&format!("{}/", to.trim_end_matches('/')));
-  !cwd.is_empty() && !instance.path_map.values().any(within)
+  if cwd.is_empty() {
+    return false;
+  }
+  let normalized = normalize_posix(cwd);
+  let within = |to: &String| {
+    let to_norm = normalize_posix(to);
+    normalized == to_norm || normalized.starts_with(&format!("{}/", to_norm.trim_end_matches('/')))
+  };
+  !instance.path_map.values().any(within)
+}
+
+/// Lexical POSIX path normalization (collapses `.`, `..`, and `//`).
+fn normalize_posix(path: &str) -> String {
+  if !path.starts_with('/') {
+    return path.trim_end_matches('/').to_string();
+  }
+  let mut parts: Vec<&str> = Vec::new();
+  for part in path.split('/') {
+    match part {
+      "" | "." => {}
+      ".." => {
+        parts.pop();
+      }
+      part => parts.push(part),
+    }
+  }
+  format!("/{}", parts.join("/"))
 }
 
 /// `value` through `path_map`, once, by the longest key that is a prefix of
@@ -233,7 +258,16 @@ fn map_prefix(value: &str, from: &str, to: &str) -> Option<String> {
   if value == from {
     return Some(to.to_string());
   }
-  value.strip_prefix(&format!("{}/", from.trim_end_matches('/'))).map(|rest| format!("{}/{rest}", to.trim_end_matches('/')))
+  let from_trimmed = from.trim_end_matches('/');
+  let to_trimmed = to.trim_end_matches('/');
+  if !from_trimmed.is_empty() && value == from_trimmed {
+    return Some(if to_trimmed.is_empty() {
+      "/".to_string()
+    } else {
+      to_trimmed.to_string()
+    });
+  }
+  value.strip_prefix(&format!("{from_trimmed}/")).map(|rest| format!("{to_trimmed}/{rest}"))
 }
 
 #[cfg(test)]

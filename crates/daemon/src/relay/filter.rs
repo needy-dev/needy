@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use needy_core::intercept::file::{self, StreamFilter};
+use needy_core::intercept::file::StreamFilter;
 use needy_core::types::Origin;
 
 use crate::run::Run;
@@ -24,5 +24,5 @@ pub fn install(run: &Run, origin: Origin, cwd: &str) -> Option<Arc<dyn StreamFil
     .into_iter()
     .find(|mount| mount.source.trim_end_matches('/') == source)
     .map_or_else(|| cwd.to_string(), |mount| mount.target);
-  Some(file::chain(&run.injector, cwd, &target))
+  Some(needy_chaos::sftp::file_chain(&run.injector, cwd, &target))
 }

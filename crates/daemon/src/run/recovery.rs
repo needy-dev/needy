@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use needy_chaos::{FaultState, Injector};
 use needy_config::profile::OnConflict;
-use needy_core::chaos::{FaultState, Injector};
 use needy_core::event::ExecutorRef;
 use needy_core::image::FeatureSyncFile;
 use needy_core::types::{ActorState, RunState};

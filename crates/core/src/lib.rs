@@ -8,7 +8,6 @@
 //! - [`pattern`]: command patterns, shared by rules, resolvers and chaos.
 //! - [`image`]: an image definition's build plan (steps, cache keys, the
 //!   image's `env` and `PATH`).
-//! - [`chaos`]: deterministic fault injection.
 //! - [`network`]: a network's policy at its gateway (allowlist, header
 //!   injection).
 //! - [`intercept`]: the interception domains (exec, net, file): each one's
@@ -18,7 +17,6 @@
 //!   them as JSON payloads.
 //! - [`report`]: a run's events rendered as markdown.
 
-pub mod chaos;
 pub mod event;
 pub mod image;
 pub mod intercept;

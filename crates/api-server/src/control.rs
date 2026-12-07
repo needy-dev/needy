@@ -334,7 +334,7 @@ pub struct FaultInfo {
   pub domain: String,
   /// The fault as YAML, as a profile's `chaos.faults` entry.
   pub fault_yaml: String,
-  pub source: needy_core::chaos::FaultSource,
+  pub source: needy_chaos::FaultSource,
   pub matched: u64,
   pub fired: u64,
 }
