@@ -121,6 +121,78 @@ pub mod exec_output {
         SignalUnsupported(::prost::alloc::string::String),
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FsEvent {
+    #[prost(enumeration="FsEventKind", tag="1")]
+    pub kind: i32,
+    #[prost(bytes="vec", tag="2")]
+    pub path: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes="vec", tag="3")]
+    pub old_path: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag="4")]
+    pub ino: u64,
+    #[prost(uint64, tag="5")]
+    pub parent_ino: u64,
+    #[prost(bytes="vec", tag="6")]
+    pub name: ::prost::alloc::vec::Vec<u8>,
+}
+/// Server → client on a file stream with `FsResponse.id == 0`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FsEventBatch {
+    #[prost(uint64, tag="1")]
+    pub seq: u64,
+    #[prost(message, repeated, tag="2")]
+    pub events: ::prost::alloc::vec::Vec<FsEvent>,
+}
+/// Client → server to toggle or tune host-side watching.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FsWatchControl {
+    #[prost(bool, tag="1")]
+    pub enabled: bool,
+    #[prost(uint32, tag="2")]
+    pub debounce_ms: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FsEventKind {
+    Unspecified = 0,
+    Create = 1,
+    Write = 2,
+    Remove = 3,
+    Rename = 4,
+    Chmod = 5,
+    Overflow = 6,
+}
+impl FsEventKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FS_EVENT_KIND_UNSPECIFIED",
+            Self::Create => "FS_EVENT_KIND_CREATE",
+            Self::Write => "FS_EVENT_KIND_WRITE",
+            Self::Remove => "FS_EVENT_KIND_REMOVE",
+            Self::Rename => "FS_EVENT_KIND_RENAME",
+            Self::Chmod => "FS_EVENT_KIND_CHMOD",
+            Self::Overflow => "FS_EVENT_KIND_OVERFLOW",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FS_EVENT_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "FS_EVENT_KIND_CREATE" => Some(Self::Create),
+            "FS_EVENT_KIND_WRITE" => Some(Self::Write),
+            "FS_EVENT_KIND_REMOVE" => Some(Self::Remove),
+            "FS_EVENT_KIND_RENAME" => Some(Self::Rename),
+            "FS_EVENT_KIND_CHMOD" => Some(Self::Chmod),
+            "FS_EVENT_KIND_OVERFLOW" => Some(Self::Overflow),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FsAttr {
     #[prost(uint64, tag="1")]
@@ -589,7 +661,7 @@ pub struct FsOk {
 pub struct FsRequest {
     #[prost(uint64, tag="1")]
     pub id: u64,
-    #[prost(oneof="fs_request::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25")]
+    #[prost(oneof="fs_request::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26")]
     pub body: ::core::option::Option<fs_request::Body>,
 }
 /// Nested message and enum types in `FsRequest`.
@@ -644,6 +716,8 @@ pub mod fs_request {
         CreateAndWrite(super::FsCreateAndWrite),
         #[prost(message, tag="25")]
         PrefetchTree(super::FsPrefetchTree),
+        #[prost(message, tag="26")]
+        WatchControl(super::FsWatchControl),
     }
 }
 /// Server → client on a file stream. The first response, with `id` 0, is
@@ -652,7 +726,7 @@ pub mod fs_request {
 pub struct FsResponse {
     #[prost(uint64, tag="1")]
     pub id: u64,
-    #[prost(oneof="fs_response::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15")]
+    #[prost(oneof="fs_response::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16")]
     pub body: ::core::option::Option<fs_response::Body>,
 }
 /// Nested message and enum types in `FsResponse`.
@@ -687,6 +761,8 @@ pub mod fs_response {
         Lock(super::FsLockReply),
         #[prost(message, tag="15")]
         PrefetchTree(super::FsPrefetchTreeReply),
+        #[prost(message, tag="16")]
+        FsEvents(super::FsEventBatch),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

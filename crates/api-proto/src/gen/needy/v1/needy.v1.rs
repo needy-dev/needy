@@ -164,6 +164,95 @@ pub struct ErrorDiagnostic {
     #[prost(map="string, string", tag="2")]
     pub facts: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
+/// A single filesystem change observed on the executor host.
+///
+/// Carries both path semantics (for trace/SDK consumers, inspired by e2b envd)
+/// and session-local inode metadata (for O(1) FUSE3 cache invalidation).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FsEvent {
+    #[prost(enumeration="FsEventKind", tag="1")]
+    pub kind: i32,
+    /// Path relative to the mount root (POSIX `/` separators).
+    #[prost(string, tag="2")]
+    pub path: ::prost::alloc::string::String,
+    /// Previous relative path when `kind == FS_EVENT_KIND_RENAME`.
+    #[prost(string, tag="3")]
+    pub old_path: ::prost::alloc::string::String,
+    /// Session-local inode if already tracked by `HostFs` (0 if unknown).
+    #[prost(uint64, tag="4")]
+    pub ino: u64,
+    /// Parent directory inode if tracked by `HostFs` (0 if unknown).
+    #[prost(uint64, tag="5")]
+    pub parent_ino: u64,
+    /// Final path component (filename) within `parent_ino`.
+    #[prost(string, tag="6")]
+    pub name: ::prost::alloc::string::String,
+}
+/// Server-initiated batch of debounced filesystem events sent on
+/// `FsService.Session` with `SessionResponse.id == 0`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FsEventBatch {
+    /// Monotonic per-session sequence number used by clients as a fence against
+    /// concurrent in-flight `Lookup`/`GetAttr` responses writing stale data back.
+    #[prost(uint64, tag="1")]
+    pub seq: u64,
+    #[prost(message, repeated, tag="2")]
+    pub events: ::prost::alloc::vec::Vec<FsEvent>,
+}
+/// Client-to-server control message to toggle or tune host-side watching on an
+/// active `FsService.Session`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FsWatchControl {
+    #[prost(bool, tag="1")]
+    pub enabled: bool,
+    /// Debounce coalescing window in milliseconds (0 uses server default).
+    #[prost(uint32, tag="2")]
+    pub debounce_ms: u32,
+}
+/// Kind of filesystem mutation observed on the executor host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FsEventKind {
+    Unspecified = 0,
+    Create = 1,
+    Write = 2,
+    Remove = 3,
+    Rename = 4,
+    Chmod = 5,
+    /// Watcher queue overflowed or coalesced a large burst (e.g. `git checkout`
+    /// or `pnpm install`); the client should clear its caches for this mount.
+    Overflow = 6,
+}
+impl FsEventKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FS_EVENT_KIND_UNSPECIFIED",
+            Self::Create => "FS_EVENT_KIND_CREATE",
+            Self::Write => "FS_EVENT_KIND_WRITE",
+            Self::Remove => "FS_EVENT_KIND_REMOVE",
+            Self::Rename => "FS_EVENT_KIND_RENAME",
+            Self::Chmod => "FS_EVENT_KIND_CHMOD",
+            Self::Overflow => "FS_EVENT_KIND_OVERFLOW",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FS_EVENT_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "FS_EVENT_KIND_CREATE" => Some(Self::Create),
+            "FS_EVENT_KIND_WRITE" => Some(Self::Write),
+            "FS_EVENT_KIND_REMOVE" => Some(Self::Remove),
+            "FS_EVENT_KIND_RENAME" => Some(Self::Rename),
+            "FS_EVENT_KIND_CHMOD" => Some(Self::Chmod),
+            "FS_EVENT_KIND_OVERFLOW" => Some(Self::Overflow),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FsAttr {
     #[prost(uint64, tag="1")]
@@ -236,6 +325,10 @@ pub struct FsMounted {
     /// True when the executor is case-insensitive (e.g. Windows NTFS default).
     #[prost(bool, tag="5")]
     pub case_insensitive: bool,
+    /// True when the executor is actively pushing `FsEventBatch` notifications
+    /// over this session stream (host FSEvents / inotify / ReadDirectoryChanges).
+    #[prost(bool, tag="6")]
+    pub watch_supported: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FsLookup {
@@ -646,7 +739,7 @@ pub struct FsPrefetchTreeReply {
 pub struct SessionRequest {
     #[prost(uint64, tag="1")]
     pub id: u64,
-    #[prost(oneof="session_request::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27")]
+    #[prost(oneof="session_request::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28")]
     pub body: ::core::option::Option<session_request::Body>,
 }
 /// Nested message and enum types in `SessionRequest`.
@@ -705,13 +798,15 @@ pub mod session_request {
         CreateAndWrite(super::FsCreateAndWrite),
         #[prost(message, tag="27")]
         PrefetchTree(super::FsPrefetchTree),
+        #[prost(message, tag="28")]
+        WatchControl(super::FsWatchControl),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionResponse {
     #[prost(uint64, tag="1")]
     pub id: u64,
-    #[prost(oneof="session_response::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17")]
+    #[prost(oneof="session_response::Body", tags="2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18")]
     pub body: ::core::option::Option<session_response::Body>,
 }
 /// Nested message and enum types in `SessionResponse`.
@@ -750,6 +845,8 @@ pub mod session_response {
         ForceUnmount(super::FsForceUnmount),
         #[prost(message, tag="17")]
         PrefetchTree(super::FsPrefetchTreeReply),
+        #[prost(message, tag="18")]
+        FsEvents(super::FsEventBatch),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

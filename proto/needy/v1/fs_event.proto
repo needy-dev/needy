@@ -1,0 +1,56 @@
+// EXPERIMENTAL / UNSTABLE
+//
+// Filesystem change-notification events pushed from executor hosts to clients
+// over bidirectional `FsService.Session` streams (and reusable by higher-level
+// watch/trace consumers).
+syntax = "proto3";
+
+package needy.v1;
+
+// Kind of filesystem mutation observed on the executor host.
+enum FsEventKind {
+  FS_EVENT_KIND_UNSPECIFIED = 0;
+  FS_EVENT_KIND_CREATE = 1;
+  FS_EVENT_KIND_WRITE = 2;
+  FS_EVENT_KIND_REMOVE = 3;
+  FS_EVENT_KIND_RENAME = 4;
+  FS_EVENT_KIND_CHMOD = 5;
+  // Watcher queue overflowed or coalesced a large burst (e.g. `git checkout`
+  // or `pnpm install`); the client should clear its caches for this mount.
+  FS_EVENT_KIND_OVERFLOW = 6;
+}
+
+// A single filesystem change observed on the executor host.
+//
+// Carries both path semantics (for trace/SDK consumers, inspired by e2b envd)
+// and session-local inode metadata (for O(1) FUSE3 cache invalidation).
+message FsEvent {
+  FsEventKind kind = 1;
+  // Path relative to the mount root (POSIX `/` separators).
+  string path = 2;
+  // Previous relative path when `kind == FS_EVENT_KIND_RENAME`.
+  string old_path = 3;
+  // Session-local inode if already tracked by `HostFs` (0 if unknown).
+  uint64 ino = 4;
+  // Parent directory inode if tracked by `HostFs` (0 if unknown).
+  uint64 parent_ino = 5;
+  // Final path component (filename) within `parent_ino`.
+  string name = 6;
+}
+
+// Server-initiated batch of debounced filesystem events sent on
+// `FsService.Session` with `SessionResponse.id == 0`.
+message FsEventBatch {
+  // Monotonic per-session sequence number used by clients as a fence against
+  // concurrent in-flight `Lookup`/`GetAttr` responses writing stale data back.
+  uint64 seq = 1;
+  repeated FsEvent events = 2;
+}
+
+// Client-to-server control message to toggle or tune host-side watching on an
+// active `FsService.Session`.
+message FsWatchControl {
+  bool enabled = 1;
+  // Debounce coalescing window in milliseconds (0 uses server default).
+  uint32 debounce_ms = 2;
+}

@@ -111,6 +111,7 @@ async fn run(
     n => n,
   };
   let case_sensitive = mounted.capabilities.iter().any(|c| c == "fs.case-sensitive");
+  let watch_supported = mounted.capabilities.iter().any(|c| c == "fs.watch");
   let _ = responses
     .send(Ok(SessionResponse {
       id: first.id,
@@ -120,6 +121,7 @@ async fn run(
         lock_mode: mounted.lock_mode,
         writable: !mounted.read_only,
         case_insensitive: !case_sensitive,
+        watch_supported,
       })),
     }))
     .await;
@@ -249,6 +251,14 @@ async fn send(sender: &StreamSender, state: &Mutex<State>, next: &AtomicU64, pen
 
 /// The needy reply for an RBEP response, once a whole request is answered.
 fn answer(state: &Mutex<State>, response: rbep::FsResponse) -> Option<SessionResponse> {
+  if response.id == 0
+    && let Some(body @ rbep::fs_response::Body::FsEvents(_)) = response.body
+  {
+    return Some(SessionResponse {
+      id: 0,
+      body: Some(response_body(body)),
+    });
+  }
   let mut state = lock(state);
   let pending = state.pending.remove(&response.id)?;
   let body = response.body?;
@@ -448,6 +458,10 @@ fn request_body(body: session_request::Body) -> Result<Option<rbep::fs_request::
       max_dirs: r.max_dirs,
       skip_names: r.skip_names.into_iter().map(name).collect(),
     }),
+    N::WatchControl(w) => B::WatchControl(rbep::FsWatchControl {
+      enabled: w.enabled,
+      debounce_ms: w.debounce_ms,
+    }),
     N::Mount(_) => return Err((ENOSYS, "a file session mounts once".into())),
     // Answered before translation.
     N::Ping(_) => return Ok(None),
@@ -526,6 +540,21 @@ fn response_body(body: rbep::fs_response::Body) -> session_response::Body {
           .collect(),
         files: Vec::new(),
       }),
+      B::FsEvents(batch) => N::FsEvents(v1::FsEventBatch {
+        seq: batch.seq,
+        events: batch
+          .events
+          .into_iter()
+          .map(|e| v1::FsEvent {
+            kind: e.kind,
+            path: String::from_utf8_lossy(&e.path).into_owned(),
+            old_path: String::from_utf8_lossy(&e.old_path).into_owned(),
+            ino: e.ino,
+            parent_ino: e.parent_ino,
+            name: String::from_utf8_lossy(&e.name).into_owned(),
+          })
+          .collect(),
+      }),
     })
   })();
   converted.unwrap_or_else(|(errno, message)| N::Error(v1::FsError { errno, message }))
@@ -588,4 +617,46 @@ fn error_response(id: u64, errno: i32, message: String) -> SessionResponse {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Empirical repro for F1: RBEP endpoint must negotiate `"fs.watch"` and
+  /// `answer()` must forward unsolicited `id == 0` `FsEvents` batches instead
+  /// of dropping them on `state.pending.remove(&0)`.
+  #[test]
+  fn repro_f1_rbep_forwards_unsolicited_fs_events_with_id_zero() {
+    let state = Mutex::new(State {
+      pending: HashMap::new(),
+      groups: HashMap::new(),
+    });
+    let wire = rbep::FsResponse {
+      id: 0,
+      body: Some(rbep::fs_response::Body::FsEvents(rbep::FsEventBatch {
+        seq: 7,
+        events: vec![rbep::FsEvent {
+          kind: v1::FsEventKind::Write as i32,
+          path: b"hello.txt".to_vec(),
+          old_path: Vec::new(),
+          ino: 42,
+          parent_ino: 1,
+          name: b"hello.txt".to_vec(),
+        }],
+      })),
+    };
+
+    let forwarded = answer(&state, wire).expect("id=0 FsEvents must be forwarded, not dropped");
+    assert_eq!(forwarded.id, 0);
+    match forwarded.body {
+      Some(session_response::Body::FsEvents(batch)) => {
+        assert_eq!(batch.seq, 7);
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].ino, 42);
+        assert_eq!(batch.events[0].name, "hello.txt");
+      }
+      other => panic!("expected FsEvents body, got {other:?}"),
+    }
+  }
 }
