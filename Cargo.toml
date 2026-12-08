@@ -43,7 +43,7 @@ bollard = { version = "0.21", features = ["buildkit", "time"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
-fuse3 = { version = "0.10", default-features = false, features = ["tokio-runtime", "unprivileged", "file-lock"] }
+fuser = { version = "0.19", default-features = false }
 flate2 = "1"
 gethostname = "1"
 glob-match = "0.2"

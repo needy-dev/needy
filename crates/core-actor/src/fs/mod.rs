@@ -192,16 +192,6 @@ pub fn bump_exec_epoch() {
   exec_epoch::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), "", "");
 }
 
-/// Legacy stamp helper kept until `fuse.rs` migrates to `ExecEpochCursor`.
-#[cfg(target_os = "linux")]
-pub fn read_exec_epoch() -> u64 {
-  use std::os::unix::fs::MetadataExt;
-  match std::fs::metadata(EXEC_EPOCH_PATH) {
-    Ok(meta) => meta.len().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((meta.mtime() as u64).wrapping_shl(32)) ^ (meta.mtime_nsec() as u64),
-    Err(_) => 0,
-  }
-}
-
 /// Detaches the FUSE mount at `target` so the kernel stops forwarding requests
 /// and the serving session exits cleanly.
 ///
