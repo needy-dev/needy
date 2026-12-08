@@ -87,7 +87,7 @@ pub(super) struct Accumulated {
   append: Vec<String>,
   wraps: Vec<String>,
   pub clear_env: bool,
-  pass: Vec<String>,
+  pub pass: Vec<String>,
   env_ops: Vec<EnvOps>,
   pub files: Vec<String>,
 }

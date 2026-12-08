@@ -200,10 +200,15 @@ fn executor_command(instance: Option<&Instance>, decision: &Decision) -> Executo
   }
 }
 
-/// The variables a decision sets or changes relative to `asked`; all of them
-/// when the decision clears the environment.
+/// The variables a decision sets or changes relative to `asked`, and those
+/// it forwards; all of them when the decision clears the environment.
 fn changed_env(decision: &Decision, asked: &BTreeMap<String, String>) -> HashMap<String, String> {
-  decision.env.iter().filter(|(k, v)| asked.get(*k) != Some(*v) || decision.clear_env).map(|(k, v)| (k.clone(), v.clone())).collect()
+  decision
+    .env
+    .iter()
+    .filter(|(k, v)| asked.get(*k) != Some(*v) || decision.clear_env || decision.forward.contains(*k))
+    .map(|(k, v)| (k.clone(), v.clone()))
+    .collect()
 }
 
 /// Whether the working directory `cwd` of a command on `instance` lies

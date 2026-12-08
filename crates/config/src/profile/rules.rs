@@ -130,6 +130,9 @@ pub struct EnvOps {
   pub unset: Vec<String>,
   /// Start from `pass` only, instead of the inherited environment.
   pub clear: bool,
+  /// With `clear`, the inherited variables kept. Without it, inherited
+  /// variables sent to the executor as they are, which otherwise receives only
+  /// the variables the rules change.
   pub pass: Vec<String>,
 }
 
