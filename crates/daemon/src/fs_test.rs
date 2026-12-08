@@ -18,9 +18,23 @@ async fn rpc(
   })
   .await
   .unwrap();
-  let resp = rx.message().await.unwrap().expect("expected session response");
-  assert_eq!(resp.id, id);
-  resp.body.expect("expected response body")
+  loop {
+    let resp = rx.message().await.unwrap().expect("expected session response");
+    if resp.id == 0 && matches!(resp.body, Some(session_response::Body::FsEvents(_))) {
+      continue;
+    }
+    assert_eq!(resp.id, id);
+    return resp.body.expect("expected response body");
+  }
+}
+
+async fn assert_stream_closed(rx: &mut tonic::Streaming<SessionResponse>) {
+  while let Some(resp) = rx.message().await.unwrap() {
+    assert!(
+      resp.id == 0 && matches!(resp.body, Some(session_response::Body::FsEvents(_))),
+      "expected stream EOF (or trailing id=0 FsEvents), got {resp:?}"
+    );
+  }
 }
 
 #[tokio::test]
@@ -168,7 +182,7 @@ async fn local_fs_session_roundtrip() {
   assert!(!workspace.path().join("hello.txt").exists());
 
   drop(tx);
-  assert!(rx.message().await.unwrap().is_none());
+  assert_stream_closed(&mut rx).await;
 }
 
 #[tokio::test]
@@ -328,7 +342,7 @@ async fn remote_runner_fs_task_roundtrip() {
   assert!(!workspace.path().join("created.txt").exists());
 
   drop(tx);
-  assert!(rx.message().await.unwrap().is_none());
+  assert_stream_closed(&mut rx).await;
 }
 
 #[tokio::test]
@@ -846,7 +860,7 @@ async fn executor_server_serves_fs_session_roundtrip() {
   }
 
   drop(tx);
-  assert!(rx.message().await.unwrap().is_none());
+  assert_stream_closed(&mut rx).await;
 
   cancel.cancel();
   tasks.close();
@@ -1178,7 +1192,7 @@ async fn linux_container_executor_fs_session_forwards_to_executor_server() {
   assert!(!container_ws.path().join("written.txt").exists());
 
   drop(tx);
-  assert!(rx.message().await.unwrap().is_none());
+  assert_stream_closed(&mut rx).await;
 
   // Also verify operator-level pool resolution (`pool.named("build")`).
   let op_client =
@@ -1206,7 +1220,7 @@ async fn linux_container_executor_fs_session_forwards_to_executor_server() {
     other => panic!("expected Mounted via pool.named, got {other:?}"),
   }
   drop(op_tx);
-  assert!(op_rx.message().await.unwrap().is_none());
+  assert_stream_closed(&mut op_rx).await;
 
   Runs::stop(&daemon, &run_info.id, Principal::Operator, StopMode::Now).await.unwrap();
   daemon.shutdown().await;
