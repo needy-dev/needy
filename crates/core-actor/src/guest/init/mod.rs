@@ -205,11 +205,13 @@ async fn boot(container: bool) -> Result<()> {
     });
   }
   identity::apply(&config);
-  // Mount parents before children (the daemon sorts mounts by target depth),
-  // while running sibling mounts at the same depth concurrently so broad
-  // `host_fs` trees do not serialize across WAN round-trips.
-  for group in mount_depth_groups(&config.mounts, |m| m.target.as_str()) {
-    let tasks = group.iter().map(|m| {
+  // Mount parents before children via a true ancestor-prefix DAG: each mount
+  // waits only for its own strict ancestor mounts (not unrelated mounts at
+  // shallower depths), maximizing concurrency across WAN round-trips.
+  let mount_results = mount_dag_concurrent(
+    &config.mounts,
+    |m| m.target.as_str(),
+    |m| {
       let client = &client;
       let mount = crate::sshfs::Mount {
         target: m.target.clone(),
@@ -221,17 +223,18 @@ async fn boot(container: bool) -> Result<()> {
         hybrid_tmp: m.hybrid_tmp,
         hybrid_tmp_dir: None,
       };
-      async move { (m, crate::fs::mount_workspace(client, &mount, user.uid, user.gid).await) }
-    });
-    for (m, result) in futures_util::future::join_all(tasks).await {
-      if let Err(e) = result {
-        if m.lazy && crate::fs::is_absent_remote_mount(&e) {
-          tracing::debug!("skipping absent optional host_fs mount {}: {e:#}", m.target);
-        } else if m.lazy {
-          tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
-        } else {
-          tracing::warn!("mount {}: {e:#}", m.target);
-        }
+      async move { crate::fs::mount_workspace(client, &mount, user.uid, user.gid).await }
+    },
+  )
+  .await;
+  for (m, result) in config.mounts.iter().zip(mount_results) {
+    if let Err(e) = result {
+      if m.lazy && crate::fs::is_absent_remote_mount(&e) {
+        tracing::debug!("skipping absent optional host_fs mount {}: {e:#}", m.target);
+      } else if m.lazy {
+        tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
+      } else {
+        tracing::warn!("mount {}: {e:#}", m.target);
       }
     }
   }
@@ -364,50 +367,122 @@ async fn boot(container: bool) -> Result<()> {
 /// Groups consecutive mounts that share the same normalized target path depth
 /// so each depth wave can mount concurrently while preserving parent-before-child
 /// ordering for nested mount targets.
-fn mount_depth_groups<T>(mounts: &[T], target: impl Fn(&T) -> &str) -> Vec<&[T]> {
-  let depth = |item: &T| std::path::Path::new(target(item)).components().count();
-  let mut groups = Vec::new();
-  let mut start = 0;
-  while start < mounts.len() {
-    let d = depth(&mounts[start]);
-    let mut end = start + 1;
-    while end < mounts.len() && depth(&mounts[end]) == d {
-      end += 1;
+/// Computes the strict ancestor mount indices for each mount target path.
+///
+/// Mount `j` is an ancestor of mount `i` iff `path(j)` is a strict path-prefix
+/// of `path(i)`. Using component-wise `Path::starts_with` avoids false prefix
+/// matches like `/tmp` vs `/tmp2` and handles trailing slashes identically.
+fn mount_ancestor_deps<T>(mounts: &[T], target: impl Fn(&T) -> &str) -> Vec<Vec<usize>> {
+  let paths: Vec<&std::path::Path> = mounts.iter().map(|m| std::path::Path::new(target(m))).collect();
+  let mut deps = vec![Vec::new(); mounts.len()];
+  for (i, p_i) in paths.iter().enumerate() {
+    for (j, p_j) in paths.iter().enumerate() {
+      if i != j && p_i.starts_with(p_j) && p_i != p_j {
+        deps[i].push(j);
+      }
     }
-    groups.push(&mounts[start..end]);
-    start = end;
   }
-  groups
+  deps
+}
+
+/// Executes `mount_fn` for every entry in `mounts` concurrently, delaying each
+/// mount only until its own strict ancestor mounts have finished.
+///
+/// Returns results in the same order as `mounts`.
+async fn mount_dag_concurrent<'a, T, R, F, Fut>(mounts: &'a [T], target: impl Fn(&T) -> &str, mount_fn: F) -> Vec<R>
+where
+  F: Fn(&'a T) -> Fut,
+  Fut: std::future::Future<Output = R>,
+{
+  let deps = mount_ancestor_deps(mounts, target);
+  let channels: Vec<(tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<bool>)> =
+    (0..mounts.len()).map(|_| tokio::sync::watch::channel(false)).collect();
+  let rxs: Vec<tokio::sync::watch::Receiver<bool>> = channels.iter().map(|(_, rx)| rx.clone()).collect();
+  let txs: Vec<tokio::sync::watch::Sender<bool>> = channels.into_iter().map(|(tx, _)| tx).collect();
+
+  let futs = mounts.iter().enumerate().map(|(i, m)| {
+    let mut dep_rxs: Vec<tokio::sync::watch::Receiver<bool>> = deps[i].iter().map(|&j| rxs[j].clone()).collect();
+    let tx = txs[i].clone();
+    let fut = mount_fn(m);
+    async move {
+      for rx in &mut dep_rxs {
+        let _ = rx.wait_for(|&done| done).await;
+      }
+      let res = fut.await;
+      tx.send_replace(true);
+      res
+    }
+  });
+  futures_util::future::join_all(futs).await
 }
 
 #[cfg(test)]
 mod tests {
   use needy_api_proto::v1::{GetConfigResponse, GuestSession, UpperLayer};
 
-  use super::{Session, mount_depth_groups};
+  use super::{Session, mount_ancestor_deps, mount_dag_concurrent};
   use crate::fs::is_absent_remote_mount;
 
   #[test]
-  fn mount_depth_groups_batches_siblings_and_preserves_parent_order() {
+  fn mount_ancestor_deps_tracks_only_true_path_ancestors() {
     let targets = [
       "/Users",
-      "/Applications",
       "/tmp",
-      "/var/folders",
-      "/private/tmp",
-      "/opt/homebrew",
-      "/home/agent/workspace",
-      "/private/var/folders",
+      "/tmp2",
+      "/home/agent/.claude/",
+      "/Users/dev/.config/agent/claude/",
+      "/Users/dev/work/project",
+      "/Users/dev/.config/agent/claude/skills/",
     ];
-    let groups = mount_depth_groups(&targets, |t| t);
-    assert_eq!(
-      groups,
-      vec![
-        &["/Users", "/Applications", "/tmp"][..],
-        &["/var/folders", "/private/tmp", "/opt/homebrew"][..],
-        &["/home/agent/workspace", "/private/var/folders"][..],
-      ]
-    );
+    let deps = mount_ancestor_deps(&targets, |t| t);
+    assert!(deps[0].is_empty());
+    assert!(deps[1].is_empty());
+    assert!(deps[2].is_empty(), "/tmp must not be treated as ancestor of /tmp2");
+    assert!(deps[3].is_empty(), "/home/agent/.claude/ has no mounted ancestor");
+    assert_eq!(deps[4], vec![0]);
+    assert_eq!(deps[5], vec![0]);
+    assert_eq!(deps[6], vec![0, 4]);
+  }
+
+  #[tokio::test]
+  async fn mount_dag_runs_unrelated_depths_concurrently_while_preserving_parent_order() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let targets = [
+      "/Users",
+      "/home/agent/.claude/",
+      "/Users/dev/.config/agent/claude/",
+      "/Users/dev/work/project",
+      "/Users/dev/.config/agent/claude/skills/",
+    ];
+    let finished = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t0 = Instant::now();
+    let results = mount_dag_concurrent(
+      &targets,
+      |t| t,
+      |t| {
+        let finished = Arc::clone(&finished);
+        let name = (*t).to_string();
+        async move {
+          tokio::time::sleep(Duration::from_millis(60)).await;
+          finished.lock().unwrap().push(name.clone());
+          name
+        }
+      },
+    )
+    .await;
+    let elapsed = t0.elapsed();
+
+    assert_eq!(results.len(), targets.len());
+    let order = finished.lock().unwrap();
+    let pos = |s: &str| order.iter().position(|x| x == s).unwrap();
+    assert!(pos("/Users") < pos("/Users/dev/.config/agent/claude/"));
+    assert!(pos("/Users") < pos("/Users/dev/work/project"));
+    assert!(pos("/Users/dev/.config/agent/claude/") < pos("/Users/dev/.config/agent/claude/skills/"));
+    // Critical path is 3 levels (/Users -> claude -> skills = 180ms), NOT 5
+    // serial depth waves (300ms).
+    assert!(elapsed < Duration::from_millis(260), "expected DAG concurrency (~180ms critical path), took {elapsed:?}");
   }
 
   #[test]
