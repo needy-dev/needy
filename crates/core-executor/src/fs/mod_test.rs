@@ -1715,3 +1715,245 @@ async fn host_fs_path_policy_enforces_excludes_symlinks_and_read_only() {
     v1::session_response::Body::Entry(_)
   ));
 }
+
+#[tokio::test]
+async fn serve_stream_pushes_fs_events_on_external_host_writes() {
+  let tmp = tempfile::tempdir().unwrap();
+  let tracked = tmp.path().join("tracked.txt");
+  std::fs::write(&tracked, b"v1").unwrap();
+
+  let (req_tx, req_rx) = mpsc::channel::<Result<v1::SessionRequest, &'static str>>(32);
+  let (resp_tx, mut resp_rx) = mpsc::channel::<v1::SessionResponse>(32);
+
+  let root_str = tmp.path().to_string_lossy().into_owned();
+  let server = tokio::spawn(HostFs::serve_stream(ReceiverStream::new(req_rx), resp_tx, HostFs::open_mount));
+
+  req_tx
+    .send(Ok(req(v1::session_request::Body::Mount(v1::FsMount {
+      executor: "local".into(),
+      source: root_str,
+      target: "/workspace".into(),
+      writable: true,
+      lock_mode: v1::FsLockMode::Local as i32,
+      exclude: Vec::new(),
+      read_only: Vec::new(),
+    }))))
+    .await
+    .unwrap();
+
+  let mounted_resp = resp_rx.recv().await.expect("mounted reply");
+  let Some(v1::session_response::Body::Mounted(mounted)) = mounted_resp.body else {
+    panic!("expected Mounted, got {:?}", mounted_resp.body);
+  };
+  assert!(mounted.watch_supported, "writable directory mount should advertise watch_supported");
+
+  // Lookup `tracked.txt` so HostFs assigns and tracks its session inode.
+  let lookup_req = req(v1::session_request::Body::Lookup(v1::FsLookup {
+    parent: ROOT_INO,
+    name: "tracked.txt".into(),
+  }));
+  let lookup_id = lookup_req.id;
+  req_tx.send(Ok(lookup_req)).await.unwrap();
+
+  let tracked_ino = loop {
+    let resp = resp_rx.recv().await.expect("lookup reply");
+    if resp.id == lookup_id {
+      let Some(v1::session_response::Body::Entry(entry)) = resp.body else {
+        panic!("expected Entry, got {:?}", resp.body);
+      };
+      break entry.attr.unwrap().ino;
+    }
+  };
+
+  // Give the OS watcher a brief moment to arm on macOS FSEvents / Linux inotify.
+  tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+  // Simulate an external host edit (e.g. macOS IDE or routed command).
+  std::fs::write(&tracked, b"v2-external").unwrap();
+
+  let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    while let Some(resp) = resp_rx.recv().await {
+      if resp.id == 0
+        && let Some(v1::session_response::Body::FsEvents(batch)) = resp.body
+        && let Some(ev) = batch.events.iter().find(|e| e.path == "tracked.txt")
+      {
+        return (batch.seq, ev.clone());
+      }
+    }
+    panic!("stream closed before FsEventBatch arrived");
+  })
+  .await
+  .expect("expected FsEventBatch within 5s after external host write");
+
+  assert!(received.0 >= 1);
+  assert_eq!(received.1.name, "tracked.txt");
+  assert_eq!(received.1.parent_ino, ROOT_INO);
+  assert_eq!(received.1.ino, tracked_ino);
+
+  // Verify WatchControl round-trip succeeds cleanly.
+  let ctrl_req = req(v1::session_request::Body::WatchControl(v1::FsWatchControl {
+    enabled: false,
+    debounce_ms: 50,
+  }));
+  let ctrl_id = ctrl_req.id;
+  req_tx.send(Ok(ctrl_req)).await.unwrap();
+  loop {
+    let resp = resp_rx.recv().await.expect("watch_control reply");
+    if resp.id == ctrl_id {
+      assert!(matches!(resp.body, Some(v1::session_response::Body::Ok(_))));
+      break;
+    }
+  }
+
+  drop(req_tx);
+  let _ = server.await;
+}
+
+#[tokio::test]
+async fn repro_f8_prefetch_tree_on_subdirectory_enforces_policy_and_records_full_rel_path() {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+  std::fs::write(dir.path().join("sub/secret.txt"), "top-secret").unwrap();
+  std::fs::write(dir.path().join("sub/visible.txt"), "hello").unwrap();
+
+  let policy = super::PathPolicy::new(dir.path(), vec!["sub/secret.txt".to_string()], Vec::new());
+  let fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
+
+  // Lookup `sub` to get its inode (`ino != ROOT_INO`).
+  let sub_resp = fs
+    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: "sub".into(),
+    })))
+    .await;
+  let Some(v1::session_response::Body::Entry(sub_entry)) = sub_resp.body else {
+    panic!("expected Entry for sub, got {:?}", sub_resp.body);
+  };
+  let sub_ino = sub_entry.attr.unwrap().ino;
+
+  // Call PrefetchTree rooted at `sub_ino` (non-root).
+  let pf_resp = fs
+    .handle(req(v1::session_request::Body::PrefetchTree(v1::FsPrefetchTree {
+      ino: sub_ino,
+      max_depth: 2,
+      max_dirs: 16,
+      skip_names: Vec::new(),
+      max_inline_file_bytes: 4096,
+      max_inline_total_bytes: 65536,
+    })))
+    .await;
+  let Some(v1::session_response::Body::PrefetchTree(reply)) = pf_resp.body else {
+    panic!("expected PrefetchTreeReply, got {:?}", pf_resp.body);
+  };
+  let names: Vec<&str> = reply.dirs.iter().flat_map(|d| d.entries.iter().map(|e| e.name.as_str())).collect();
+  assert!(!names.contains(&"secret.txt"), "excluded sub/secret.txt leaked via PrefetchTree(sub_ino): {names:?}");
+  assert!(names.contains(&"visible.txt"));
+  let (vis_ino, _, _) = fs.resolve_watch_inodes("sub/visible.txt");
+  assert_ne!(vis_ino, 0, "PrefetchTree(sub_ino) must record full relative path sub/visible.txt");
+}
+
+#[tokio::test]
+async fn repro_f7_self_echo_does_not_swallow_external_host_write_within_200ms() {
+  let dir = tempfile::tempdir().unwrap();
+  let file = dir.path().join("fmt.rs");
+  std::fs::write(&file, b"fn main(){}").unwrap();
+  let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+
+  // Guest opens and writes via HostFs.
+  let entry = match fs
+    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: "fmt.rs".into(),
+    })))
+    .await
+    .body
+  {
+    Some(v1::session_response::Body::Entry(e)) => e,
+    other => panic!("unexpected: {other:?}"),
+  };
+  let ino = entry.attr.unwrap().ino;
+  let fh = match fs
+    .handle(req(v1::session_request::Body::Open(v1::FsOpen {
+      ino,
+      flags: linux_flags::O_RDWR,
+      writeback: false,
+    })))
+    .await
+    .body
+  {
+    Some(v1::session_response::Body::Opened(o)) => o.fh,
+    other => panic!("unexpected: {other:?}"),
+  };
+  let _ = fs
+    .handle(req(v1::session_request::Body::Write(v1::FsWrite {
+      ino,
+      fh,
+      offset: 0,
+      data: b"fn main() { 1 }".to_vec(),
+    })))
+    .await;
+
+  // Immediately (<200ms) an external host formatter modifies the file to a different size/content.
+  std::fs::write(&file, b"fn main() {\n    let formatted = 1;\n}\n").unwrap();
+
+  // A state-aware self-echo filter must NOT suppress this external modification.
+  assert!(!fs.is_recent_self_echo("fmt.rs"), "external host write within 200ms of guest write was wrongly swallowed as self-echo");
+}
+
+#[tokio::test]
+async fn repro_f15b_watch_resolve_survives_external_host_dir_rename() {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir_all(dir.path().join("dir_a")).unwrap();
+  std::fs::write(dir.path().join("dir_a/file.txt"), b"v1").unwrap();
+  let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
+
+  // Guest tracks dir_a and dir_a/file.txt.
+  let dir_ino = match fs
+    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: ROOT_INO,
+      name: "dir_a".into(),
+    })))
+    .await
+    .body
+  {
+    Some(v1::session_response::Body::Entry(e)) => e.attr.unwrap().ino,
+    other => panic!("unexpected: {other:?}"),
+  };
+  let file_ino = match fs
+    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
+      parent: dir_ino,
+      name: "file.txt".into(),
+    })))
+    .await
+    .body
+  {
+    Some(v1::session_response::Body::Entry(e)) => e.attr.unwrap().ino,
+    other => panic!("unexpected: {other:?}"),
+  };
+
+  // External host renames dir_a -> dir_b and edits dir_b/file.txt.
+  std::fs::rename(dir.path().join("dir_a"), dir.path().join("dir_b")).unwrap();
+  std::fs::write(dir.path().join("dir_b/file.txt"), b"v2").unwrap();
+
+  let (resolved_ino, resolved_parent, name) = fs.resolve_watch_inodes("dir_b/file.txt");
+  assert_eq!(name, "file.txt");
+  assert_eq!(resolved_ino, file_ino, "must resolve tracked inode even after external host directory rename");
+  assert_eq!(resolved_parent, dir_ino, "must resolve tracked parent dir inode after external rename");
+}
+
+#[test]
+fn watch_overflow_folds_large_bursts_into_single_overflow_event() {
+  let burst: Vec<v1::FsEvent> = (0..super::watch::MAX_BATCH_EVENTS + 10)
+    .map(|i| v1::FsEvent {
+      kind: v1::FsEventKind::Write as i32,
+      path: format!("file-{i}.txt"),
+      old_path: String::new(),
+      ino: i as u64 + 2,
+      parent_ino: ROOT_INO,
+      name: format!("file-{i}.txt"),
+    })
+    .collect();
+  let folded = super::watch::fold_events_for_test(burst);
+  assert_eq!(folded.len(), 1);
+  assert_eq!(folded[0].kind, v1::FsEventKind::Overflow as i32);
+}
