@@ -65,6 +65,9 @@ indicatif = { version = "0.18.6", default-features = false, features = ["unicode
 jsonc-parser = { version = "0.34", features = ["serde"] }
 libc = "0.2"
 nix = { version = "0.30", features = ["signal"] }
+# Cross-platform host filesystem watcher (macOS FSEvents, Linux inotify,
+# Windows ReadDirectoryChanges) for pushing `FsEventBatch` invalidations.
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 # ELF headers only: the daemon checks that a guest needy is a static Linux
 # executable for the actors' architecture.
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }

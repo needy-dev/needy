@@ -236,6 +236,16 @@ impl PassthroughFs {
     self.root_attr
   }
 
+  /// O(1) reverse lookup of a tracked FUSE inode from a live host path via
+  /// `lstat` -> `(dev, ino)` in `InodeStore.by_key`.
+  pub(crate) fn lookup_ino_by_host_path(&self, path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let key: DevIno = (meta.dev(), meta.ino());
+    let store = self.inodes.read().unwrap_or_else(|e| e.into_inner());
+    store.by_key.get(&key).copied()
+  }
+
   pub(crate) fn case_insensitive(&self) -> bool {
     false
   }

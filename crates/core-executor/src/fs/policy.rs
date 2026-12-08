@@ -185,6 +185,20 @@ impl InodePaths {
     self.entries.get(&ino).map(|e| e.rel_path.as_str())
   }
 
+  /// Reverse-looks up a tracked session inode by its mount-relative POSIX path.
+  pub(crate) fn find_ino(&self, rel_path: &str, case_insensitive: bool) -> Option<u64> {
+    let target = rel_path.trim_matches('/');
+    if target.is_empty() {
+      return Some(ROOT_INO);
+    }
+    if case_insensitive {
+      let lower = target.to_lowercase();
+      self.entries.iter().find_map(|(&ino, e)| (e.rel_path.to_lowercase() == lower).then_some(ino))
+    } else {
+      self.entries.iter().find_map(|(&ino, e)| (e.rel_path == target).then_some(ino))
+    }
+  }
+
   pub(crate) fn record(&mut self, ino: u64, rel_path: String) {
     if ino == ROOT_INO {
       return;
@@ -216,18 +230,66 @@ impl InodePaths {
     }
   }
 
-  pub(crate) fn apply_rename(&mut self, old_rel: &str, new_rel: &str, exchange: bool) {
-    let old_prefix = format!("{old_rel}/");
-    let new_prefix = format!("{new_rel}/");
+  pub(crate) fn remove_path(&mut self, rel: &str, case_insensitive: bool) {
+    let target = rel.trim_matches('/');
+    if target.is_empty() {
+      return;
+    }
+    if case_insensitive {
+      let lower = target.to_lowercase();
+      self.entries.retain(|&ino, e| ino == ROOT_INO || e.rel_path.to_lowercase() != lower);
+    } else {
+      self.entries.retain(|&ino, e| ino == ROOT_INO || e.rel_path != target);
+    }
+  }
+
+  pub(crate) fn apply_rename(&mut self, old_rel: &str, new_rel: &str, exchange: bool, case_insensitive: bool) {
+    let eq = |a: &str, b: &str| {
+      if case_insensitive {
+        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+      } else {
+        a == b
+      }
+    };
+    let strip_dir_prefix = |path: &str, dir: &str| -> Option<String> {
+      let prefix = format!("{dir}/");
+      if case_insensitive {
+        if path.len() > prefix.len() && path.to_lowercase().starts_with(&prefix.to_lowercase()) {
+          // Safe because we only need the suffix after `dir/`; fallback to char-level match.
+          let mut chars_p = path.chars();
+          let mut matched = true;
+          for dc in prefix.chars() {
+            match chars_p.next() {
+              Some(pc) if pc.to_lowercase().eq(dc.to_lowercase()) => {}
+              _ => {
+                matched = false;
+                break;
+              }
+            }
+          }
+          if matched {
+            return Some(chars_p.as_str().to_string());
+          }
+        }
+        None
+      } else {
+        path.strip_prefix(&prefix).map(str::to_string)
+      }
+    };
+
+    if !exchange {
+      // Remove any overwritten target entry before moving `old_rel` into `new_rel`.
+      self.remove_path(new_rel, case_insensitive);
+    }
     for entry in self.entries.values_mut() {
-      if entry.rel_path == old_rel {
+      if eq(&entry.rel_path, old_rel) {
         entry.rel_path = new_rel.to_string();
-      } else if let Some(rest) = entry.rel_path.strip_prefix(&old_prefix) {
+      } else if let Some(rest) = strip_dir_prefix(&entry.rel_path, old_rel) {
         entry.rel_path = format!("{new_rel}/{rest}");
       } else if exchange {
-        if entry.rel_path == new_rel {
+        if eq(&entry.rel_path, new_rel) {
           entry.rel_path = old_rel.to_string();
-        } else if let Some(rest) = entry.rel_path.strip_prefix(&new_prefix) {
+        } else if let Some(rest) = strip_dir_prefix(&entry.rel_path, new_rel) {
           entry.rel_path = format!("{old_rel}/{rest}");
         }
       }
