@@ -417,7 +417,7 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
       if interactive {
         // Keep the run ID out of the driving program's terminal output.
         output::message(format!("run {}", run.run_id));
-        return attach(&connection, run.run_id, true, false, &detach_keys, clipboard.into(), !no_paste_files, ctx).await;
+        return attach(&selection, run.run_id, true, false, &detach_keys, clipboard.into(), !no_paste_files, ctx).await;
       }
       outln!("{}", run.run_id)?;
     }
@@ -457,10 +457,11 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
       no_paste_files,
     } => {
       let progress = output::Progress::new(ctx.connection_feedback(), "Connecting for run attachment...");
-      let connection = ctx.connect().await?;
+      let selection = crate::connection::resolve(ctx)?;
+      let connection = selection.connect().await?;
       let run = crate::runs::select(&connection, run, ctx).await?;
       progress.finish();
-      return attach(&connection, run, !no_replay, read_only, &detach_keys, clipboard.into(), !no_paste_files, ctx).await;
+      return attach(&selection, run, !no_replay, read_only, &detach_keys, clipboard.into(), !no_paste_files, ctx).await;
     }
     Command::Logs { run, follow } => {
       let progress = output::Progress::new(ctx.connection_feedback(), "Fetching run logs");
@@ -523,7 +524,7 @@ fn workspace_line(workspace: &v1::RunWorkspace, profile: &needy_config::profile:
 /// Connects the local terminal to a run through the ordinary process relay.
 #[allow(clippy::too_many_arguments)]
 async fn attach(
-  connection: &needy_api_client::Client,
+  selection: &crate::connection::Resolved,
   run: String,
   replay: bool,
   read_only: bool,
@@ -543,7 +544,7 @@ async fn attach(
     clipboard,
     paste_files,
   };
-  super::proc::attach::relay(connection, request, options, ctx).await
+  super::proc::attach::relay(selection, request, options, ctx).await
 }
 
 #[cfg(test)]

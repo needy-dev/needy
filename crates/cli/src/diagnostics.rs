@@ -56,6 +56,10 @@ impl Error {
     self.cause = Some(cause.into());
     self
   }
+
+  pub fn reason(&self) -> &'static str {
+    self.reason
+  }
 }
 
 #[derive(Serialize)]
@@ -121,7 +125,13 @@ pub fn render_in(error: &anyhow::Error, format: Format, context: Option<&crate::
         .push(check("Inspect `needy daemon service status`; start or install the local service, or use `needy daemon serve`."));
       break;
     }
-    if let Some(api) = cause.downcast_ref::<needy_api_client::Error>() {
+    let api = cause.downcast_ref::<needy_api_client::Error>().or_else(|| {
+      cause.downcast_ref::<needy_core_executor::relay::Error>().and_then(|err| match err {
+        needy_core_executor::relay::Error::Client(api) => Some(api),
+        _ => None,
+      })
+    });
+    if let Some(api) = api {
       use needy_api_client::Kind;
       let (reason, check) = match api.kind() {
         Kind::Unauthenticated => (

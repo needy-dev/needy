@@ -62,8 +62,20 @@ impl Resolved {
   }
 
   pub async fn connect(&self) -> Result<Client> {
+    self.connect_with(false).await
+  }
+
+  /// Connects with HTTP/2 keepalive enabled for long-lived streams such as
+  /// interactive terminal attachments.
+  pub async fn connect_kept_alive(&self) -> Result<Client> {
+    self.connect_with(true).await
+  }
+
+  async fn connect_with(&self, keep_alive: bool) -> Result<Client> {
     let client = match (&self.address, &self.proxy_command) {
+      (Some(address), None) if keep_alive => Client::connect_kept_alive(address).await,
       (Some(address), None) => Client::connect(address).await,
+      (None, Some(command)) if keep_alive => crate::proxy_command::connect_kept_alive(command.clone()).await,
       (None, Some(command)) => crate::proxy_command::connect(command.clone()).await,
       _ => bail!("the selected connection has no valid transport"),
     }

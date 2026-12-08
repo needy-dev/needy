@@ -494,6 +494,7 @@ impl Bound {
       let auth = AuthLayer::new(credentials).owner(owner_uid);
       let router = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(30)))
         .http2_adaptive_window(Some(true))
         .initial_stream_window_size(Some(16 * 1024 * 1024))
         .initial_connection_window_size(Some(32 * 1024 * 1024))
