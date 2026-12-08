@@ -884,3 +884,8 @@ mod credit {
     assert_eq!(*held.last().unwrap(), window, "the server lost session credit:\n{report}");
   }
 }
+
+#[test]
+fn repro_f1_rbep_advertises_fs_watch_capability() {
+  assert!(super::WANTED.contains(&"fs.watch"), "RBEP client Hello must request fs.watch capability so remote endpoints stream FsEventBatch");
+}

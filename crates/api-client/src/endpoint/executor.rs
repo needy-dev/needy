@@ -38,6 +38,7 @@ const WANTED: &[&str] = &[
   "fs.case-sensitive",
   "fs.unlink-open",
   "fs.rename-replace-open",
+  "fs.watch",
 ];
 
 /// Stdin is sent in pieces no larger than this, well under any frame limit.

@@ -3,6 +3,8 @@ syntax = "proto3";
 
 package needy.v1;
 
+import "needy/v1/fs_event.proto";
+
 // FsService carries a multiplexed workspace filesystem session between an
 // actor's FUSE3 client and the control daemon (which routes and intercepts
 // operations before forwarding to the target executor's FS server).
@@ -79,6 +81,9 @@ message FsMounted {
   bool writable = 4;
   // True when the executor is case-insensitive (e.g. Windows NTFS default).
   bool case_insensitive = 5;
+  // True when the executor is actively pushing `FsEventBatch` notifications
+  // over this session stream (host FSEvents / inotify / ReadDirectoryChanges).
+  bool watch_supported = 6;
 }
 
 message FsLookup {
@@ -388,6 +393,7 @@ message SessionRequest {
     FsPing ping = 25;
     FsCreateAndWrite create_and_write = 26;
     FsPrefetchTree prefetch_tree = 27;
+    FsWatchControl watch_control = 28;
   }
 }
 
@@ -410,5 +416,6 @@ message SessionResponse {
     FsPong pong = 15;
     FsForceUnmount force_unmount = 16;
     FsPrefetchTreeReply prefetch_tree = 17;
+    FsEventBatch fs_events = 18;
   }
 }

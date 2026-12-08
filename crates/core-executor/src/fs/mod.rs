@@ -577,6 +577,7 @@ impl HostFs {
       lock_mode: self.inner.lock_mode as i32,
       writable: self.inner.writable,
       case_insensitive: self.inner.case_insensitive,
+      watch_supported: false,
     }
   }
 
@@ -786,7 +787,7 @@ fn file_root_request(body: &mut v1::session_request::Body, file_ino: u64) -> Res
       return Ok(());
     }
     Req::Readlink(_) => return Err(fs_err(errno::EINVAL, "single-file mount is not a symlink")),
-    Req::Mount(_) | Req::Ping(_) => unreachable!("handled on async fast path"),
+    Req::Mount(_) | Req::Ping(_) | Req::WatchControl(_) => unreachable!("handled on async fast path"),
     Req::Lookup(_)
     | Req::Readdirplus(_)
     | Req::Create(_)
@@ -816,7 +817,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
   let generation = inner.generation;
 
   match body {
-    Req::Mount(_) | Req::Ping(_) => unreachable!("handled on async fast path"),
+    Req::Mount(_) | Req::Ping(_) | Req::WatchControl(_) => unreachable!("handled on async fast path"),
     Req::Lookup(r) => {
       let name = FileName::parse(&r.name)?;
       let child_rel = child_rel_of(inner, r.parent, name.as_str());

@@ -22,7 +22,7 @@ fn rbep_schema_names_nothing_of_needy() {
     }
     checked += 1;
   }
-  assert_eq!(checked, 3, "session.proto, exec.proto and fs.proto");
+  assert_eq!(checked, 4, "session.proto, exec.proto, fs.proto and fs_event.proto");
 }
 
 // The gRPC binding wraps each frame in `SessionRequest`; the WebSocket and
