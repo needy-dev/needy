@@ -373,8 +373,12 @@ message EndRunResponse {
   repeated string ended = 2;
 }
 
-// An exec: its start or attach comes on the task's own stream.
-message ExecTask {}
+// An exec: its start or attach comes on the task's own stream, and may also be
+// piggybacked in `initial` so a supporting runner can spawn immediately and
+// open the task stream with `TaskId` + `Started` in a single WAN RTT.
+message ExecTask {
+  ExecRequest initial = 1;
+}
 
 // The result of a task answered on the control stream.
 message TaskResult {

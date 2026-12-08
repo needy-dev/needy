@@ -510,3 +510,135 @@ commands: [{ match: "**", to: project }]
   setup.proxy.restore();
   setup.connected().await;
 }
+
+/// Empirical WAN RTT benchmark & regression test for `ExecTask.initial`
+/// piggyback: puts an 80ms one-way (160ms RTT) latency proxy between the
+/// control daemon and runner and
+/// proves that `ExecStream::start` completes in ~1 RTT (~165ms) rather than
+/// 2 RTTs (~330ms).
+#[tokio::test]
+async fn piggyback_exec_completes_in_single_wan_rtt() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::{UnixListener, UnixStream};
+
+  let one_way = Duration::from_millis(80); // 160ms WAN RTT
+  let served = testing::serve(testing::daemon().await, Some(CONTROL_TOKEN)).await;
+  let upstream_path = served.endpoint.strip_prefix("unix:").expect("unix endpoint").to_string();
+  let proxy_path = served.dir().join("wan-proxy.sock");
+  let listener = UnixListener::bind(&proxy_path).unwrap();
+  let proxy_stop = CancellationToken::new();
+  let stop_accept = proxy_stop.clone();
+
+  // True pipelined propagation-delay forwarder: each chunk is delivered
+  // `delay` after it was read, in FIFO order, without head-of-line blocking
+  // subsequent reads (modeling real fiber propagation delay).
+  let forward_delayed = |mut reader: tokio::net::unix::OwnedReadHalf, mut writer: tokio::net::unix::OwnedWriteHalf, delay: Duration| async move {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    let writer_task = tokio::spawn(async move {
+      while let Some((deliver_at, chunk)) = rx.recv().await {
+        tokio::time::sleep_until(deliver_at).await;
+        if writer.write_all(&chunk).await.is_err() {
+          break;
+        }
+      }
+    });
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+      let n = match reader.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => n,
+      };
+      if tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec())).is_err() {
+        break;
+      }
+    }
+    drop(tx);
+    let _ = writer_task.await;
+  };
+
+  let proxy_task = tokio::spawn(async move {
+    loop {
+      let accepted = tokio::select! {
+        res = listener.accept() => res,
+        () = stop_accept.cancelled() => break,
+      };
+      let Ok((client_stream, _)) = accepted else {
+        break;
+      };
+      let upstream_path = upstream_path.clone();
+      tokio::spawn(async move {
+        let Ok(server_stream) = UnixStream::connect(&upstream_path).await else {
+          return;
+        };
+        let (cr, cw) = client_stream.into_split();
+        let (sr, sw) = server_stream.into_split();
+        tokio::join!(forward_delayed(cr, sw, one_way), forward_delayed(sr, cw, one_way));
+      });
+    }
+  });
+
+  let state = tempfile::tempdir().unwrap();
+  let token = operator(&served)
+    .runners()
+    .create_join_token(CreateJoinTokenRequest {
+      ttl_ms: 60_000,
+      uses: 1,
+      ..Default::default()
+    })
+    .await
+    .unwrap()
+    .into_inner()
+    .token;
+
+  let config = Config {
+    state_dir: state.path().to_path_buf(),
+    control: Some(format!("unix:{}", proxy_path.display())),
+    join_token: Some(token),
+    credential: None,
+    name: "wan-mac".into(),
+    capabilities: crate::testing::capabilities("executor(native)"),
+    labels: BTreeMap::new(),
+    grace: crate::runner::DISCONNECT_GRACE,
+    activity_hook: None,
+    ephemeral: false,
+    actor: None,
+  };
+  let runner = Runner::start(config).await.unwrap();
+  let stop = CancellationToken::new();
+  let runner_task = tokio::spawn(runner.serve(stop.clone()));
+  let client = operator(&served);
+  eventually("wan runner connects", async || list(&client, "wan-mac").await.is_ok()).await;
+
+  // Warm one command so HTTP/2 connection is steady-state.
+  let warm = ExecStream::start(&client, on_runner("wan-mac", &["true"])).await.unwrap().run(None).await.unwrap();
+  assert_eq!(warm.exit.code, Some(0));
+
+  let mut start_ms = Vec::new();
+  let mut total_ms = Vec::new();
+  for _ in 0..8 {
+    let t0 = std::time::Instant::now();
+    let stream = ExecStream::start(&client, on_runner("wan-mac", &["true"])).await.unwrap();
+    let t_start = t0.elapsed();
+    let out = stream.run(None).await.unwrap();
+    let t_total = t0.elapsed();
+    assert_eq!(out.exit.code, Some(0));
+    start_ms.push(t_start.as_secs_f64() * 1000.0);
+    total_ms.push(t_total.as_secs_f64() * 1000.0);
+  }
+  start_ms.sort_by(|a, b| a.total_cmp(b));
+  total_ms.sort_by(|a, b| a.total_cmp(b));
+  let p50_start = start_ms[start_ms.len() / 2];
+  let p50_total = total_ms[total_ms.len() / 2];
+  eprintln!(
+    "[160ms WAN RTT bench] ExecStream::start p50={p50_start:.1}ms (min={:.1}ms max={:.1}ms) | full start+exit p50={p50_total:.1}ms",
+    start_ms[0],
+    start_ms[start_ms.len() - 1]
+  );
+  // With 160ms RTT: 2-RTT doorbell takes >= 320ms; 1-RTT piggyback completes in ~165-190ms.
+  assert!(p50_start < 250.0, "expected 1-RTT piggyback start (<250ms at 160ms RTT), got p50={p50_start:.1}ms");
+
+  stop.cancel();
+  proxy_stop.cancel();
+  let _ = runner_task.await;
+  let _ = proxy_task.await;
+}

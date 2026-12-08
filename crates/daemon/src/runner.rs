@@ -743,7 +743,7 @@ impl Dialer {
       let service = self.service.clone();
       let stop = stop.clone();
       match kind {
-        runner_task::Kind::Exec(_) => {
+        runner_task::Kind::Exec(exec_task) => {
           if let Some(hook) = &self.activity_hook {
             hook.trigger();
           }
@@ -754,7 +754,7 @@ impl Dialer {
           let ended = self.ended.clone();
           let hook = self.activity_hook.clone();
           self.tasks.spawn(async move {
-            if let Some(Err(e)) = stop.run_until_cancelled(exec(client, service, id, bound_run, ended, hook)).await {
+            if let Some(Err(e)) = stop.run_until_cancelled(exec(client, service, id, exec_task.initial, bound_run, ended, hook)).await {
               tracing::warn!("runner {name}: exec task {id}: {e:#}");
             }
           });
@@ -915,10 +915,38 @@ fn task_error(status: &tonic::Status) -> TaskError {
 /// responses back up. When the control plane leaves the stream, or the
 /// connection ends, a persistent runner follows ordinary stream semantics;
 /// a private client holder preserves the process under its invocation owner.
+fn exec_request_allowed_for_bound_run(
+  request: &needy_api_client::proto::v1::ExecRequest,
+  run: &str,
+  ended: &AtomicBool,
+  service: &ExecutorService,
+) -> bool {
+  use needy_api_client::proto::v1::exec_request::Payload;
+  match &request.payload {
+    Some(Payload::Start(start)) => !ended.load(Ordering::SeqCst) && start.run_id == run && start.runner.is_empty(),
+    Some(Payload::LimitedStart(limited)) => {
+      limited.start.as_ref().is_some_and(|start| !ended.load(Ordering::SeqCst) && start.run_id == run && start.runner.is_empty())
+    }
+    Some(Payload::Attach(attach)) => {
+      attach.run_id == run || service.host.list().iter().any(|p| p.id == attach.process_id && p.run_id == run)
+    }
+    _ => true,
+  }
+}
+
+/// Opens the task stream for `id`, feeds the control plane's `ExecRequest`s
+/// into `service` and sends the resulting `ExecResponse`s (or refusal) back up.
+///
+/// When `initial` was piggybacked on `ExecTask`, `service.open` begins
+/// immediately while the `Task` gRPC stream is still opening so `TaskId` and
+/// `Started` (plus fast command output/exit) ride the same initial WAN flight
+/// (1 RTT instead of 2).
+#[allow(clippy::too_many_arguments)]
 async fn exec(
   client: Client,
   service: ExecutorService,
   id: u64,
+  initial: Option<needy_api_client::proto::v1::ExecRequest>,
   bound_run: Option<String>,
   ended: Arc<AtomicBool>,
   activity_hook: Option<Arc<ActivityHook>>,
@@ -928,57 +956,82 @@ async fn exec(
     payload: Some(task_request::Payload::TaskId(id)),
   };
   up.send(named).await.context("the task stream closed")?;
-  let mut down = client.runners().task(ReceiverStream::new(rx)).await.map_err(needy_api_client::Error::from)?.into_inner();
-  // Set once the control plane's side ends or fails, so the output below
-  // stops with it.
+
   let left = CancellationToken::new();
   let (requests, inbound) = mpsc::channel(RESULTS);
+  let preserve = bound_run.is_some();
+
+  // If the control plane piggybacked the initial `ExecRequest` on `ExecTask`,
+  // validate and enqueue it immediately so `relay` can spawn the process
+  // concurrently with `client.runners().task(...)`.
+  let had_initial = initial.is_some();
+  let mut initial_denied = false;
+  if let Some(first) = initial {
+    if let Some(run) = &bound_run
+      && !exec_request_allowed_for_bound_run(&first, run, &ended, &service)
+    {
+      let error = ControlError::denied("exec does not belong to this client execution invocation");
+      let _ = up
+        .send(TaskRequest {
+          payload: Some(task_request::Payload::Error(task_error(&error.into()))),
+        })
+        .await;
+      initial_denied = true;
+    } else {
+      let _ = requests.send(Ok(first)).await;
+    }
+  }
+
   // NOTICE: the control plane's side is read until it ends, even after the
   // exec ended or was refused: dropping it would reset the stream, and the
   // reset can overtake the last responses (the refusal, the exit) still on
   // their way up.
-  let preserve = bound_run.is_some();
   let pump = {
     let left = left.clone();
     let up = up.clone();
-    let host = service.host.clone();
+    let service = service.clone();
     let activity_hook = activity_hook.clone();
     async move {
+      let mut down = match client.runners().task(ReceiverStream::new(rx)).await {
+        Ok(resp) => resp.into_inner(),
+        Err(status) => {
+          left.cancel();
+          return Err(anyhow::Error::from(needy_api_client::Error::from(status)));
+        }
+      };
+      if initial_denied {
+        while matches!(down.message().await, Ok(Some(_))) {}
+        left.cancel();
+        return Ok(());
+      }
+      let mut skip_duplicate_initial = had_initial;
       loop {
         match down.message().await {
           Ok(Some(message)) => {
             if let Some(request) = message.exec {
+              if skip_duplicate_initial {
+                skip_duplicate_initial = false;
+                continue;
+              }
               if let Some(hook) = &activity_hook {
                 hook.trigger();
               }
-              if let Some(run) = &bound_run {
-                use needy_api_client::proto::v1::exec_request::Payload;
-                let allowed = match &request.payload {
-                  Some(Payload::Start(start)) => !ended.load(Ordering::SeqCst) && start.run_id == *run && start.runner.is_empty(),
-                  Some(Payload::LimitedStart(limited)) => limited
-                    .start
-                    .as_ref()
-                    .is_some_and(|start| !ended.load(Ordering::SeqCst) && start.run_id == *run && start.runner.is_empty()),
-                  Some(Payload::Attach(attach)) => {
-                    attach.run_id == *run || host.list().iter().any(|p| p.id == attach.process_id && p.run_id == *run)
-                  }
-                  _ => true,
-                };
-                if !allowed {
-                  let error = ControlError::denied("exec does not belong to this client execution invocation");
-                  // The remote side may already have closed; a failed refusal
-                  // delivery has no remaining recipient.
-                  if up
-                    .send(TaskRequest {
-                      payload: Some(task_request::Payload::Error(task_error(&error.into()))),
-                    })
-                    .await
-                    .is_err()
-                  {
-                    tracing::debug!("exec task {id}: control left before invocation refusal");
-                  }
-                  break;
+              if let Some(run) = &bound_run
+                && !exec_request_allowed_for_bound_run(&request, run, &ended, &service)
+              {
+                let error = ControlError::denied("exec does not belong to this client execution invocation");
+                // The remote side may already have closed; a failed refusal
+                // delivery has no remaining recipient.
+                if up
+                  .send(TaskRequest {
+                    payload: Some(task_request::Payload::Error(task_error(&error.into()))),
+                  })
+                  .await
+                  .is_err()
+                {
+                  tracing::debug!("exec task {id}: control left before invocation refusal");
                 }
+                break;
               }
               if requests.send(Ok(request)).await.is_err() {
                 tracing::debug!("exec task {id}: a request after the exec ended");
@@ -993,9 +1046,13 @@ async fn exec(
         }
       }
       left.cancel();
+      Ok(())
     }
   };
   let relay = async move {
+    if initial_denied {
+      return;
+    }
     let error = |status: &tonic::Status| TaskRequest {
       payload: Some(task_request::Payload::Error(task_error(status))),
     };
@@ -1051,8 +1108,8 @@ async fn exec(
       }
     }
   };
-  tokio::join!(pump, relay);
-  Ok(())
+  let (pump_res, ()) = tokio::join!(pump, relay);
+  pump_res
 }
 
 /// Opens the `FsTask` stream for `id` and serves a workspace filesystem

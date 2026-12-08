@@ -82,6 +82,7 @@ enum Pending {
   /// Waiting for the runner to open the task's stream, which gets
   /// `requests`; the runner's side of the stream goes to `opened`.
   Exec {
+    initial: Option<Box<ExecRequest>>,
     requests: mpsc::Receiver<ExecRequest>,
     opened: oneshot::Sender<FromRunner<TaskRequest>>,
   },
@@ -247,15 +248,27 @@ impl Links {
   /// for it, and returns the exec's requests to send down that stream.
   pub(crate) fn task(&self, runner: &str, task: u64, responses: FromRunner<TaskRequest>) -> Result<ToRunner<TaskResponse>, ControlError> {
     let link = self.get(runner).ok_or_else(|| ControlError::NotFound(format!("runner {runner} has no control stream")))?;
-    let Some(Pending::Exec { requests, opened }) = link.take(task) else {
+    let Some(Pending::Exec {
+      initial,
+      requests,
+      opened,
+    }) = link.take(task)
+    else {
       return Err(ControlError::NotFound(format!("runner {runner} has no exec task {task}")));
     };
     // The exec gave up waiting; the runner's stream ends with this error.
     opened.send(responses).map_err(|_| ControlError::NotFound(format!("exec task {task} was given up")))?;
-    let requests = ReceiverStream::new(requests).map(|request| TaskResponse {
+    // Prepend `initial` onto the task stream for backward compatibility with
+    // runners that do not read `ExecTask.initial`; supporting runners already
+    // spawned from `ExecTask.initial` and skip this duplicate first message.
+    let rest = ReceiverStream::new(requests).map(|request| TaskResponse {
       exec: Some(request),
     });
-    Ok(Box::pin(requests))
+    let stream: ToRunner<TaskResponse> = match initial {
+      Some(first) => Box::pin(tokio_stream::once(TaskResponse { exec: Some(*first) }).chain(rest)),
+      None => Box::pin(rest),
+    };
+    Ok(stream)
   }
 
   /// Hands the fs task stream `runner` opened for `task` to the fs session
@@ -372,13 +385,21 @@ impl Link {
   /// An exec task: announced on the control stream, carried on the task
   /// stream the runner opens for it. Returns once the runner's executor
   /// started or attached, or with the status it refused with.
-  async fn exec(&self, requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
+  async fn exec(&self, mut requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
+    let initial = requests.recv().await;
     let id = self.next.fetch_add(1, Ordering::Relaxed);
     let (opened, stream) = oneshot::channel();
-    self.pending().insert(id, Pending::Exec { requests, opened });
+    self.pending().insert(
+      id,
+      Pending::Exec {
+        initial: initial.clone().map(Box::new),
+        requests,
+        opened,
+      },
+    );
     let pending = PendingExec { link: self, id };
     let opened = async {
-      self.announce(id, runner_task::Kind::Exec(ExecTask {})).await?;
+      self.announce(id, runner_task::Kind::Exec(ExecTask { initial })).await?;
       tokio::select! {
         stream = stream => stream.map_err(|_| self.disconnected()),
         () = tokio::time::sleep(ANSWER) => Err(Status::unavailable(format!("runner {} did not open the exec in time", self.runner))),
