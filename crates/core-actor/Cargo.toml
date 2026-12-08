@@ -73,7 +73,7 @@ sysinfo.workspace = true
 # The guest runs only inside a Linux actor, KVM is Linux's, and a container
 # actor's host-side workspace mounts (sshfs, FUSE) are Linux's too.
 [target.'cfg(target_os = "linux")'.dependencies]
-fuse3.workspace = true
+fuser.workspace = true
 kvm-bindings.workspace = true
 kvm-ioctls.workspace = true
 backon.workspace = true
