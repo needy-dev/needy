@@ -23,10 +23,10 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _};
 use needy_api_proto::v1::{
-  FsAttr, FsCreate, FsCreateAndWrite, FsCreated, FsData, FsEntry, FsFlush, FsForget, FsForgetItem, FsFsync, FsGetAttr, FsGetLock, FsLink,
-  FsLockRange, FsLookup, FsMkdir, FsMount, FsMounted, FsOpen, FsOpened, FsPing, FsPong, FsRead, FsReadDirPlus, FsReadDirPlusReply,
-  FsReadLink, FsRelease, FsRename, FsRmdir, FsSetAttr, FsSetLock, FsStatFs, FsStatFsReply, FsSymlink, FsUnlink, FsWrite, FsWritten,
-  SessionRequest, SessionResponse, session_request, session_response,
+  FsAttr, FsCreate, FsCreateAndWrite, FsCreated, FsData, FsEntry, FsEventBatch, FsFlush, FsForget, FsForgetItem, FsFsync, FsGetAttr,
+  FsGetLock, FsLink, FsLockRange, FsLookup, FsMkdir, FsMount, FsMounted, FsOpen, FsOpened, FsPing, FsPong, FsRead, FsReadDirPlus,
+  FsReadDirPlusReply, FsReadLink, FsRelease, FsRename, FsRmdir, FsSetAttr, FsSetLock, FsStatFs, FsStatFsReply, FsSymlink, FsUnlink,
+  FsWatchControl, FsWrite, FsWritten, SessionRequest, SessionResponse, session_request, session_response,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -89,6 +89,8 @@ pub struct FsRpcClient {
   state_rx: watch::Receiver<StreamState>,
   next_id: Arc<AtomicU64>,
   epoch: Arc<AtomicU64>,
+  watch_seq: Arc<AtomicU64>,
+  events_rx: Mutex<Option<mpsc::UnboundedReceiver<FsEventBatch>>>,
   pending: Arc<PendingMap>,
   cancel: CancellationToken,
   force_unmount_reason: Arc<Mutex<Option<String>>>,
@@ -153,6 +155,8 @@ impl FsRpcClient {
     let force_unmount_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let next_id = Arc::new(AtomicU64::new(1));
     let epoch = Arc::new(AtomicU64::new(0));
+    let watch_seq = Arc::new(AtomicU64::new(0));
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (state_tx, state_rx) = watch::channel(StreamState::Connected { tx, epoch: 0 });
 
     let reader_pending = Arc::clone(&pending);
@@ -161,9 +165,22 @@ impl FsRpcClient {
     let reader_state_tx = state_tx.clone();
     let reader_next_id = Arc::clone(&next_id);
     let reader_epoch = Arc::clone(&epoch);
+    let reader_watch_seq = Arc::clone(&watch_seq);
 
     tokio::spawn(async move {
-      run_session_loop(rx, reconnect, reader_pending, reader_cancel, reader_reason, reader_state_tx, reader_next_id, reader_epoch).await;
+      run_session_loop(
+        rx,
+        reconnect,
+        reader_pending,
+        reader_cancel,
+        reader_reason,
+        reader_state_tx,
+        reader_next_id,
+        reader_epoch,
+        reader_watch_seq,
+        events_tx,
+      )
+      .await;
     });
 
     Arc::new(Self {
@@ -171,6 +188,8 @@ impl FsRpcClient {
       state_rx,
       next_id,
       epoch,
+      watch_seq,
+      events_rx: Mutex::new(Some(events_rx)),
       pending,
       cancel,
       force_unmount_reason,
@@ -194,6 +213,31 @@ impl FsRpcClient {
   /// reconnect.
   pub fn session_epoch(&self) -> u64 {
     self.epoch.load(Ordering::Acquire)
+  }
+
+  /// Returns the highest `FsEventBatch.seq` observed on this session stream.
+  pub fn watch_seq(&self) -> u64 {
+    self.watch_seq.load(Ordering::Acquire)
+  }
+
+  /// Takes the single-consumer receiver for server-pushed [`FsEventBatch`]
+  /// notifications on this bidirectional session stream.
+  pub fn take_events_rx(&self) -> Option<mpsc::UnboundedReceiver<FsEventBatch>> {
+    self.events_rx.lock().ok().and_then(|mut g| g.take())
+  }
+
+  /// Sends an [`FsWatchControl`] request to toggle or tune host-side watching.
+  pub async fn watch_control(&self, enabled: bool, debounce_ms: u32) -> Result<(), i32> {
+    let body = self
+      .call(session_request::Body::WatchControl(FsWatchControl {
+        enabled,
+        debounce_ms,
+      }))
+      .await?;
+    match body {
+      session_response::Body::Ok(_) => Ok(()),
+      _ => Err(EPROTO),
+    }
   }
 
   /// Returns the `FsForceUnmount` reason if the server forced an unmount.
@@ -591,6 +635,8 @@ async fn run_session_loop(
   state_tx: watch::Sender<StreamState>,
   next_id: Arc<AtomicU64>,
   epoch_counter: Arc<AtomicU64>,
+  watch_seq: Arc<AtomicU64>,
+  events_tx: mpsc::UnboundedSender<FsEventBatch>,
 ) {
   loop {
     let disconnect_reason = loop {
@@ -610,6 +656,11 @@ async fn run_session_loop(
             }
             fail_all_and_cancel(&pending, &cancel, &state_tx, EIO);
             return;
+          }
+          if let Some(session_response::Body::FsEvents(batch)) = resp.body {
+            watch_seq.fetch_max(batch.seq, Ordering::AcqRel);
+            let _ = events_tx.send(batch);
+            continue;
           }
           let waiter = pending.lock().ok().and_then(|mut state| state.waiters.remove(&resp.id));
           if let Some(waiter) = waiter {
@@ -650,6 +701,7 @@ async fn run_session_loop(
           state.reconnecting = false;
           state.epoch
         };
+        watch_seq.store(0, Ordering::Release);
         epoch_counter.store(new_epoch, Ordering::Release);
         tracing::info!("fs session reconnected (epoch {new_epoch})");
         state_tx.send_replace(StreamState::Connected {
@@ -726,21 +778,31 @@ async fn attempt_reconnect(cfg: &ReconnectConfig, next_id: &AtomicU64, reason: &
     return AttemptResult::Retry("request channel closed before FsMount".into());
   }
 
-  match rx.next().await {
-    Some(Ok(resp)) => match resp.body {
-      Some(session_response::Body::ForceUnmount(fu)) => {
-        tracing::warn!("fs session force-unmounted during reconnect: {}", fu.reason);
-        if let Ok(mut guard) = reason.lock() {
-          *guard = Some(fu.reason);
+  loop {
+    match rx.next().await {
+      Some(Ok(resp)) => match resp.body {
+        Some(session_response::Body::ForceUnmount(fu)) => {
+          tracing::warn!("fs session force-unmounted during reconnect: {}", fu.reason);
+          if let Ok(mut guard) = reason.lock() {
+            *guard = Some(fu.reason);
+          }
+          return AttemptResult::ForceUnmount;
         }
-        AttemptResult::ForceUnmount
-      }
-      Some(session_response::Body::Mounted(_)) if resp.id == mount_id => AttemptResult::Connected(tx, rx),
-      Some(session_response::Body::Error(err)) => AttemptResult::Retry(format!("FsMount failed (errno {}): {}", err.errno, err.message)),
-      _ => AttemptResult::Retry("unexpected response to replayed FsMount".into()),
-    },
-    Some(Err(status)) => AttemptResult::Retry(format!("stream error during FsMount: {status}")),
-    None => AttemptResult::Retry("stream closed before FsMounted".into()),
+        // An unsolicited `FsEventBatch` (`id = 0`) can arrive ahead of
+        // `FsMounted` if a host watcher starts emitting before the mount reply
+        // is flushed; skip it and continue awaiting `FsMounted`.
+        Some(session_response::Body::FsEvents(_)) if resp.id == 0 => continue,
+        Some(session_response::Body::Mounted(_)) if resp.id == mount_id => {
+          return AttemptResult::Connected(tx, rx);
+        }
+        Some(session_response::Body::Error(err)) => {
+          return AttemptResult::Retry(format!("FsMount failed (errno {}): {}", err.errno, err.message));
+        }
+        _ => return AttemptResult::Retry("unexpected response to replayed FsMount".into()),
+      },
+      Some(Err(status)) => return AttemptResult::Retry(format!("stream error during FsMount: {status}")),
+      None => return AttemptResult::Retry("stream closed before FsMounted".into()),
+    }
   }
 }
 
