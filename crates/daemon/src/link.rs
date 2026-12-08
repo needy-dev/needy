@@ -89,6 +89,7 @@ enum Pending {
   /// Waiting for the runner to open the fs task's stream, which gets
   /// `requests`; the runner's side of the stream goes to `opened`.
   Fs {
+    initial: Option<Box<SessionRequest>>,
     requests: mpsc::Receiver<SessionRequest>,
     opened: oneshot::Sender<FromRunner<FsTaskRequest>>,
   },
@@ -281,13 +282,25 @@ impl Links {
     responses: FromRunner<FsTaskRequest>,
   ) -> Result<ToRunner<FsTaskResponse>, ControlError> {
     let link = self.get(runner).ok_or_else(|| ControlError::NotFound(format!("runner {runner} has no control stream")))?;
-    let Some(Pending::Fs { requests, opened }) = link.take(task) else {
+    let Some(Pending::Fs {
+      initial,
+      requests,
+      opened,
+    }) = link.take(task)
+    else {
       return Err(ControlError::NotFound(format!("runner {runner} has no fs task {task}")));
     };
     // The fs session gave up waiting; the runner's stream ends with this error.
     opened.send(responses).map_err(|_| ControlError::NotFound(format!("fs task {task} was given up")))?;
-    let requests = ReceiverStream::new(requests).map(|request| FsTaskResponse { fs: Some(request) });
-    Ok(Box::pin(requests))
+    // Prepend `initial` onto the fs task stream for backward compatibility with
+    // runners that do not read `FsTask.initial`; supporting runners already
+    // opened the mount from `FsTask.initial` and skip this duplicate first message.
+    let rest = ReceiverStream::new(requests).map(|request| FsTaskResponse { fs: Some(request) });
+    let stream: ToRunner<FsTaskResponse> = match initial {
+      Some(first) => Box::pin(tokio_stream::once(FsTaskResponse { fs: Some(*first) }).chain(rest)),
+      None => Box::pin(rest),
+    };
+    Ok(stream)
   }
 }
 
@@ -425,16 +438,30 @@ impl Link {
   }
 
   /// Opens a workspace filesystem task on this runner: announces `FsTask` on
-  /// the control stream and waits up to [`ANSWER`] for the runner to open its
-  /// `FsTask` stream.
-  pub(crate) async fn open_fs(&self) -> Result<(mpsc::Sender<SessionRequest>, FromRunner<FsTaskRequest>), ControlError> {
+  /// the control stream (piggybacking `initial` so supporting runners can open
+  /// the mount immediately) and waits up to [`ANSWER`] for the runner to open
+  /// its `FsTask` stream.
+  pub(crate) async fn open_fs(
+    &self,
+    initial: Option<SessionRequest>,
+  ) -> Result<(mpsc::Sender<SessionRequest>, FromRunner<FsTaskRequest>), ControlError> {
     let id = self.next.fetch_add(1, Ordering::Relaxed);
     let (tx, requests) = mpsc::channel(QUEUE);
     let (opened, stream) = oneshot::channel();
-    self.pending().insert(id, Pending::Fs { requests, opened });
+    self.pending().insert(
+      id,
+      Pending::Fs {
+        initial: initial.clone().map(Box::new),
+        requests,
+        opened,
+      },
+    );
     let pending = PendingExec { link: self, id };
     let opened = async {
-      self.announce(id, runner_task::Kind::Fs(FsTask {})).await.map_err(|status| ControlError::Unavailable(status.message().to_string()))?;
+      self
+        .announce(id, runner_task::Kind::Fs(FsTask { initial }))
+        .await
+        .map_err(|status| ControlError::Unavailable(status.message().to_string()))?;
       tokio::select! {
         stream = stream => stream.map_err(|_| ControlError::Unavailable(format!("runner {} disconnected", self.runner))),
         () = tokio::time::sleep(ANSWER) => Err(ControlError::Unavailable(format!("runner {} did not open the fs task in time", self.runner))),

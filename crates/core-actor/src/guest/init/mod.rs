@@ -208,25 +208,61 @@ async fn boot(container: bool) -> Result<()> {
   // Mount parents before children via a true ancestor-prefix DAG: each mount
   // waits only for its own strict ancestor mounts (not unrelated mounts at
   // shallower depths), maximizing concurrency across WAN round-trips.
-  let mount_results = mount_dag_concurrent(
-    &config.mounts,
-    |m| m.target.as_str(),
-    |m| {
-      let client = &client;
-      let mount = crate::sshfs::Mount {
-        target: m.target.clone(),
-        executor: m.executor.clone(),
-        source: m.source.clone(),
-        writable: m.writable,
-        sftp_command: m.sftp_command.clone(),
-        lazy: m.lazy,
-        hybrid_tmp: m.hybrid_tmp,
-        hybrid_tmp_dir: None,
-      };
-      async move { crate::fs::mount_workspace(client, &mount, user.uid, user.gid).await }
-    },
-  )
-  .await;
+  // Start the gateway forwarder and guest-local setup (route stubs, container
+  // trampolines, actor TMPDIR, and shared FUSE exec-epoch marker) concurrently
+  // with workspace mounts so local I/O overlaps with remote mount WAN RTTs.
+  let gateway = if container {
+    network::Gateway::Unix(super::gateway_socket())
+  } else {
+    network::Gateway::Vsock(config.gateway_port)
+  };
+  tokio::spawn(network::forward_gateway(gateway));
+
+  let local_setup = {
+    let routing = session.routing;
+    let route_names = config.route_names.clone();
+    let image_path = config.image_path.clone();
+    tokio::task::spawn_blocking(move || {
+      if routing {
+        stubs::create(&route_names, &image_path, container);
+        if container {
+          match super::capture::shim::trampolines() {
+            Ok(made) => tracing::debug!("{made} trampolines in {}", super::capture::shim::TRAMPOLINE_DIR),
+            Err(e) => tracing::warn!("cannot make the trampolines; programs other than the in-place shims are not routed: {e}"),
+          }
+        }
+      }
+      // Ensure actor-local `TMPDIR` and the shared FUSE exec-epoch marker exist
+      // before hooks or the driving program run.
+      program::prepare_tmpdir();
+      crate::fs::init_exec_epoch();
+    })
+  };
+
+  let (mount_results, setup_res) = tokio::join!(
+    mount_dag_concurrent(
+      &config.mounts,
+      |m| m.target.as_str(),
+      |m| {
+        let client = &client;
+        let mount = crate::sshfs::Mount {
+          target: m.target.clone(),
+          executor: m.executor.clone(),
+          source: m.source.clone(),
+          writable: m.writable,
+          sftp_command: m.sftp_command.clone(),
+          lazy: m.lazy,
+          hybrid_tmp: m.hybrid_tmp,
+          hybrid_tmp_dir: None,
+        };
+        async move { crate::fs::mount_workspace(client, &mount, user.uid, user.gid).await }
+      },
+    ),
+    local_setup,
+  );
+  if let Err(e) = setup_res {
+    tracing::warn!("local guest setup task panicked: {e}");
+  }
   for (m, result) in config.mounts.iter().zip(mount_results) {
     if let Err(e) = result {
       if m.lazy && crate::fs::is_absent_remote_mount(&e) {
@@ -235,21 +271,6 @@ async fn boot(container: bool) -> Result<()> {
         tracing::warn!("host_fs mount {} failed: {e:#}", m.target);
       } else {
         tracing::warn!("mount {}: {e:#}", m.target);
-      }
-    }
-  }
-  let gateway = if container {
-    network::Gateway::Unix(super::gateway_socket())
-  } else {
-    network::Gateway::Vsock(config.gateway_port)
-  };
-  tokio::spawn(network::forward_gateway(gateway));
-  if session.routing {
-    stubs::create(&config.route_names, &config.image_path, container);
-    if container {
-      match super::capture::shim::trampolines() {
-        Ok(made) => tracing::debug!("{made} trampolines in {}", super::capture::shim::TRAMPOLINE_DIR),
-        Err(e) => tracing::warn!("cannot make the trampolines; programs other than the in-place shims are not routed: {e}"),
       }
     }
   }
@@ -266,10 +287,6 @@ async fn boot(container: bool) -> Result<()> {
   // A workspace no mount or copy-in provides is a fresh directory.
   files::working_directory(&config.cwd, &home, user.uid, user.gid);
   identity::schedule_faults(&client, &config);
-  // Ensure actor-local `TMPDIR` and the shared FUSE exec-epoch marker exist
-  // before hooks or the driving program run.
-  program::prepare_tmpdir();
-  crate::fs::init_exec_epoch();
 
   // `needy chaos add` and `rm` may change the route list while the program
   // runs, and `run stop` may ask for a graceful stop.

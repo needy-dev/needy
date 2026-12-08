@@ -517,7 +517,7 @@ impl Daemon {
 
     match target {
       Target::Runner(link) => {
-        let (runner_tx, runner_rx) = match link.open_fs().await {
+        let (runner_tx, runner_rx) = match link.open_fs(Some(first.clone())).await {
           Ok(opened) => opened,
           Err(err) => {
             let _ = out_tx.send(error_response(first.id, errno::EIO, err.to_string())).await;
@@ -549,7 +549,10 @@ impl Daemon {
           };
           std::future::ready(resp)
         });
-        pump_fs_session(first, requests, runner_tx, responses, out_tx, filter, run, cancel).await;
+        // `Links::fs_task` already prepended `first` onto the runner's
+        // `FsTaskResponse` stream (and piggybacked it on `FsTask.initial`), so
+        // do not enqueue a second copy on `runner_tx`.
+        pump_fs_session(first, false, requests, runner_tx, responses, out_tx, filter, run, cancel).await;
       }
       Target::Executor(executor) => {
         let (exec_tx, exec_rx) = match executor.fs_session().await {
@@ -571,7 +574,7 @@ impl Daemon {
             std::future::ready(keep)
           })
           .filter_map(|item| std::future::ready(item.ok()));
-        pump_fs_session(first, requests, exec_tx, responses, out_tx, filter, run, cancel).await;
+        pump_fs_session(first, true, requests, exec_tx, responses, out_tx, filter, run, cancel).await;
       }
       Target::Local => {
         let fs = match HostFs::open_mount(mount) {
@@ -590,7 +593,7 @@ impl Daemon {
         let (resp_tx, resp_rx) = mpsc::channel::<SessionResponse>(QUEUE);
         let incoming = ReceiverStream::new(backend_rx).map(Ok::<_, std::convert::Infallible>);
         let server = cancel.run_until_cancelled(HostFs::serve_stream(incoming, resp_tx, move |_| Ok(fs)));
-        let pump = pump_fs_session(first, requests, backend_tx, ReceiverStream::new(resp_rx), out_tx, filter, run, cancel.clone());
+        let pump = pump_fs_session(first, true, requests, backend_tx, ReceiverStream::new(resp_rx), out_tx, filter, run, cancel.clone());
         tokio::join!(server, pump);
       }
     }
@@ -600,6 +603,7 @@ impl Daemon {
 #[allow(clippy::too_many_arguments)]
 async fn pump_fs_session<R>(
   first: SessionRequest,
+  send_first: bool,
   mut requests: FromRunner<SessionRequest>,
   backend_tx: mpsc::Sender<SessionRequest>,
   responses: R,
@@ -614,7 +618,7 @@ async fn pump_fs_session<R>(
     filter.on_request(&first);
   }
   let first_id = first.id;
-  if backend_tx.send(first).await.is_err() {
+  if send_first && backend_tx.send(first).await.is_err() {
     let _ = out_tx.send(error_response(first_id, errno::EIO, "fs backend closed before mount")).await;
     return;
   }

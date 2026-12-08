@@ -759,7 +759,7 @@ impl Dialer {
             }
           });
         }
-        runner_task::Kind::Fs(_) => {
+        runner_task::Kind::Fs(fs_task_msg) => {
           if let Some(hook) = &self.activity_hook {
             hook.trigger();
           }
@@ -768,7 +768,7 @@ impl Dialer {
           let name = self.name.clone();
           let hook = self.activity_hook.clone();
           self.tasks.spawn(async move {
-            if let Some(Err(e)) = stop.run_until_cancelled(fs_task(client, id, hook)).await {
+            if let Some(Err(e)) = stop.run_until_cancelled(fs_task(client, id, fs_task_msg.initial, hook)).await {
               tracing::warn!("runner {name}: fs task {id}: {e:#}");
             }
           });
@@ -1116,20 +1116,51 @@ async fn exec(
 /// session using `HostFs`: the control plane's `SessionRequest`s flow down
 /// into `HostFs::serve_stream`, and its `SessionResponse`s flow back up as
 /// `FsTaskRequest` frames.
-async fn fs_task(client: Client, id: u64, activity_hook: Option<Arc<ActivityHook>>) -> Result<()> {
-  let (up, mut down) = client.runner_fs_task(id).await?;
+///
+/// When `initial` was piggybacked on `FsTask`, `HostFs::serve_stream` begins
+/// mounting immediately while the `FsTask` gRPC stream is still opening so
+/// `TaskId` and `FsMounted` ride the same initial WAN flight (1 RTT instead of
+/// 2).
+async fn fs_task(client: Client, id: u64, initial: Option<SessionRequest>, activity_hook: Option<Arc<ActivityHook>>) -> Result<()> {
+  let (up, rx) = mpsc::channel::<FsTaskRequest>(RESULTS);
+  let named = FsTaskRequest {
+    payload: Some(fs_task_request::Payload::TaskId(id)),
+  };
+  up.send(named).await.context("the fs task stream closed")?;
+
   let left = CancellationToken::new();
   let (req_tx, req_rx) = mpsc::channel::<std::result::Result<SessionRequest, String>>(RESULTS);
   let (resp_tx, mut resp_rx) = mpsc::channel::<SessionResponse>(RESULTS);
+
+  let had_initial = initial.is_some();
+  if let Some(first) = initial {
+    let _ = req_tx.send(Ok(first)).await;
+  }
 
   let pump = {
     let left = left.clone();
     let activity_hook = activity_hook.clone();
     async move {
+      let response = client.runners().fs_task(ReceiverStream::new(rx)).await;
+      let mut down = match response {
+        Ok(response) => response.into_inner(),
+        Err(status) => {
+          tracing::debug!("fs task {id}: open stream: {}", status.message());
+          drop(req_tx);
+          left.cancel();
+          return Err(anyhow::Error::from(status).context(format!("open fs task {id}")));
+        }
+      };
+      let mut skip_first = had_initial;
       loop {
         match down.message().await {
           Ok(Some(message)) => {
             if let Some(request) = message.fs {
+              if skip_first {
+                // Already queued from `FsTask.initial`; skip the backward-compat duplicate.
+                skip_first = false;
+                continue;
+              }
               if let Some(hook) = &activity_hook {
                 hook.trigger();
               }
@@ -1148,6 +1179,7 @@ async fn fs_task(client: Client, id: u64, activity_hook: Option<Arc<ActivityHook
       }
       drop(req_tx);
       left.cancel();
+      Ok(())
     }
   };
 
@@ -1180,8 +1212,8 @@ async fn fs_task(client: Client, id: u64, activity_hook: Option<Arc<ActivityHook
     }
   };
 
-  tokio::join!(pump, serve, send_up);
-  Ok(())
+  let (pump_res, (), ()) = tokio::join!(pump, serve, send_up);
+  pump_res
 }
 
 /// Joins or loads the credential, then sends heartbeats and takes tasks

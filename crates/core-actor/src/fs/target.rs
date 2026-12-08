@@ -7,7 +7,15 @@ use needy_api_proto::v1::FsFileType;
 
 pub(super) fn prepare(target: &Path, kind: FsFileType, uid: u32, gid: u32) -> Result<()> {
   match kind {
-    FsFileType::Directory => crate::sshfs::create_mount_target(target, uid, gid)?,
+    FsFileType::Directory => {
+      // Fast path: when the directory mountpoint already exists (including
+      // symlinks to existing directories), skip ancestor walks and a second
+      // `stat` syscall.
+      if std::fs::metadata(target).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
+      }
+      crate::sshfs::create_mount_target(target, uid, gid)?;
+    }
     FsFileType::Regular => {
       if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::sshfs::create_mount_target(parent, uid, gid)?;
@@ -82,5 +90,22 @@ mod tests {
     std::os::unix::fs::symlink(&file, &link).unwrap();
     assert!(prepare(&link, FsFileType::Regular, nix::unistd::geteuid().as_raw(), nix::unistd::getegid().as_raw()).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), b"original");
+  }
+
+  #[test]
+  fn directory_fast_path_accepts_existing_dir_and_symlink_and_rejects_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (uid, gid) = (nix::unistd::geteuid().as_raw(), nix::unistd::getegid().as_raw());
+    let existing = dir.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    prepare(&existing, FsFileType::Directory, uid, gid).unwrap();
+
+    let dir_link = dir.path().join("dir-link");
+    std::os::unix::fs::symlink(&existing, &dir_link).unwrap();
+    prepare(&dir_link, FsFileType::Directory, uid, gid).unwrap();
+
+    let file = dir.path().join("regular");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(prepare(&file, FsFileType::Directory, uid, gid).is_err());
   }
 }
