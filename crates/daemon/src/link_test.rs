@@ -642,3 +642,153 @@ async fn piggyback_exec_completes_in_single_wan_rtt() {
   let _ = runner_task.await;
   let _ = proxy_task.await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_task_initial_piggyback_completes_mount_in_one_wan_rtt() {
+  use needy_api_client::proto::v1::{FsLockMode, FsLookup, FsMount, SessionRequest, session_request, session_response};
+  use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+  use tokio::net::{UnixListener, UnixStream};
+
+  let served = testing::serve(testing::daemon().await, Some(CONTROL_TOKEN)).await;
+  let upstream_path = served.endpoint.strip_prefix("unix:").expect("unix endpoint").to_string();
+
+  let proxy_dir = tempfile::tempdir().unwrap();
+  let proxy_path = proxy_dir.path().join("delayed-fs.sock");
+  let listener = UnixListener::bind(&proxy_path).unwrap();
+  let one_way = Duration::from_millis(80); // 160ms RTT
+  let proxy_stop = CancellationToken::new();
+  let stop_accept = proxy_stop.clone();
+
+  let forward_delayed = |mut reader: tokio::net::unix::OwnedReadHalf, mut writer: tokio::net::unix::OwnedWriteHalf, delay: Duration| async move {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    let writer_task = tokio::spawn(async move {
+      while let Some((due, chunk)) = rx.recv().await {
+        tokio::time::sleep_until(due).await;
+        if writer.write_all(&chunk).await.is_err() {
+          break;
+        }
+      }
+    });
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+      let n = match reader.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => n,
+      };
+      if tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec())).is_err() {
+        break;
+      }
+    }
+    drop(tx);
+    let _ = writer_task.await;
+  };
+
+  let proxy_task = tokio::spawn(async move {
+    loop {
+      let accepted = tokio::select! {
+        res = listener.accept() => res,
+        () = stop_accept.cancelled() => break,
+      };
+      let Ok((client_stream, _)) = accepted else {
+        break;
+      };
+      let upstream_path = upstream_path.clone();
+      tokio::spawn(async move {
+        let Ok(server_stream) = UnixStream::connect(&upstream_path).await else {
+          return;
+        };
+        let (cr, cw) = client_stream.into_split();
+        let (sr, sw) = server_stream.into_split();
+        tokio::join!(forward_delayed(cr, sw, one_way), forward_delayed(sr, cw, one_way));
+      });
+    }
+  });
+
+  let state = tempfile::tempdir().unwrap();
+  let token = operator(&served)
+    .runners()
+    .create_join_token(CreateJoinTokenRequest {
+      ttl_ms: 60_000,
+      uses: 1,
+      ..Default::default()
+    })
+    .await
+    .unwrap()
+    .into_inner()
+    .token;
+
+  let config = Config {
+    state_dir: state.path().to_path_buf(),
+    control: Some(format!("unix:{}", proxy_path.display())),
+    join_token: Some(token),
+    credential: None,
+    name: "wan-fs".into(),
+    capabilities: crate::testing::capabilities("executor(native)"),
+    labels: BTreeMap::new(),
+    grace: crate::runner::DISCONNECT_GRACE,
+    activity_hook: None,
+    ephemeral: false,
+    actor: None,
+  };
+  let runner = Runner::start(config).await.unwrap();
+  let stop = CancellationToken::new();
+  let runner_task = tokio::spawn(runner.serve(stop.clone()));
+  let client = operator(&served);
+  eventually("wan fs runner connects", async || list(&client, "wan-fs").await.is_ok()).await;
+
+  let workspace = tempfile::tempdir().unwrap();
+  std::fs::write(workspace.path().join("probe.txt"), b"ok").unwrap();
+
+  let mut mount_ms = Vec::new();
+  for i in 0..5u64 {
+    let (tx, mut rx) = client.fs_session().await.unwrap();
+    let t0 = std::time::Instant::now();
+    tx.send(SessionRequest {
+      id: 1,
+      body: Some(session_request::Body::Mount(FsMount {
+        executor: "wan-fs".into(),
+        source: workspace.path().to_string_lossy().into_owned(),
+        target: "/workspace".into(),
+        writable: true,
+        lock_mode: FsLockMode::Local as i32,
+        ..Default::default()
+      })),
+    })
+    .await
+    .unwrap();
+    let resp = rx.message().await.unwrap().unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(resp.id, 1);
+    assert!(matches!(resp.body, Some(session_response::Body::Mounted(_))), "expected Mounted, got {:?}", resp.body);
+    if i > 0 {
+      mount_ms.push(elapsed.as_secs_f64() * 1000.0);
+    }
+
+    // Verify a subsequent request works cleanly (the backward-compat duplicate
+    // initial `FsMount` on `FsTaskResponse` was skipped).
+    tx.send(SessionRequest {
+      id: 2,
+      body: Some(session_request::Body::Lookup(FsLookup {
+        parent: needy_core_executor::fs::ROOT_INO,
+        name: "probe.txt".into(),
+      })),
+    })
+    .await
+    .unwrap();
+    let lookup_resp = rx.message().await.unwrap().unwrap();
+    assert_eq!(lookup_resp.id, 2);
+    assert!(matches!(lookup_resp.body, Some(session_response::Body::Entry(_))), "expected Entry, got {:?}", lookup_resp.body);
+  }
+
+  mount_ms.sort_by(|a, b| a.total_cmp(b));
+  let p50 = mount_ms[mount_ms.len() / 2];
+  eprintln!("[160ms WAN RTT bench] FsMount p50={p50:.1}ms (min={:.1}ms max={:.1}ms)", mount_ms[0], mount_ms[mount_ms.len() - 1]);
+  // With 160ms RTT: 2-RTT doorbell takes >= 320ms; 1-RTT piggyback completes in ~165-190ms.
+  assert!(p50 < 250.0, "expected 1-RTT piggyback FsMount (<250ms at 160ms RTT), got p50={p50:.1}ms");
+
+  stop.cancel();
+  proxy_stop.cancel();
+  let _ = runner_task.await;
+  let _ = proxy_task.await;
+}

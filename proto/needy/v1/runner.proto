@@ -417,8 +417,12 @@ message TaskResponse {
 }
 
 // A workspace filesystem mount: its `FsMount` and subsequent operations come
-// on the runner's `FsTask` stream.
-message FsTask {}
+// on the runner's `FsTask` stream. The initial `FsMount` may also be
+// piggybacked in `initial` so a supporting runner can open the mount
+// immediately and send `TaskId` + `FsMounted` in a single WAN RTT.
+message FsTask {
+  SessionRequest initial = 1;
+}
 
 message FsTaskRequest {
   oneof payload {

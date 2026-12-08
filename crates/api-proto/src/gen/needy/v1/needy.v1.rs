@@ -1827,9 +1827,13 @@ pub struct TaskResponse {
     pub exec: ::core::option::Option<ExecRequest>,
 }
 /// A workspace filesystem mount: its `FsMount` and subsequent operations come
-/// on the runner's `FsTask` stream.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+/// on the runner's `FsTask` stream. The initial `FsMount` may also be
+/// piggybacked in `initial` so a supporting runner can open the mount
+/// immediately and send `TaskId` + `FsMounted` in a single WAN RTT.
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FsTask {
+    #[prost(message, optional, tag="1")]
+    pub initial: ::core::option::Option<SessionRequest>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FsTaskRequest {
