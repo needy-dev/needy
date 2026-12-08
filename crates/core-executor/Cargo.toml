@@ -21,6 +21,7 @@ needy-api-client.workspace = true
 needy-api-proto.workspace = true
 needy-common.workspace = true
 needy-config.workspace = true
+notify.workspace = true
 portable-pty.workspace = true
 shell-words.workspace = true
 tar.workspace = true

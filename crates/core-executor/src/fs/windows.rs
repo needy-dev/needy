@@ -157,6 +157,15 @@ impl WindowsFs {
     self.root_attr
   }
 
+  /// O(1) reverse lookup of a tracked FUSE inode from a live host path via
+  /// its Windows file ID in `InodeStore.by_key`.
+  pub(crate) fn lookup_ino_by_host_path(&self, path: &Path) -> Option<u64> {
+    let handle = open_handle_attrs(path, true).ok()?;
+    let (key, _) = query_handle_id_and_attr(&handle, ROOT_INO).ok()?;
+    let store = self.inodes.read().unwrap_or_else(|e| e.into_inner());
+    store.by_key.get(&key).copied()
+  }
+
   pub(crate) fn case_insensitive(&self) -> bool {
     true
   }

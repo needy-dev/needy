@@ -14,6 +14,7 @@ mod linux;
 pub mod policy;
 #[cfg(all(unix, not(target_os = "linux")))]
 mod unix;
+pub(crate) mod watch;
 #[cfg(windows)]
 mod windows;
 
@@ -24,7 +25,7 @@ pub use policy::PathPolicy;
 
 #[cfg(not(target_os = "linux"))]
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{Stream, StreamExt};
@@ -464,6 +465,7 @@ type PlatformFs = windows::WindowsFs;
 
 struct HostFsInner {
   backend: PlatformFs,
+  root_path: PathBuf,
   // A file is resolved through its private parent backend, but only this inode
   // is addressable by the peer. The parent's root must never reach dispatch.
   file_root: Option<v1::FsAttr>,
@@ -473,6 +475,7 @@ struct HostFsInner {
   case_insensitive: bool,
   policy: Option<PathPolicy>,
   paths: Mutex<policy::InodePaths>,
+  self_echo: watch::SelfEchoFilter,
 }
 
 /// Executor-side workspace filesystem server.
@@ -532,6 +535,7 @@ impl HostFs {
     Ok(Self {
       inner: Arc::new(HostFsInner {
         backend,
+        root_path: root.to_path_buf(),
         file_root,
         writable,
         lock_mode: effective_lock_mode,
@@ -539,8 +543,69 @@ impl HostFs {
         case_insensitive,
         policy,
         paths: Mutex::new(policy::InodePaths::default()),
+        self_echo: watch::SelfEchoFilter::default(),
       }),
     })
+  }
+
+  /// Backing root path on the executor host.
+  pub fn root_path(&self) -> &Path {
+    &self.inner.root_path
+  }
+
+  /// True when this mount is backed by a single regular file rather than a directory.
+  pub fn is_file_root(&self) -> bool {
+    self.inner.file_root.is_some()
+  }
+
+  pub(crate) fn is_watch_excluded(&self, rel_path: &str) -> bool {
+    self.inner.policy.as_ref().is_some_and(|p| p.is_excluded(rel_path))
+  }
+
+  pub(crate) fn is_recent_self_echo(&self, rel_path: &str) -> bool {
+    self.inner.self_echo.is_recent(&self.inner.root_path, rel_path, self.inner.case_insensitive)
+  }
+
+  /// Resolves a mount-relative POSIX path to `(ino, parent_ino, name)`.
+  ///
+  /// Uses O(1) `lstat` -> `InodeStore.by_key` lookup first so external host
+  /// directory renames, hardlinks, and case-folding resolve accurately without
+  /// scanning `InodePaths`. Falls back to `InodePaths` for removed paths where
+  /// `lstat` returns `ENOENT`.
+  pub(crate) fn resolve_watch_inodes(&self, rel_path: &str) -> (u64, u64, String) {
+    let trimmed = rel_path.trim_matches('/');
+    let (parent_rel, name) = match trimmed.rsplit_once('/') {
+      Some((p, n)) => (p, n.to_string()),
+      None => ("", trimmed.to_string()),
+    };
+    let abs_path = if trimmed.is_empty() {
+      self.inner.root_path.clone()
+    } else {
+      self.inner.root_path.join(trimmed)
+    };
+    let parent_abs = if parent_rel.is_empty() {
+      self.inner.root_path.clone()
+    } else {
+      self.inner.root_path.join(parent_rel)
+    };
+
+    let mut ino = self.inner.backend.lookup_ino_by_host_path(&abs_path).unwrap_or(0);
+    let mut parent_ino = if parent_rel.is_empty() {
+      ROOT_INO
+    } else {
+      self.inner.backend.lookup_ino_by_host_path(&parent_abs).unwrap_or(0)
+    };
+
+    if ino == 0 || parent_ino == 0 {
+      let paths = self.inner.paths.lock().unwrap_or_else(|e| e.into_inner());
+      if ino == 0 {
+        ino = paths.find_ino(trimmed, self.inner.case_insensitive).unwrap_or(0);
+      }
+      if parent_ino == 0 {
+        parent_ino = paths.find_ino(parent_rel, self.inner.case_insensitive).unwrap_or(0);
+      }
+    }
+    (ino, parent_ino, name)
   }
 
   /// Attributes of the mounted workspace root (`ino = 1`).
@@ -570,14 +635,14 @@ impl HostFs {
     self.inner.generation
   }
 
-  fn mounted_reply(&self) -> v1::FsMounted {
+  fn mounted_reply(&self, watch_supported: bool) -> v1::FsMounted {
     v1::FsMounted {
       root: Some(self.root_attr()),
       generation: self.inner.generation,
       lock_mode: self.inner.lock_mode as i32,
       writable: self.inner.writable,
       case_insensitive: self.inner.case_insensitive,
-      watch_supported: false,
+      watch_supported,
     }
   }
 
@@ -599,7 +664,11 @@ impl HostFs {
       },
       v1::session_request::Body::Mount(_) => v1::SessionResponse {
         id,
-        body: Some(v1::session_response::Body::Mounted(self.mounted_reply())),
+        body: Some(v1::session_response::Body::Mounted(self.mounted_reply(false))),
+      },
+      v1::session_request::Body::WatchControl(_) => v1::SessionResponse {
+        id,
+        body: Some(v1::session_response::Body::Ok(v1::FsOk {})),
       },
       other => {
         let inner = Arc::clone(&self.inner);
@@ -650,21 +719,47 @@ impl HostFs {
       }
     };
 
+    // Start a debounced host filesystem watcher for writable directory mounts
+    // so external edits (host IDE, routed commands) push fine-grained
+    // `FsEventBatch` invalidations down this same ordered bidirectional stream.
+    // Hold the watcher behind `watch_ready` until `FsMounted` has been sent so
+    // `FsMounted` is guaranteed to be the first frame on `outbound`.
+    let watch_ready = Arc::new(tokio::sync::Notify::new());
+    let watcher = if fs.writable() && !fs.is_file_root() {
+      watch::start_watch(fs.clone(), outbound.clone(), Arc::clone(&watch_ready)).await
+    } else {
+      None
+    };
+    let watch_supported = watcher.is_some();
+
     if outbound
       .send(v1::SessionResponse {
         id: first.id,
-        body: Some(v1::session_response::Body::Mounted(fs.mounted_reply())),
+        body: Some(v1::session_response::Body::Mounted(fs.mounted_reply(watch_supported))),
       })
       .await
       .is_err()
     {
       return;
     }
+    watch_ready.notify_one();
 
     let mut tasks = JoinSet::new();
     while let Some(item) = incoming.next().await {
       match item {
         Ok(req) => {
+          if let Some(v1::session_request::Body::WatchControl(ctrl)) = &req.body {
+            if let Some(w) = &watcher {
+              w.apply_control(ctrl);
+            }
+            let _ = outbound
+              .send(v1::SessionResponse {
+                id: req.id,
+                body: Some(v1::session_response::Body::Ok(v1::FsOk {})),
+              })
+              .await;
+            continue;
+          }
           let fs = fs.clone();
           let tx = outbound.clone();
           tasks.spawn(async move {
@@ -700,7 +795,6 @@ fn require_writable(inner: &HostFsInner) -> Result<(), v1::FsError> {
 }
 
 fn rel_of(inner: &HostFsInner, ino: u64) -> Option<String> {
-  inner.policy.as_ref()?;
   inner.paths.lock().unwrap_or_else(|e| e.into_inner()).get(ino).map(str::to_string)
 }
 
@@ -729,10 +823,14 @@ fn check_writable_rel(inner: &HostFsInner, rel: Option<&str>) -> Result<(), v1::
   Ok(())
 }
 
+fn record_self_echo(inner: &HostFsInner, rel: Option<&str>) {
+  if let Some(rel) = rel {
+    inner.self_echo.record(&inner.root_path, rel, inner.case_insensitive);
+  }
+}
+
 fn record_path(inner: &HostFsInner, ino: u64, rel: Option<String>) {
-  if inner.policy.is_some()
-    && let Some(rel) = rel
-  {
+  if let Some(rel) = rel {
     inner.paths.lock().unwrap_or_else(|e| e.into_inner()).record(ino, rel);
   }
 }
@@ -787,7 +885,7 @@ fn file_root_request(body: &mut v1::session_request::Body, file_ino: u64) -> Res
       return Ok(());
     }
     Req::Readlink(_) => return Err(fs_err(errno::EINVAL, "single-file mount is not a symlink")),
-    Req::Mount(_) | Req::Ping(_) | Req::WatchControl(_) => unreachable!("handled on async fast path"),
+    Req::Mount(_) | Req::Ping(_) => unreachable!("handled on async fast path"),
     Req::Lookup(_)
     | Req::Readdirplus(_)
     | Req::Create(_)
@@ -801,6 +899,7 @@ fn file_root_request(body: &mut v1::session_request::Body, file_ino: u64) -> Res
     | Req::PrefetchTree(_) => {
       return Err(fs_err(errno::ENOTDIR, "single-file mount has no children"));
     }
+    Req::WatchControl(_) => return Ok(()),
   };
   if *ino != ROOT_INO {
     return Err(fs_err(errno::ENOENT, "inode outside single-file mount"));
@@ -817,7 +916,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
   let generation = inner.generation;
 
   match body {
-    Req::Mount(_) | Req::Ping(_) | Req::WatchControl(_) => unreachable!("handled on async fast path"),
+    Req::Mount(_) | Req::Ping(_) => unreachable!("handled on async fast path"),
     Req::Lookup(r) => {
       let name = FileName::parse(&r.name)?;
       let child_rel = child_rel_of(inner, r.parent, name.as_str());
@@ -846,6 +945,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let rel = rel_of(inner, r.ino);
       check_writable_rel(inner, rel.as_deref())?;
       let attr = b.setattr(&r)?;
+      record_self_echo(inner, rel.as_deref());
       Ok(Resp::Attr(v1::FsAttrReply { attr: Some(attr) }))
     }
     Req::Readdirplus(r) => {
@@ -857,28 +957,33 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
         r.max_entries as usize
       };
       let (mut entries, eof) = b.readdirplus(r.ino, r.offset, max_entries, generation)?;
-      if inner.policy.is_some()
-        && let Some(parent_rel) = dir_rel
-      {
-        let mut forgotten = Vec::new();
-        entries.retain(|entry| {
-          let child_rel = policy::join_rel(&parent_rel, &entry.name);
-          let kind = entry.attr.as_ref().map_or(0, |a| a.kind);
-          let hidden =
-            inner.policy.as_ref().is_some_and(|p| p.is_excluded(&child_rel)) || symlink_excluded(inner, entry.ino, kind, Some(&child_rel));
-          if hidden {
-            forgotten.push(v1::FsForgetItem {
-              ino: entry.ino,
-              nlookup: 1,
-            });
-            false
-          } else {
-            record_path(inner, entry.ino, Some(child_rel));
-            true
+      if let Some(parent_rel) = dir_rel {
+        if inner.policy.is_some() {
+          let mut forgotten = Vec::new();
+          entries.retain(|entry| {
+            let child_rel = policy::join_rel(&parent_rel, &entry.name);
+            let kind = entry.attr.as_ref().map_or(0, |a| a.kind);
+            let hidden =
+              inner.policy.as_ref().is_some_and(|p| p.is_excluded(&child_rel)) || symlink_excluded(inner, entry.ino, kind, Some(&child_rel));
+            if hidden {
+              forgotten.push(v1::FsForgetItem {
+                ino: entry.ino,
+                nlookup: 1,
+              });
+              false
+            } else {
+              record_path(inner, entry.ino, Some(child_rel));
+              true
+            }
+          });
+          if !forgotten.is_empty() {
+            b.forget(&forgotten);
           }
-        });
-        if !forgotten.is_empty() {
-          b.forget(&forgotten);
+        } else {
+          for entry in &entries {
+            let child_rel = policy::join_rel(&parent_rel, &entry.name);
+            record_path(inner, entry.ino, Some(child_rel));
+          }
         }
       }
       Ok(Resp::Readdirplus(v1::FsReadDirPlusReply { entries, eof }))
@@ -902,6 +1007,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let rel = rel_of(inner, r.ino);
       check_writable_rel(inner, rel.as_deref())?;
       let written = b.write(r.ino, r.fh, r.offset, &r.data)?;
+      record_self_echo(inner, rel.as_deref());
       Ok(Resp::Written(v1::FsWritten { written }))
     }
     Req::Flush(r) => {
@@ -921,6 +1027,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let child_rel = child_rel_of(inner, r.parent, name.as_str());
       check_writable_rel(inner, child_rel.as_deref())?;
       let (attr, fh, open_flags) = b.create(r.parent, name, r.mode, r.flags, r.writeback)?;
+      record_self_echo(inner, child_rel.as_deref());
       record_path(inner, attr.ino, child_rel);
       Ok(Resp::Created(v1::FsCreated {
         attr: Some(attr),
@@ -934,6 +1041,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let child_rel = child_rel_of(inner, r.parent, name.as_str());
       check_writable_rel(inner, child_rel.as_deref())?;
       let attr = b.create_and_write(r.parent, name, r.mode, &r.data)?;
+      record_self_echo(inner, child_rel.as_deref());
       record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
@@ -945,6 +1053,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let child_rel = child_rel_of(inner, r.parent, name.as_str());
       check_writable_rel(inner, child_rel.as_deref())?;
       let attr = b.mkdir(r.parent, name, r.mode)?;
+      record_self_echo(inner, child_rel.as_deref());
       record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
@@ -956,6 +1065,10 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let child_rel = child_rel_of(inner, r.parent, name.as_str());
       check_writable_rel(inner, child_rel.as_deref())?;
       b.unlink(r.parent, name)?;
+      record_self_echo(inner, child_rel.as_deref());
+      if let Some(rel) = child_rel.as_deref() {
+        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).remove_path(rel, inner.case_insensitive);
+      }
       Ok(Resp::Ok(v1::FsOk {}))
     }
     Req::Rmdir(r) => {
@@ -963,6 +1076,10 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       let child_rel = child_rel_of(inner, r.parent, name.as_str());
       check_writable_rel(inner, child_rel.as_deref())?;
       b.rmdir(r.parent, name)?;
+      record_self_echo(inner, child_rel.as_deref());
+      if let Some(rel) = child_rel.as_deref() {
+        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).remove_path(rel, inner.case_insensitive);
+      }
       Ok(Resp::Ok(v1::FsOk {}))
     }
     Req::Rename(r) => {
@@ -973,9 +1090,11 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       check_writable_rel(inner, old_rel.as_deref())?;
       check_writable_rel(inner, new_rel.as_deref())?;
       b.rename(r.parent, name, r.new_parent, new_name, r.flags)?;
+      record_self_echo(inner, old_rel.as_deref());
+      record_self_echo(inner, new_rel.as_deref());
       if let (Some(old_rel), Some(new_rel)) = (old_rel, new_rel) {
         let exchange = (r.flags & linux_flags::RENAME_EXCHANGE) != 0;
-        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).apply_rename(&old_rel, &new_rel, exchange);
+        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).apply_rename(&old_rel, &new_rel, exchange, inner.case_insensitive);
       }
       Ok(Resp::Ok(v1::FsOk {}))
     }
@@ -992,6 +1111,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
         return Err(fs_err(errno::EACCES, "symlink target excluded by host_fs policy"));
       }
       let attr = b.symlink(r.parent, name, &r.link_target)?;
+      record_self_echo(inner, child_rel.as_deref());
       record_path(inner, attr.ino, child_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
@@ -1016,6 +1136,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       check_accessible(inner, src_rel.as_deref())?;
       check_writable_rel(inner, dst_rel.as_deref())?;
       let attr = b.link(r.ino, r.new_parent, new_name)?;
+      record_self_echo(inner, dst_rel.as_deref());
       record_path(inner, attr.ino, dst_rel);
       Ok(Resp::Entry(v1::FsEntry {
         attr: Some(attr),
@@ -1027,9 +1148,7 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       Ok(Resp::Statfs(reply))
     }
     Req::Forget(r) => {
-      if inner.policy.is_some() {
-        inner.paths.lock().unwrap_or_else(|e| e.into_inner()).forget(&r.items);
-      }
+      inner.paths.lock().unwrap_or_else(|e| e.into_inner()).forget(&r.items);
       b.forget(&r.items);
       Ok(Resp::Ok(v1::FsOk {}))
     }
@@ -1058,9 +1177,14 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       };
       let max_inline_file = (r.max_inline_file_bytes as usize).min(MAX_INLINE_FILE_CAP);
       let max_inline_total = (r.max_inline_total_bytes as usize).min(MAX_INLINE_TOTAL_CAP);
+      let start_rel = rel_of(inner, r.ino);
+      if r.ino != ROOT_INO && start_rel.is_none() && inner.policy.is_some() {
+        return Err(fs_err(errno::ENOENT, "unknown inode for PrefetchTree"));
+      }
+      check_accessible(inner, start_rel.as_deref())?;
       let skip: std::collections::HashSet<&str> = r.skip_names.iter().map(String::as_str).collect();
       let mut queue = std::collections::VecDeque::new();
-      queue.push_back((r.ino, 0usize, String::new()));
+      queue.push_back((r.ino, 0usize, start_rel.unwrap_or_default()));
 
       let mut dirs = Vec::new();
       let mut files = Vec::new();
@@ -1115,6 +1239,11 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
           });
           if !forgotten.is_empty() {
             b.forget(&forgotten);
+          }
+        } else {
+          for entry in &all_entries {
+            let child_rel = policy::join_rel(&rel_dir, &entry.name);
+            record_path(inner, entry.ino, Some(child_rel));
           }
         }
         let in_git = rel_dir == ".git" || rel_dir.starts_with(".git/");
@@ -1179,5 +1308,6 @@ fn dispatch(inner: &HostFsInner, body: v1::session_request::Body) -> Result<v1::
       }
       Ok(Resp::PrefetchTree(v1::FsPrefetchTreeReply { dirs, files }))
     }
+    Req::WatchControl(_) => Ok(Resp::Ok(v1::FsOk {})),
   }
 }
