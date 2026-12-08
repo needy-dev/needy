@@ -1682,21 +1682,21 @@ pub struct RunnerReport {
     pub processes: ::prost::alloc::vec::Vec<ProcessInfo>,
 }
 /// From the control plane on a runner's control stream.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlResponse {
     #[prost(oneof="control_response::Payload", tags="1")]
     pub payload: ::core::option::Option<control_response::Payload>,
 }
 /// Nested message and enum types in `ControlResponse`.
 pub mod control_response {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Payload {
         #[prost(message, tag="1")]
         Task(super::RunnerTask),
     }
 }
 /// A task the control plane needs a runner to carry out.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RunnerTask {
     /// Unique among the tasks of one control stream.
     #[prost(uint64, tag="1")]
@@ -1706,7 +1706,7 @@ pub struct RunnerTask {
 }
 /// Nested message and enum types in `RunnerTask`.
 pub mod runner_task {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Kind {
         /// Open a `Task` stream for this task.
         #[prost(message, tag="2")]
@@ -1757,9 +1757,13 @@ pub struct EndRunResponse {
     #[prost(string, repeated, tag="2")]
     pub ended: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// An exec: its start or attach comes on the task's own stream.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+/// An exec: its start or attach comes on the task's own stream, and may also be
+/// piggybacked in `initial` so a supporting runner can spawn immediately and
+/// open the task stream with `TaskId` + `Started` in a single WAN RTT.
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecTask {
+    #[prost(message, optional, tag="1")]
+    pub initial: ::core::option::Option<ExecRequest>,
 }
 /// The result of a task answered on the control stream.
 #[derive(Clone, PartialEq, ::prost::Message)]
