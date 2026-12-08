@@ -133,17 +133,18 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
   let mut pass: HashMap<String, String> = PASS_ENV.iter().filter_map(|k| env.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
   pass.extend(decision.env);
   let target = decision.target.clone();
+  let effective_cwd = if decision.cwd.is_empty() {
+    cwd
+  } else {
+    decision.cwd
+  };
   let start = ExecStart {
     argv: if decision.argv.is_empty() {
       args
     } else {
       decision.argv
     },
-    cwd: if decision.cwd.is_empty() {
-      cwd
-    } else {
-      decision.cwd
-    },
+    cwd: effective_cwd.clone(),
     env: pass,
     clear_env: decision.clear_env,
     tty: tty.then(relay::window),
@@ -180,9 +181,10 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
   };
   let result = relay::run(stream, options).await;
   // A routed command may have modified files on the executor (e.g. `git`,
-  // formatters, build tools); bump the shared marker so writable FUSE3 mounts
-  // invalidate their read-through caches immediately.
-  crate::fs::bump_exec_epoch();
+  // formatters, build tools); record `(executor, cwd)` so only overlapping
+  // writable FUSE3 mounts invalidate their read-through caches, leaving
+  // unrelated mounts (such as mounted plugin/config dirs) warm.
+  crate::fs::record_exec_epoch(&target, &effective_cwd);
   let exit = match result {
     Ok(relay::Ended::Exited(exit)) => exit,
     Ok(relay::Ended::Detached { .. }) => {

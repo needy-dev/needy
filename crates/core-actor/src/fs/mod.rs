@@ -1,14 +1,16 @@
 //! Actor-side async FUSE3 workspace mount client over `FsService`.
 //!
-//! Platform-neutral components ([`client`], [`neg_cache`], [`prefetch`],
-//! [`write_behind`]) build and test on every OS. The Linux FUSE3 adapter lives
-//! in `fuse` (`#[cfg(target_os = "linux")]`).
+//! Platform-neutral components ([`client`], [`exec_epoch`], [`meta_cache`],
+//! [`neg_cache`], [`prefetch`], [`write_behind`]) build and test on every OS.
+//! The Linux FUSE3 adapter lives in `fuse` (`#[cfg(target_os = "linux")]`).
 
 pub mod client;
+pub mod exec_epoch;
 #[cfg(target_os = "linux")]
 pub mod fuse;
 #[cfg(all(unix, any(target_os = "linux", test)))]
 pub(crate) mod hybrid_tmp;
+pub mod meta_cache;
 pub mod neg_cache;
 pub mod prefetch;
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -109,6 +111,9 @@ pub struct MountConfig {
   pub entry_ttl: Duration,
   /// Whether the remote executor filesystem is case-insensitive (set from `FsMounted`).
   pub case_insensitive: bool,
+  /// Whether the remote executor pushes `FsEventBatch` invalidations over
+  /// `FsService.Session` (set from `FsMounted.watch_supported`).
+  pub watch_supported: bool,
   /// Skip eager background `PrefetchTree` warming on mount (for broad `host_fs` roots).
   pub lazy: bool,
   /// Keep actor-local Unix domain sockets and actor-private prefixes on local
@@ -124,6 +129,9 @@ impl MountConfig {
   pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(15);
   /// Default kernel directory entry cache TTL for writable mounts.
   pub const DEFAULT_ENTRY_TTL: Duration = Duration::from_secs(15);
+  /// Default kernel attribute and entry cache TTL for writable mounts backed
+  /// by active host-side `FsEventBatch` push invalidation (`watch_supported`).
+  pub const DEFAULT_WATCHED_TTL: Duration = Duration::from_secs(300);
   /// Default kernel attribute and entry cache TTL for read-only mounts
   /// (e.g. `/Applications`, `/opt/homebrew`), which change rarely.
   pub const DEFAULT_READONLY_TTL: Duration = Duration::from_secs(300);
@@ -147,6 +155,7 @@ impl MountConfig {
       attr_ttl,
       entry_ttl,
       case_insensitive: false,
+      watch_supported: false,
       lazy: false,
       hybrid_tmp: false,
       hybrid_tmp_dir: None,
@@ -154,37 +163,36 @@ impl MountConfig {
   }
 }
 
-/// Shared tmpfs marker bumped by guest `proxy` whenever a routed command
-/// finishes on an executor, so writable FUSE3 mounts immediately invalidate
-/// their read-through caches without waiting for `attr_ttl`.
+/// Shared tmpfs log written by guest `proxy` whenever a routed command
+/// finishes on an executor, so overlapping writable FUSE3 mounts invalidate
+/// their read-through caches without wiping unrelated mounts.
 #[cfg(target_os = "linux")]
-pub const EXEC_EPOCH_PATH: &str = "/run/needy/fs-epoch";
+pub use exec_epoch::EXEC_EPOCH_PATH;
 
 /// Creates [`EXEC_EPOCH_PATH`] as world-writable (`0o666`) so non-root guest
-/// proxy invocations can bump it after a routed command finishes.
+/// proxy invocations can append routed-command records after commands finish.
 #[cfg(target_os = "linux")]
 pub fn init_exec_epoch() {
-  use std::os::unix::fs::PermissionsExt;
-  let path = std::path::Path::new(EXEC_EPOCH_PATH);
-  if let Some(parent) = path.parent() {
-    let _ = std::fs::create_dir_all(parent);
-  }
-  if std::fs::write(path, b"0").is_ok() {
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
-  }
+  exec_epoch::init_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH));
 }
 
-/// Bumps [`EXEC_EPOCH_PATH`] (appending 1 byte so `len()` strictly increases
-/// even within the same coarse filesystem timestamp tick) after a routed
-/// command finishes on an executor. Best-effort: never fails the command.
+/// Records a completed routed command `(executor, cwd)` in [`EXEC_EPOCH_PATH`]
+/// so only writable FUSE3 mounts on that executor whose target path overlaps
+/// `cwd` invalidate their caches. Best-effort: never fails the command.
+#[cfg(target_os = "linux")]
+pub fn record_exec_epoch(executor: &str, cwd: &str) {
+  exec_epoch::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), executor, cwd);
+}
+
+/// Appends an unscoped invalidation marker to [`EXEC_EPOCH_PATH`] (matching
+/// every writable mount). Prefer [`record_exec_epoch`] when the executor and
+/// working directory are known.
 #[cfg(target_os = "linux")]
 pub fn bump_exec_epoch() {
-  let _ =
-    std::fs::OpenOptions::new().append(true).create(true).open(EXEC_EPOCH_PATH).and_then(|mut f| std::io::Write::write_all(&mut f, b"1"));
+  exec_epoch::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), "", "");
 }
 
-/// Returns a stamp derived from [`EXEC_EPOCH_PATH`]'s length and `mtime`,
-/// or `0` if the marker does not exist.
+/// Legacy stamp helper kept until `fuse.rs` migrates to `ExecEpochCursor`.
 #[cfg(target_os = "linux")]
 pub fn read_exec_epoch() -> u64 {
   use std::os::unix::fs::MetadataExt;

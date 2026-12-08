@@ -816,7 +816,9 @@ impl HybridTmpOverlay {
 fn apply_open_flags(opts: &mut OpenOptions, flags: u32, create: bool) {
   match flags & linux_flags::O_ACCMODE {
     linux_flags::O_WRONLY => {
-      opts.write(true);
+      // Promote O_WRONLY -> O_RDWR so partial-page read-modify-write under
+      // FUSE_WRITEBACK_CACHE succeeds instead of failing with EBADF.
+      opts.read(true).write(true);
     }
     linux_flags::O_RDWR => {
       opts.read(true).write(true);
@@ -839,9 +841,9 @@ fn apply_open_flags(opts: &mut OpenOptions, flags: u32, create: bool) {
   if (flags & linux_flags::O_TRUNC) != 0 {
     opts.truncate(true);
   }
-  if (flags & linux_flags::O_APPEND) != 0 {
-    opts.append(true);
-  }
+  // Do NOT set `opts.append(true)`: under FUSE_WRITEBACK_CACHE, the kernel
+  // computes write offsets itself and `pwrite` at explicit offsets must honor
+  // them rather than forcing every write to EOF.
 }
 
 #[cfg(test)]
