@@ -14,6 +14,7 @@ commands:
   - { match: "rm **", deny: no deleting here }
   - { match: "python3 **", to: here, env: { set: { ROUTED: "1" } } }
   - { match: "tool.sh **", to: here }
+  - { match: "node **", to: here, env: { pass: [SESSION] } }
 "#;
 
 fn ctx(argv: &[&str], cwd: &str) -> ExecContext {
@@ -28,6 +29,20 @@ async fn route(argv: &[&str], cwd: &str) -> Route {
   let started = testing::daemon().await;
   let created = Runs::create(&started.daemon, new_run(PROFILE, started.dir.path())).await.unwrap();
   Runs::decide(&started.daemon, &created.id, ctx(argv, cwd)).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_routed_command_receives_the_inherited_variables_its_rule_passes() {
+  let started = testing::daemon().await;
+  let created = Runs::create(&started.daemon, new_run(PROFILE, started.dir.path())).await.unwrap();
+  let mut asked = ctx(&["node", "cli.js"], "/home/agent/workspace");
+  asked.env.insert("SESSION".into(), "abc".into());
+  asked.env.insert("OTHER".into(), "x".into());
+  let route = Runs::decide(&started.daemon, &created.id, asked).await.unwrap();
+  assert_eq!(route.target, Target::Executor("here".into()));
+  assert_eq!(route.env.get("SESSION").map(String::as_str), Some("abc"));
+  assert!(!route.env.contains_key("OTHER"));
+  assert!(!route.clear_env);
 }
 
 #[tokio::test]

@@ -32,6 +32,9 @@ pub struct Decision {
   pub env: BTreeMap<String, String>,
   /// The process should start from `env` alone, not the executor's environment.
   pub clear_env: bool,
+  /// Inherited variables the executor receives even when `env` leaves them
+  /// unchanged; without `clear_env` only changed variables travel.
+  pub forward: Vec<String>,
   pub cwd: String,
   pub files: Vec<String>,
   pub timeout: Option<Duration>,
@@ -60,6 +63,7 @@ impl Decision {
       argv: ctx.argv.clone(),
       env: ctx.env.clone(),
       clear_env: false,
+      forward: Vec::new(),
       cwd: ctx.cwd.clone(),
       files: Vec::new(),
       timeout: None,

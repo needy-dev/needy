@@ -569,6 +569,7 @@ the command that really runs; see [Launcher resolvers](#launcher-resolvers).
 | | `prepend` / `append` on list variables | Put `/opt/tools/bin` before `PATH`. |
 | | `unset` | Remove `SSH_AUTH_SOCK`. |
 | | `clear` with `pass` | Keep only `PATH HOME LANG TERM`. |
+| | `pass` without `clear` | Send the actor's `SESSION_ID` to the executor as it is; otherwise only the variables the rules change travel. |
 | Working directory | `cwd`: map or fix | `/workspace` maps to `~/projects/foo` on the executor. |
 | Files | Mappings, as below | — |
 | Other | `network`, `timeout`, `deny: MESSAGE` | — |

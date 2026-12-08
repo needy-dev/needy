@@ -94,6 +94,7 @@ impl<'p> Rules<'p> {
       argv,
       env,
       clear_env: state.clear_env,
+      forward: state.pass.clone(),
       cwd: state.cwd.map(|c| profile.user.expand_home(&c)).unwrap_or_else(|| ctx.cwd.clone()),
       files: state.files,
       timeout: state.timeout,
