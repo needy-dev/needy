@@ -141,9 +141,11 @@ The [sanitized harness record](2026-12-09-control-restart-docker-evidence.json)
 retains source identity, build hashes, exact command with reserved paths, the raw
 report digest, and all selected check names and results.
 
-Evidence source: current production source at `18936f6`, tested on macOS ARM64
+Evidence source: runtime source at `2e21833`, tested on macOS ARM64
 with the default OrbStack Docker engine, and on an isolated Linux ARM64 test
-machine with Docker 29.1.3/runc and a non-root UID 1000 control account.
+machine with Docker 29.1.3/runc and a non-root UID 501 control account. The
+initial Docker record at `18936f6` was repeated after the manual-resume addition;
+the linked record now includes the printed-command recovery check.
 
 The host initially cached actor v0.0.42 while the current code requested
 `ghcr.io/needy-dev/needy-actor:v0.0.44`. After explicitly pulling that image,
@@ -161,13 +163,15 @@ was used.
 
 | Selected existing e2e cell | Checks | Result |
 | --- | --- | --- |
-| `linux-container.runc/lifecycle/continuity` | 39 | Passed |
+| `linux-container.runc/lifecycle/continuity` | 40 | Passed |
 | `linux-container.runc/lifecycle/actor-loss` | 17 | Passed |
 
 The continuity cell kept the original attached CLI across both SIGTERM and
 SIGKILL control replacement. The same actor container, native PID, shell memory,
 single start marker and single dispatch remained. Explicit stop removed the
-original resources. Actual actor loss failed the original invocation without
+original resources. The harness also captured the printed resume command before
+killing a viewer, then executed that command and verified the same driving PID
+and shell memory. Actual actor loss failed the original invocation without
 creating a replacement actor. Both cells passed cleanup checks for processes,
 containers, mounts and sockets; no selected cell was skipped or unavailable.
 
