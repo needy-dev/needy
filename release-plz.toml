@@ -1,0 +1,35 @@
+# release-plz configuration for the needy workspace.
+#
+# All workspace crates inherit `[workspace.package].version` and set
+# `publish = false` (no crates.io publishing). Versions are tracked strictly via
+# Git tags (`vX.Y.Z`) and released through a single Release PR -> Draft GitHub
+# Release -> build/verify/attest -> finalize publish flow in
+# `.github/workflows/release.yml`.
+
+[workspace]
+# Track versions from Git tags instead of querying crates.io, and skip
+# `cargo publish` and `cargo-semver-checks`.
+git_only = true
+publish = false
+semver_check = false
+# Disable per-crate tags, GitHub Releases and changelogs by default; only
+# `needy-cli` cuts the unified workspace tag, Draft Release and root changelog.
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
+
+[[package]]
+name = "needy-cli"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "v{{ version }}"
+# Keep the GitHub Release as a draft until `.github/workflows/release.yml`
+# finishes building binaries, VM/container images, attestations and notarization,
+# then `finalize` publishes it and updates Homebrew.
+git_release_draft = true
+changelog_update = true
+changelog_path = "../../CHANGELOG.md"
+# Aggregate commits from every crate in the workspace into the single root
+# CHANGELOG.md and GitHub Release notes.
+changelog_include = ["*"]

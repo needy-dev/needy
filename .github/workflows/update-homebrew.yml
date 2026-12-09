@@ -1,6 +1,7 @@
-# Updates Formula/needy.rb in the needy-dev/homebrew-tap tap when a stable
-# release is published, or by hand for an existing release tag. Follows
-# moeru-ai/auv's `.github/workflows/update-homebrew.yml`.
+# Manual fallback to update Formula/needy.rb in the needy-dev/homebrew-tap tap
+# for an existing release tag. Automatic updates on release now run in the
+# `finalize` job of `.github/workflows/release.yml` once all binaries and
+# container images finish publishing.
 #
 # Needs the repository secret HOMEBREW_TAP_GITHUB_TOKEN: a token with
 # Contents write access to needy-dev/homebrew-tap (see the release and CI
@@ -8,15 +9,6 @@
 name: Update Homebrew
 
 on:
-  # NOTICE(homebrew-stable): `released` fires only for a release that is not
-  # a prerelease (and when a prerelease is promoted to one), so the tap never
-  # points at a prerelease. A release published as a prerelease reaches the
-  # tap only through `workflow_dispatch`, and render-homebrew-formula still
-  # requires a plain vX.Y.Z tag.
-  # Reference: https://docs.github.com/en/webhooks/webhook-events-and-payloads#release
-  release:
-    types:
-      - released
   workflow_dispatch:
     inputs:
       tag_name:
@@ -50,7 +42,7 @@ jobs:
       - name: Download release checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag_name }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -66,7 +58,7 @@ jobs:
       - name: Update the Homebrew formula
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag_name }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
           set -euo pipefail
           gh auth setup-git
