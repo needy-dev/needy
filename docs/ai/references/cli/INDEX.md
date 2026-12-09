@@ -21,4 +21,4 @@ The `needy` command surface, exec streams, traces and reports.
 | 2026-11-15 | [Client onboarding output changes and regression evidence](2026-11-15-client-onboarding-output-evidence.md) | evidence |
 | 2026-11-23 | [`needy shell`: sandboxed commands in the user's shell](2026-11-23-needy-shell-design.md) | design |
 | 2026-12-01 | [Terminal image paste and clipboard bridge for interactive actors](2026-12-01-terminal-image-paste-design.md) | design |
-| 2026-12-09 | [Attachment recovery across control restart](2026-12-09-control-restart-attachment-recovery.md) | contract and automated evidence |
+| 2026-12-09 | [Attachment recovery across control restart](2026-12-09-control-restart-attachment-recovery.md) | contract, automated tests, and selected live Docker evidence |

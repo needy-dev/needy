@@ -2,8 +2,9 @@
 
 Status: implemented with local automated evidence.
 Evidence level: local automated regressions with a stand-in actor and real
-native PTY, plus gRPC attachment boundary tests. No deployed or cross-machine
-continuity claim is made by this note.
+native PTY, gRPC attachment boundary tests, and the selected live Linux ARM64
+Docker/runc continuity and actor-loss cells below. No production deployment or
+cross-machine creating-client continuity claim is made by this note.
 
 ## Contract
 
@@ -97,8 +98,48 @@ Validation record on macOS ARM64:
   Cargo reported the existing unused `prost-types` manifest dependency.
 - `cargo fmt --all -- --check` and `git diff --check`: passed.
 
-The default-environment workspace run did not complete: three existing container
-profile-check tests remained waiting in Docker-backed host/image checks. That run
-was stopped and is not counted as passed. No container-probe behavior was changed
-in this slice. The real-actor e2e continuity cell was updated and compiled, but was
-not executed on a real actor or cross-machine deployment in this session.
+The first default-environment workspace run did not complete: three existing
+container profile-check tests remained waiting in Docker-backed host/image checks.
+That run was stopped and is not counted as passed. The Docker follow-up below
+closes this gap without changing container-probe behavior.
+
+## Docker follow-up
+
+The [sanitized harness record](2026-12-09-control-restart-docker-evidence.json)
+retains source identity, build hashes, exact command with reserved paths, the raw
+report digest, and all selected check names and results.
+
+Evidence source: current production source at `18936f6`, tested on macOS ARM64
+with the default OrbStack Docker engine, and on an isolated Linux ARM64 test
+machine with Docker 29.1.3/runc and a non-root UID 1000 control account.
+
+The host initially cached actor v0.0.42 while the current code requested
+`ghcr.io/needy-dev/needy-actor:v0.0.44`. After explicitly pulling that image,
+all 20 profile-check tests passed. The full default-Docker workspace run then
+passed 1,760 tests with zero failures and one existing ignored test. Running that
+Docker load test explicitly with `--ignored` also passed. The original stalled
+run remains a historical incomplete attempt, not a passed check.
+
+The Linux binaries were built from `git archive HEAD` through the canonical
+`images/Dockerfile` `e2e` target. Transfer checksums matched, and the injected
+guest used that same needy binary. The existing harness ran with `--no-prepare`
+against these verified current artifacts; its missing-freshness-stamp notice is
+not evidence of a different binary. No root control daemon or privilege bypass
+was used.
+
+| Selected existing e2e cell | Checks | Result |
+| --- | --- | --- |
+| `linux-container.runc/lifecycle/continuity` | 39 | Passed |
+| `linux-container.runc/lifecycle/actor-loss` | 17 | Passed |
+
+The continuity cell kept the original attached CLI across both SIGTERM and
+SIGKILL control replacement. The same actor container, native PID, shell memory,
+single start marker and single dispatch remained. Explicit stop removed the
+original resources. Actual actor loss failed the original invocation without
+creating a replacement actor. Both cells passed cleanup checks for processes,
+containers, mounts and sockets; no selected cell was skipped or unavailable.
+
+This evidence covers attachment recovery and runtime ownership. The continuity
+cell still observes exit 255 from an interrupted routed exec stream; uninterrupted
+exec, network and file streams remain the separate architecture slice. A remote
+creating-client journey and a production upgrade were not run here.
