@@ -121,7 +121,7 @@ async fn a_stream_its_run_stop_ends_says_run_stopped() {
   Runs::stop(daemon, &created.id, needy_core::types::Principal::Operator, needy_api_server::control::StopMode::default()).await.unwrap();
   let rest: Vec<_> = tokio::time::timeout(Duration::from_secs(10), outputs.collect::<Vec<_>>()).await.unwrap();
 
-  assert!(matches!(rest.as_slice(), [Ok(ExecOutput::Ended(reason))] if reason == "run stopped"), "{rest:?}");
+  assert!(matches!(rest.as_slice(), [Ok(ExecOutput::Ended { reason, .. })] if reason == "run stopped"), "{rest:?}");
 }
 
 // The owner's 2026-11-10 trial: `needy attach` forwards stdin, so attaching
@@ -503,7 +503,7 @@ async fn stopping_a_run_ends_its_driving_programs_attach() {
   assert!(matches!(outputs.next().await.unwrap().unwrap(), ExecOutput::Started(_)));
   Runs::stop(&started.daemon, &run, needy_core::types::Principal::Operator, needy_api_server::control::StopMode::default()).await.unwrap();
   let rest = tokio::time::timeout(Duration::from_secs(2), outputs.collect::<Vec<_>>()).await.expect("attach must stop with its run");
-  assert!(matches!(rest.last(), Some(Ok(ExecOutput::Ended(reason))) if reason == "run stopped"), "{rest:?}");
+  assert!(matches!(rest.last(), Some(Ok(ExecOutput::Ended { reason, .. })) if reason == "run stopped"), "{rest:?}");
   assert!(!rest.iter().any(|event| matches!(event, Ok(ExecOutput::Exited(_)))), "{rest:?}");
   host.shutdown().await;
 }

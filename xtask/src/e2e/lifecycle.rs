@@ -183,16 +183,15 @@ fn continuity(
       "start\n".to_string(),
       std::fs::read_to_string(workspace.join("native-starts"))?,
     );
-    // The old viewer's connection can fail; adoption opens a new viewer of
-    // the same terminal. Fresh input must advance the existing shell state.
-    drop(term);
+    // Keep the original CLI alive through both graceful detach and a crash.
+    // Its recovery must reopen Attach without restarting the driving program.
     if index == 0 {
       let console = runs::wait_marker(env, id, "E2E native-return=")?;
       checks.value(&console, "native-return", "255");
     }
-    term = attach(env, id, pid, 5 + index as u32)?;
+    probe(&mut term, pid, 5 + index as u32)?;
     checks.check(
-      format!("{signal}: attach resumes the original driving program"),
+      format!("{signal}: the original attached CLI resumes the driving program"),
       true,
       "same PID, retained shell variable and increasing sequence",
     );

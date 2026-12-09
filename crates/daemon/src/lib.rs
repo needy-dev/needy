@@ -735,6 +735,19 @@ impl Daemon {
       "run stopped"
     }
   }
+
+  /// A graceful control detach preserves runtime ownership. Only that
+  /// boundary tells a viewer it may reopen its attachment; full teardown
+  /// retains a terminal end even though its human-readable reason is equal.
+  pub(crate) fn ended_stream(&self) -> needy_api_server::control::ExecOutput {
+    needy_api_server::control::ExecOutput::Ended {
+      reason: self.end_reason().into(),
+      diagnostic: self.suspending.load(Ordering::SeqCst).then(|| needy_api_server::control::Diagnostic {
+        reason: "connection.control_restarting".into(),
+        facts: Default::default(),
+      }),
+    }
+  }
 }
 
 #[cfg(unix)]

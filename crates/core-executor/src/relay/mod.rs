@@ -172,7 +172,13 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
       if leaving.is_some() {
         break Ended::Detached { process };
       }
-      return Err(needy_api_client::Error::Ended { reason: None }.into());
+      return Err(
+        needy_api_client::Error::Ended {
+          reason: None,
+          diagnostic: None,
+        }
+        .into(),
+      );
     };
     match event {
       Event::Stdout(bytes) => {

@@ -295,7 +295,7 @@ impl Daemon {
 
   /// Records the instance of `process` and, when this daemon started it, its
   /// origin; a later sighting without an origin keeps the one recorded.
-  fn remember(&self, process: &str, instance: &Arc<Instance>, origin: Option<Origin>, run: Option<String>) {
+  pub(crate) fn remember(&self, process: &str, instance: &Arc<Instance>, origin: Option<Origin>, run: Option<String>) {
     let mut processes = needy_common::sync::lock(&self.processes);
     let origin = origin.or_else(|| processes.get(process).and_then(|known| known.origin));
     let run = run.or_else(|| processes.get(process).and_then(|known| known.run.clone()));
@@ -501,7 +501,7 @@ impl Processes for Daemon {
     let upstream = match &run {
       Some(run) => tokio::select! {
         biased;
-        () = run.cancel.cancelled() => Err(needy_api_client::Error::Ended { reason: Some("run stopped while opening its executor stream".into()) }),
+        () = run.cancel.cancelled() => Err(needy_api_client::Error::Ended { reason: Some("run stopped while opening its executor stream".into()), diagnostic: None }),
         result = open => result,
       },
       None => open.await,
@@ -553,7 +553,7 @@ impl Processes for Daemon {
         // NOTICE: `try_send`, so a caller that reads nothing cannot hold up
         // the stop, which waits for this task; it then sees the stream
         // close without the reason.
-        if let Err(e) = ended.try_send(Ok(ExecOutput::Ended(daemon.end_reason().into()))) {
+        if let Err(e) = ended.try_send(Ok(daemon.ended_stream())) {
           tracing::debug!("exec relay: cannot say why the stream ends: {e}");
         }
       }
@@ -665,7 +665,7 @@ fn faulted(run: &Arc<Run>, fault: ExecFault, decided: Vec<needy_core::event::Eve
         () = cancel.cancelled() => {
           // NOTICE: as for a relay the run ends, `try_send`, so the stop
           // does not wait for a caller that reads nothing.
-          let ended = out_tx.try_send(Ok(ExecOutput::Ended("the run stopped".into())));
+          let ended = out_tx.try_send(Ok(ExecOutput::Ended { reason: "the run stopped".into(), diagnostic: None }));
           if let Err(e) = ended {
             tracing::debug!("exec relay: cannot say why the stream ends: {e}");
           }
@@ -853,9 +853,16 @@ impl Relay {
         // The executor's stream ended before the process exited, such as
         // a runner's connection; the caller learns why, as when the
         // daemon ends a stream.
-        Err(needy_api_client::Error::Ended { reason }) => {
+        Err(needy_api_client::Error::Ended { reason, diagnostic }) => {
           let reason = reason.unwrap_or_else(|| format!("the stream from executor {} ended", self.instance.name));
-          if out_tx.send(Ok(ExecOutput::Ended(reason))).await.is_err() {
+          if out_tx
+            .send(Ok(ExecOutput::Ended {
+              reason,
+              diagnostic: diagnostic.and_then(domain::diagnostic),
+            }))
+            .await
+            .is_err()
+          {
             tracing::debug!("exec relay: the client left before the stream ended");
           }
           break;

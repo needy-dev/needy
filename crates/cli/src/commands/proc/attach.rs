@@ -100,7 +100,8 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
 /// reconnects with capped exponential backoff until the user presses `Ctrl-C`
 /// (which detaches cleanly without stopping the remote run/process) or the
 /// server returns a terminal error (e.g. `NotFound`, `Unauthenticated`, or an
-/// explicit `ExecEnded` reason). Never retries `Start` or replays user input.
+/// explicit terminal `ExecEnded` reason). A structured control restart also
+/// reopens the attachment. Never retries `Start` or replays user input.
 pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: RelayOptions<'_>, ctx: &Context) -> Result<i32> {
   let detach_keys = relay::DetachKeys::parse(opts.detach_keys)?;
   let tty = relay::interactive();
@@ -152,7 +153,7 @@ pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: Re
         return Ok(0);
       }
       Ok(ended) => return super::exec::status(Ok(ended), ctx),
-      Err(relay::Error::Client(ref err)) if err.is_transport_loss() => {
+      Err(relay::Error::Client(ref err)) if err.is_attachment_reconnectable() => {
         tracing::debug!("attach stream to {target_label} lost transport: {err}");
         // Only reset backoff when the previous attachment actually became
         // active (received `ExecStarted`), so fast-failing handshakes back off.
@@ -189,7 +190,7 @@ pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: Re
           crate::output::after_terminal(format!("detached from {target_label}; `{reattach_hint}` returns to it"));
           return Ok(0);
         }
-        res = selection.connect_kept_alive() => res,
+        res = selection.reconnect_attachment() => res,
       };
 
       let client = match next_client {
@@ -225,7 +226,7 @@ pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: Re
           status.clear();
           break next;
         }
-        Err(err) if err.is_transport_loss() => {
+        Err(err) if err.is_attachment_reconnectable() => {
           tracing::debug!("reconnect attempt {attempt} to {target_label} failed (attach): {err}");
           continue;
         }
@@ -448,6 +449,10 @@ pub(crate) fn detected_clock_jump(wall_elapsed: Option<Duration>, mono_elapsed: 
 /// transient transport/connector failure safe to retry during attach recovery.
 pub(crate) fn is_reconnectable_connect_error(error: &anyhow::Error) -> bool {
   for cause in error.chain() {
+    #[cfg(unix)]
+    if let Some(discovery) = cause.downcast_ref::<needy_daemon::discovery::Error>() {
+      return discovery.reason() == "discovery.not_found";
+    }
     if let Some(api) = cause.downcast_ref::<needy_api_client::Error>() {
       return api.is_transport_loss();
     }

@@ -92,7 +92,7 @@ async fn shutdown_ends_open_streams_saying_the_daemon_is_shutting_down() {
   // A run's stream and one outside any run say the same.
   for outputs in streams {
     let rest: Vec<_> = outputs.collect().await;
-    assert!(matches!(rest.as_slice(), [Ok(ExecOutput::Ended(reason))] if reason == "daemon shutting down"), "{rest:?}");
+    assert!(matches!(rest.as_slice(), [Ok(ExecOutput::Ended { reason, diagnostic: None })] if reason == "daemon shutting down"), "{rest:?}");
   }
 }
 
@@ -341,7 +341,7 @@ async fn a_stream_outside_a_run_hears_the_daemon_is_shutting_down_while_it_serve
   daemon.shutdown().await;
 
   match ended {
-    Err(needy_api_client::Error::Ended { reason }) => assert_eq!(reason.as_deref(), Some("daemon shutting down")),
+    Err(needy_api_client::Error::Ended { reason, .. }) => assert_eq!(reason.as_deref(), Some("daemon shutting down")),
     other => panic!("{other:?}"),
   }
 }
