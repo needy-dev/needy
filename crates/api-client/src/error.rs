@@ -47,8 +47,9 @@ pub enum Error {
     diagnostic: needy_api_proto::v1::ErrorDiagnostic,
   },
   /// The exec stream ended before the process exited, so the command's
-  /// outcome is unknown. `reason` is why, when the daemon said so.
-  #[error("the connection ended before the command exited{}", .reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
+  /// outcome is unknown. `Some`, including empty text, preserves an explicit
+  /// ended frame; `None` means the transport closed without that frame.
+  #[error("the connection ended before the command exited{}", .reason.as_deref().filter(|reason| !reason.is_empty()).map(|r| format!(": {r}")).unwrap_or_default())]
   Ended {
     reason: Option<String>,
     /// Bounded producer facts from the ended-stream response.

@@ -281,7 +281,10 @@ async fn detached(stream: &mut ExecStream, format: Output, ctx: &Context) -> Res
       _ => {}
     }
   };
-  let message = format!("the connection ended before the command started{}", reason.map(|r| format!(": {r}")).unwrap_or_default());
+  let message = format!(
+    "the connection ended before the command started{}",
+    reason.filter(|reason| !reason.is_empty()).map(|r| format!(": {r}")).unwrap_or_default()
+  );
   match format {
     Output::Human => {}
     Output::Json => line(&json!({"error": message}))?,

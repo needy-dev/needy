@@ -545,6 +545,7 @@ impl Processes for Daemon {
     )));
     let daemon = self.clone();
     let cancel = cancel.clone();
+    let owner = run.clone();
     tasks.spawn(async move {
       let ended = out_tx.clone();
       if cancel.run_until_cancelled(relay.run(daemon.clone(), upstream, out_tx)).await.is_none() {
@@ -553,7 +554,7 @@ impl Processes for Daemon {
         // NOTICE: `try_send`, so a caller that reads nothing cannot hold up
         // the stop, which waits for this task; it then sees the stream
         // close without the reason.
-        if let Err(e) = ended.try_send(Ok(daemon.ended_stream())) {
+        if let Err(e) = ended.try_send(Ok(daemon.ended_stream(owner.as_deref()))) {
           tracing::debug!("exec relay: cannot say why the stream ends: {e}");
         }
       }

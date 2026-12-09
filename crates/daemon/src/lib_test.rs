@@ -96,6 +96,63 @@ async fn shutdown_ends_open_streams_saying_the_daemon_is_shutting_down() {
   }
 }
 
+// An accepted stop stays final even when control is concurrently suspending.
+#[tokio::test]
+async fn stopping_a_run_takes_precedence_over_control_restart_for_its_viewer() {
+  let started = testing::daemon().await;
+  let daemon = &started.daemon;
+  let created = Runs::create(daemon, new_run(PROFILE, started.dir.path())).await.unwrap();
+  let mut outputs = daemon
+    .exec(
+      ExecOpen::Start(ExecSpec {
+        argv: vec!["sleep".into(), "300".into()],
+        cwd: String::new(),
+        env: HashMap::new(),
+        clear_env: false,
+        tty: None,
+        detach: false,
+        run: created.id.clone(),
+        executor: String::new(),
+        runner: String::new(),
+        no_stdin: true,
+        origin: Origin::Cli,
+        search_path_if_missing: false,
+        by: None,
+      }),
+      Box::pin(tokio_stream::pending()),
+    )
+    .await
+    .unwrap();
+  while !matches!(outputs.next().await.unwrap().unwrap(), ExecOutput::Started(_)) {}
+  let (release, held) = tokio::sync::oneshot::channel::<()>();
+  daemon.creates.spawn(async move {
+    held.await.expect("release admitted create");
+  });
+  let suspend = tokio::spawn({
+    let daemon = daemon.clone();
+    async move {
+      daemon.suspend_control().await;
+    }
+  });
+  while !daemon.suspending.load(std::sync::atomic::Ordering::SeqCst) {
+    tokio::task::yield_now().await;
+  }
+  Runs::stop(daemon, &created.id, needy_core::types::Principal::Operator, needy_api_server::control::StopMode::Now).await.unwrap();
+  let remaining: Vec<_> = outputs.collect().await;
+  release.send(()).unwrap();
+  suspend.await.unwrap();
+  assert!(
+    matches!(
+      remaining.as_slice(),
+      [Ok(ExecOutput::Ended {
+        diagnostic: None,
+        ..
+      })]
+    ),
+    "stop was advertised as retryable: {remaining:?}"
+  );
+}
+
 // A socket path longer than `sun_path` used to make the control daemon wait
 // 10 s for its local executor before it failed without naming the path.
 // This keeps start-up failing at once with the path in the error.

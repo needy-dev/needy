@@ -41,17 +41,28 @@ Control detach emits `connection.control_restarting` in the existing
 response without that diagnostic. The API client retains the optional facts in
 `Error::Ended`; `is_attachment_reconnectable` permits attachment recovery while
 the error remains `Kind::Ended`, with no claim that a command never started.
+An explicit ended frame remains terminal when its text is empty; transport EOF
+is represented separately. An accepted run stop takes precedence over the
+daemon-wide restart signal for that run's viewer.
 
 The CLI refreshes local daemon identity from the originally selected protected
 discovery directory. It does not reload the saved default context or credentials.
 Missing discovery during a restart is transient; invalid discovery and a health
 identity mismatch remain terminal unless discovery itself changed during the
 connection attempt. Remote contexts retain their original transport selection.
+After acquiring the exclusive publication lock, replacement control validates
+and retracts any crash-left descriptor before serving its listener. This closes
+the interval in which a genuine replacement could answer health checks while
+discovery still named its predecessor. Invalid stale records fail closed.
 
 Recovery restores durable process-to-executor lookup ownership before serving.
 This avoids a false `process.not_found` while inventories are being rediscovered.
 The cached ownership does not prove process liveness: the original executor still
 decides whether an attachment exists and reports its real exit.
+An undelivered runner Attach whose wait deadline expires reports
+`runner.not_connected`, allowing later attachment recovery. Undelivered Start
+retains `process.not_started`; waiting for an existing process does not authorize
+repeating its creation.
 
 Wire schemas and CLI flags are unchanged. Rust callers constructing or matching
 `Error::Ended` and `ExecOutput::Ended` must account for the new optional diagnostic
@@ -80,7 +91,7 @@ control replacement, instead of launching a new viewer after each replacement.
 Validation record on macOS ARM64:
 
 - `cargo test --locked --workspace`, with an explicitly unavailable Docker
-  endpoint and an open-file limit of 4096: 1,756 passed, zero failed, one
+  endpoint and an open-file limit of 4096: 1,760 passed, zero failed, one
   pre-existing Docker-dependent test ignored.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
   Cargo reported the existing unused `prost-types` manifest dependency.
