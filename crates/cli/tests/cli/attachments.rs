@@ -169,6 +169,126 @@ fn attachment_recovery_stops_when_the_target_is_gone_or_access_is_revoked() {
   }
 }
 
+fn resume_argv(text: &str) -> Vec<String> {
+  let command =
+    text.lines().find_map(|line| line.strip_prefix("needy: resume: ")).expect("resume command must be available before the client exits");
+  shell_words::split(command).unwrap()
+}
+
+#[test]
+fn the_printed_resume_command_preserves_saved_connection_and_read_only_access() {
+  use std::os::unix::fs::PermissionsExt as _;
+  let home = Home::new();
+  let daemon = AttachmentDaemon::start(&home, None, None);
+  let config = home.write(
+    "saved {one,two}'s config.yaml",
+    &serde_json::json!({
+      "current_context": "local",
+      "contexts": {"control": {
+        "address": daemon.endpoint,
+        "credential": "synthetic-resume-credential",
+        "identity": {"client_id": "example-client", "name": "example-client", "access": "runs", "paired_at_ms": 1}
+      }}
+    })
+    .to_string(),
+  );
+  std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+  let first = home.run(&[
+    "--config",
+    config.to_str().unwrap(),
+    "proc",
+    "attach",
+    "original-process",
+    "--context",
+    "control",
+    "--read-only",
+  ]);
+  assert_eq!(first.status.code(), Some(255), "{}", stderr(&first));
+  assert_eq!(stdout(&first), "before\n");
+  let argv = resume_argv(&stderr(&first));
+  assert_eq!(argv.first().map(String::as_str), Some("needy"));
+  assert!(!stderr(&first).contains("synthetic-resume-credential"));
+  // Execute the displayed arguments: losing either selection flag would
+  // address the unconfigured local service rather than this original target.
+  let resumed = home.needy().args(&argv[1..]).output().unwrap();
+  assert_eq!(resumed.status.code(), Some(7), "{}", stderr(&resumed));
+  assert_eq!(stdout(&resumed), "after\n");
+  let attachments = daemon.attachments.lock().unwrap();
+  assert_eq!(attachments.len(), 2);
+  assert!(attachments.iter().all(|attach| attach.process_id == "original-process" && attach.read_only && attach.replay));
+}
+
+#[test]
+fn the_printed_resume_command_preserves_a_direct_address_and_credential_file() {
+  use std::os::unix::fs::PermissionsExt as _;
+  let home = Home::new();
+  let daemon = AttachmentDaemon::start(&home, None, None);
+  let credential = home.write("private credential", "synthetic-direct-credential");
+  std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+  let first = home.run(&[
+    "proc",
+    "attach",
+    "original-process",
+    "--address",
+    &daemon.endpoint,
+    "--credential-file",
+    credential.to_str().unwrap(),
+  ]);
+  assert_eq!(first.status.code(), Some(255), "{}", stderr(&first));
+  let argv = resume_argv(&stderr(&first));
+  assert!(!stderr(&first).contains("synthetic-direct-credential"));
+  assert!(argv.windows(2).any(|pair| pair == ["--credential-file", credential.to_str().unwrap()]));
+  let resumed = home.needy().args(&argv[1..]).output().unwrap();
+  assert_eq!(resumed.status.code(), Some(7), "{}", stderr(&resumed));
+  assert_eq!(stdout(&resumed), "after\n");
+}
+
+#[test]
+fn a_resume_command_is_available_before_a_client_is_killed() {
+  let home = Home::new();
+  let _cleanup = processes::Cleanup(home.path().to_path_buf());
+  let _daemon = Daemon::start(&home);
+  let run = create_run(&home, NATIVE_PROFILE);
+  let starts = home.path().join("resume-starts");
+  let _processes = FixtureProcesses(vec![starts.clone()]);
+  let script = format!(
+    "echo $$ >> {}; stty -echo; echo resume-ready; IFS= read -r value; printf 'resumed:%s\\n' \"$value\"; exit 7",
+    shell_words::quote(&starts.display().to_string()),
+  );
+  let started = home.run(&["run", "exec", "-d", "-t", &run, "--", "sh", "-c", &script]);
+  assert!(started.status.success(), "{}", stderr(&started));
+  let process = stdout(&started).trim().to_string();
+  let pid = wait_for_fixture_pid(&starts);
+  let output_path = home.path().join("resume-output");
+  let hint_path = home.path().join("resume-hint");
+  let child = home
+    .needy()
+    .args(["proc", "attach", &process])
+    .stdin(Stdio::piped())
+    .stdout(std::fs::File::create(&output_path).unwrap())
+    .stderr(std::fs::File::create(&hint_path).unwrap())
+    .spawn()
+    .unwrap();
+  let mut attached = ChildGuard(Some(child));
+  let deadline = Instant::now() + Duration::from_secs(20);
+  while !std::fs::read_to_string(&output_path).unwrap().contains("resume-ready") {
+    assert!(attached.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert!(Instant::now() < deadline, "attachment did not open");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  let argv = resume_argv(&std::fs::read_to_string(&hint_path).unwrap());
+  kill(attached.0.as_ref().unwrap().id(), "KILL");
+  attached.0.take().unwrap().wait().unwrap();
+  assert!(!gone_now(pid), "killing the client killed its original process");
+  let child = home.needy().args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  let mut resumed = ChildGuard(Some(child));
+  resumed.0.as_mut().unwrap().stdin.as_mut().unwrap().write_all(b"same-process\n").unwrap();
+  let output = exited(resumed.0.take().unwrap());
+  assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+  assert!(stdout(&output).contains("resumed:same-process"), "{}", stdout(&output));
+  assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().collect::<Vec<_>>(), [pid.to_string()]);
+}
+
 // ROOT CAUSE:
 //
 // If control gracefully restarted, an established attachment exited with 255

@@ -24,6 +24,29 @@ calls do not become automatically retried commands. An ended stream received
 before the attachment became active is eligible only for attachment recovery,
 never for repeating a creation or execution request.
 
+## Manual resume
+
+`run create -it`, `run attach` and `proc attach` print a `resume:` command on
+stderr before opening the attachment relay. This makes the command available
+even if the client is later killed with SIGKILL, when no final output or cleanup
+can run. `--quiet` suppresses this initial non-error message. A recoverable
+disconnect or a viewer detach prints the command again after leaving raw mode.
+
+The command uses the existing run or process ID and the originally selected
+config/context, or direct address and credential-file reference. Credential
+contents are never printed. Read-only attachments resume with `--read-only`.
+Arguments are quoted for bash and zsh, including config paths with spaces,
+quotes or brace characters. For example, with reserved values:
+
+```sh
+needy --config '/home/user/remote config.yaml' run attach RUN_ID --context remote
+needy proc attach PROCESS_ID --address https://example.com --credential-file '/home/user/private credential'
+```
+
+These are attachment commands, not container creation commands. The original
+runtime must still exist and the caller must still be authorized. The hint is
+not a liveness guarantee after the client leaves.
+
 ## Boundaries
 
 This slice improves attachment continuity, not uninterrupted transport.
@@ -88,6 +111,15 @@ observed the original exit code 7 and a single process start. The wire regressio
 also cover terminal ends, missing targets, and revoked access. The existing e2e
 continuity scenario now keeps its original viewer through graceful and abrupt
 control replacement, instead of launching a new viewer after each replacement.
+
+The manual-resume regressions were first observed failing because no command was
+available before client termination. They now execute the printed command with
+the saved config/context and read-only mode, or with a direct address and
+credential-file reference. A real native PTY test captures the hint before
+SIGKILL, resumes the same PID and single start, and observes the original exit 7.
+After this addition, the full default-Docker workspace suite passed 1,763 tests
+with zero failures and one existing ignored test; all-target Clippy, formatting
+and diff checks passed again.
 
 Validation record on macOS ARM64:
 
