@@ -120,7 +120,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            if [[ "${RELEASES_CREATED}" != "true" ]]; then
+            release_tag=""
+            if [[ "${RELEASES_CREATED}" == "true" ]]; then
+              release_tag="$(jq -r 'map(select(.package_name == "needy-cli"))[0].tag // empty' <<< "${RELEASES_JSON}")"
+            fi
+            if [[ -z "${release_tag}" ]]; then
               {
                 echo "should_run=false"
                 echo "publish=false"
@@ -130,7 +134,6 @@ jobs:
               } >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            release_tag="$(jq -r 'map(select(.package_name == "needy-cli"))[0].tag // .[0].tag // empty' <<< "${RELEASES_JSON}")"
             if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "release-plz produced unexpected tag: ${release_tag}" >&2
               exit 1

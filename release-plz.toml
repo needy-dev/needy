@@ -12,14 +12,16 @@
 git_only = true
 publish = false
 semver_check = false
-# Disable per-crate tags, GitHub Releases and changelogs by default; only
-# `needy-cli` cuts the unified workspace tag, Draft Release and root changelog.
+# Disable per-crate releases, tags, GitHub Releases and changelogs by default;
+# only `needy-cli` cuts the unified workspace tag, Draft Release and root changelog.
+release = false
 git_tag_enable = false
 git_release_enable = false
 changelog_update = false
 
 [[package]]
 name = "needy-cli"
+release = true
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
 git_release_enable = true
