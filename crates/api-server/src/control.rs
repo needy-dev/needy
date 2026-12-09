@@ -597,7 +597,12 @@ pub enum ExecOutput {
   },
   /// The daemon ends the stream before the process exited, for this
   /// reason; nothing follows.
-  Ended(String),
+  Ended {
+    reason: String,
+    /// Optional producer facts; an explicit control restart allows viewers
+    /// to attach again without authorizing a command or input replay.
+    diagnostic: Option<Diagnostic>,
+  },
   /// The executor took the caller's [`ExecInput::Detach`].
   Detached,
   /// Request from the actor's clipboard shim for the active writable client.

@@ -265,7 +265,7 @@ async fn detached(stream: &mut ExecStream, format: Output, ctx: &Context) -> Res
     let event = match stream.next().await {
       Ok(Some(event)) => event,
       Ok(None) => break None,
-      Err(Error::Ended { reason }) => break reason,
+      Err(Error::Ended { reason, .. }) => break reason,
       Err(error) => return Err(error.into()),
     };
     match event {
@@ -281,7 +281,10 @@ async fn detached(stream: &mut ExecStream, format: Output, ctx: &Context) -> Res
       _ => {}
     }
   };
-  let message = format!("the connection ended before the command started{}", reason.map(|r| format!(": {r}")).unwrap_or_default());
+  let message = format!(
+    "the connection ended before the command started{}",
+    reason.filter(|reason| !reason.is_empty()).map(|r| format!(": {r}")).unwrap_or_default()
+  );
   match format {
     Output::Human => {}
     Output::Json => line(&json!({"error": message}))?,
@@ -301,7 +304,12 @@ async fn events(mut stream: ExecStream, format: Output, ctx: &Context) -> Result
   let ended = loop {
     let event = match stream.next().await {
       Ok(Some(event)) => event,
-      Ok(None) => break Some(Error::Ended { reason: None }),
+      Ok(None) => {
+        break Some(Error::Ended {
+          reason: None,
+          diagnostic: None,
+        });
+      }
       Err(error) if error.kind() == Kind::Ended => break Some(error),
       Err(error) => return Err(error.into()),
     };

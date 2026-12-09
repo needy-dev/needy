@@ -12,6 +12,9 @@ mod lifecycle;
 #[path = "cli/env_files.rs"]
 mod env_files;
 
+#[path = "cli/attachments.rs"]
+mod attachments;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};

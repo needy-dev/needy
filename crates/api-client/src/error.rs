@@ -47,9 +47,14 @@ pub enum Error {
     diagnostic: needy_api_proto::v1::ErrorDiagnostic,
   },
   /// The exec stream ended before the process exited, so the command's
-  /// outcome is unknown. `reason` is why, when the daemon said so.
-  #[error("the connection ended before the command exited{}", .reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
-  Ended { reason: Option<String> },
+  /// outcome is unknown. `Some`, including empty text, preserves an explicit
+  /// ended frame; `None` means the transport closed without that frame.
+  #[error("the connection ended before the command exited{}", .reason.as_deref().filter(|reason| !reason.is_empty()).map(|r| format!(": {r}")).unwrap_or_default())]
+  Ended {
+    reason: Option<String>,
+    /// Bounded producer facts from the ended-stream response.
+    diagnostic: Option<needy_api_proto::v1::ErrorDiagnostic>,
+  },
   /// The exec stream's input is closed: the stream has ended.
   #[error("the exec stream is closed")]
   Closed,
@@ -148,7 +153,11 @@ impl Error {
           facts,
         })
       }
-      Self::RemoteDiagnostic { diagnostic, .. } => needy_api_proto::diagnostic::validated(diagnostic),
+      Self::RemoteDiagnostic { diagnostic, .. }
+      | Self::Ended {
+        diagnostic: Some(diagnostic),
+        ..
+      } => needy_api_proto::diagnostic::validated(diagnostic),
       _ => None,
     }?;
     needy_api_proto::diagnostic::validated(&value)
@@ -185,7 +194,10 @@ impl Error {
     match self {
       Self::Transport(_) | Self::Unreachable { .. } | Self::Connector { .. } => true,
       // A stream that hit EOF without an explicit `ExecEnded(reason)` lost its transport.
-      Self::Ended { reason: None } => true,
+      Self::Ended {
+        reason: None,
+        diagnostic: None,
+      } => true,
       Self::Status(status) => {
         if status_is_transport_error(status) {
           return true;
@@ -198,6 +210,17 @@ impl Error {
       }
       _ => false,
     }
+  }
+
+  /// Whether an attachment may be reopened on the same target. This never
+  /// authorizes repeating Start or already-sent input, even before Started.
+  pub fn is_attachment_reconnectable(&self) -> bool {
+    // NOTICE: legacy shutdown text remains terminal; recovery requires the
+    // producer's structured signal. See the control-restart attachment
+    // contract in docs/ai/references/cli/2026-12-09-control-restart-attachment-recovery.md.
+    self.is_transport_loss()
+      || matches!(self, Self::Ended { .. })
+        && self.diagnostic().is_some_and(|diagnostic| diagnostic.reason == "connection.control_restarting")
   }
 }
 

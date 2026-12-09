@@ -1,0 +1,281 @@
+{
+  "evidence_level": "selected live Docker/runc e2e cells; not a general platform support claim",
+  "source_commit": "2e218333b00abfe312be56d6368c0e8862f0d85b",
+  "captured_at": "2026-12-09T07:57:38Z",
+  "environment": {
+    "role": "isolated Linux control and actor test host",
+    "os": "Ubuntu 24.04 ARM64",
+    "docker": "29.1.3",
+    "runc": "1.3.4",
+    "control_euid": 501
+  },
+  "source_and_redaction": "Derived from the canonical harness JSON. Machine names, addresses, local paths, process/container IDs, and recorded runtime contents were removed. Check names and booleans are unchanged. Counts are the lengths of each raw checks array.",
+  "command_with_reserved_paths": "/home/user/needy-e2e/bin/xtask e2e --needy /home/user/needy-e2e/bin/needy --work-dir /home/user/needy-e2e --no-prepare --parallel 1 --only linux-container.runc/lifecycle/continuity --only linux-container.runc/lifecycle/actor-loss --output json",
+  "binary_provenance": {
+    "build": "git archive of source_commit, canonical images/Dockerfile target e2e; local and test-host transfer hashes matched",
+    "needy_and_guest_sha256": "202e8655657f08b331f65e29543f59dae4ae11ac7563989ceea1fc93f1d3d209",
+    "xtask_sha256": "a9022022c023267f1b02fabc6c91c87727891088d343a83a430a000e9c883065",
+    "freshness_notice": "The harness had no local build stamp. --no-prepare used the independently verified current binaries, not an older build."
+  },
+  "actor_image": {
+    "reference": "ghcr.io/needy-dev/needy-actor:v0.0.44",
+    "published_digest": "sha256:501e459d663115ef1f060ac1368d346af064711db14555243fb17a68930f7e9b"
+  },
+  "raw_report_sha256": "0fb92316dad82e43d3bf6a39b20eec85fdb781775bdcc231d683725f4f8eb374",
+  "totals": {
+    "elsewhere": 0,
+    "fail": 0,
+    "not_covered": 0,
+    "pass": 2,
+    "planned": 0
+  },
+  "cells": [
+    {
+      "id": "linux-container.runc/lifecycle/continuity",
+      "status": "pass",
+      "check_count": 40,
+      "checks": [
+        {
+          "name": "sockets at daemon start: none reachable by other users",
+          "ok": true
+        },
+        {
+          "name": "control socket mode",
+          "ok": true
+        },
+        {
+          "name": "runtime directory mode",
+          "ok": true
+        },
+        {
+          "name": "private discovery matches child PID, health role and instance",
+          "ok": true
+        },
+        {
+          "name": "the driving program retains a shell variable and a single start marker",
+          "ok": true
+        },
+        {
+          "name": "detach/attach preserves the original driving process and memory",
+          "ok": true
+        },
+        {
+          "name": "the printed resume command reattaches after viewer termination",
+          "ok": true
+        },
+        {
+          "name": "terminating the viewer preserves the original driving process and memory",
+          "ok": true
+        },
+        {
+          "name": "foreground Ctrl-C interrupts the child without deleting the invocation",
+          "ok": true
+        },
+        {
+          "name": "private discovery matches child PID, health role and instance",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: a new actual control instance answers",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: the original VM/container resource survives",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: the invocation remains running",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: the dispatched native process keeps its original PID",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: the native process has the same OS identity",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: the native command was started once",
+          "ok": true
+        },
+        {
+          "name": "console native-return",
+          "ok": true
+        },
+        {
+          "name": "SIGTERM: the original attached CLI resumes the driving program",
+          "ok": true
+        },
+        {
+          "name": "recovery never starts a replacement actor",
+          "ok": true
+        },
+        {
+          "name": "private discovery matches child PID, health role and instance",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: a new actual control instance answers",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: the original VM/container resource survives",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: the invocation remains running",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: the dispatched native process keeps its original PID",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: the native process has the same OS identity",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: the native command was started once",
+          "ok": true
+        },
+        {
+          "name": "SIGKILL: the original attached CLI resumes the driving program",
+          "ok": true
+        },
+        {
+          "name": "recovery never starts a replacement actor",
+          "ok": true
+        },
+        {
+          "name": "repeated attach/detach still works after both control restarts",
+          "ok": true
+        },
+        {
+          "name": "the trace records one native dispatch across both control gaps",
+          "ok": true
+        },
+        {
+          "name": "explicit stop records the original invocation as stopped",
+          "ok": true
+        },
+        {
+          "name": "explicit stop removes the original VM/container resource",
+          "ok": true
+        },
+        {
+          "name": "recovery never starts a replacement actor",
+          "ok": true
+        },
+        {
+          "name": "explicit stop ends the original native process",
+          "ok": true
+        },
+        {
+          "name": "explicit stop preserves one native effect",
+          "ok": true
+        },
+        {
+          "name": "owned discovery is removed after shutdown",
+          "ok": true
+        },
+        {
+          "name": "no leftover processes",
+          "ok": true
+        },
+        {
+          "name": "no leftover containers in the engine",
+          "ok": true
+        },
+        {
+          "name": "no leftover mounts",
+          "ok": true
+        },
+        {
+          "name": "no leftover sockets once the daemon stopped",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "linux-container.runc/lifecycle/actor-loss",
+      "status": "pass",
+      "check_count": 17,
+      "checks": [
+        {
+          "name": "sockets at daemon start: none reachable by other users",
+          "ok": true
+        },
+        {
+          "name": "control socket mode",
+          "ok": true
+        },
+        {
+          "name": "runtime directory mode",
+          "ok": true
+        },
+        {
+          "name": "private discovery matches child PID, health role and instance",
+          "ok": true
+        },
+        {
+          "name": "the driving program retains a shell variable and a single start marker",
+          "ok": true
+        },
+        {
+          "name": "actual actor runtime loss fails the original invocation",
+          "ok": true
+        },
+        {
+          "name": "actual runtime loss records a failure reason",
+          "ok": true
+        },
+        {
+          "name": "the report retains the failed historical outcome",
+          "ok": true
+        },
+        {
+          "name": "the report records actual VM/container exit",
+          "ok": true
+        },
+        {
+          "name": "recovery never starts a replacement actor",
+          "ok": true
+        },
+        {
+          "name": "cleanup preserves failed history rather than inventing success",
+          "ok": true
+        },
+        {
+          "name": "the actual lost resource stays absent",
+          "ok": true
+        },
+        {
+          "name": "owned discovery is removed after shutdown",
+          "ok": true
+        },
+        {
+          "name": "no leftover processes",
+          "ok": true
+        },
+        {
+          "name": "no leftover containers in the engine",
+          "ok": true
+        },
+        {
+          "name": "no leftover mounts",
+          "ok": true
+        },
+        {
+          "name": "no leftover sockets once the daemon stopped",
+          "ok": true
+        }
+      ]
+    }
+  ],
+  "limits": [
+    "Both control and creating CLI ran on the Linux test host.",
+    "An interrupted routed exec stream still returns 255; this slice restores the terminal attachment.",
+    "No production upgrade, host/holder loss recovery, or cross-machine creating-client claim."
+  ]
+}

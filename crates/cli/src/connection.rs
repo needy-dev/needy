@@ -48,6 +48,9 @@ pub struct Resolved {
   credential: Option<String>,
   config_file: Option<PathBuf>,
   expected_instance: Option<String>,
+  /// Pinned local discovery directory; recovery never reloads context choices
+  /// or credentials from a possibly changed user configuration.
+  discovery_dir: Option<PathBuf>,
 }
 
 impl Resolved {
@@ -62,17 +65,37 @@ impl Resolved {
   }
 
   pub async fn connect(&self) -> Result<Client> {
-    self.connect_with(false).await
+    self.connect_with(false, false).await
   }
 
   /// Connects with HTTP/2 keepalive enabled for long-lived streams such as
   /// interactive terminal attachments.
   pub async fn connect_kept_alive(&self) -> Result<Client> {
-    self.connect_with(true).await
+    self.connect_with(true, false).await
   }
 
-  async fn connect_with(&self, keep_alive: bool) -> Result<Client> {
-    let client = match (&self.address, &self.proxy_command) {
+  /// Reopens an existing attachment, refreshing the protected local daemon
+  /// identity while preserving the originally selected connection boundary.
+  pub async fn reconnect_attachment(&self) -> Result<Client> {
+    self.connect_with(true, true).await
+  }
+
+  async fn connect_with(&self, keep_alive: bool, rediscover: bool) -> Result<Client> {
+    #[cfg(unix)]
+    let discovered = if rediscover {
+      self.discovery_dir.as_deref().map(needy_daemon::discovery::read).transpose()?.map(|record| (record.address, record.instance_id))
+    } else {
+      None
+    };
+    #[cfg(not(unix))]
+    let discovered: Option<(String, String)> = {
+      let _ = rediscover;
+      debug_assert!(self.discovery_dir.is_none());
+      None
+    };
+    let address = discovered.as_ref().map(|(address, _)| address).or(self.address.as_ref());
+    let expected_instance = discovered.as_ref().map(|(_, instance)| instance).or(self.expected_instance.as_ref());
+    let client = match (address, &self.proxy_command) {
       (Some(address), None) if keep_alive => Client::connect_kept_alive(address).await,
       (Some(address), None) => Client::connect(address).await,
       (None, Some(command)) if keep_alive => crate::proxy_command::connect_kept_alive(command.clone()).await,
@@ -106,7 +129,7 @@ impl Resolved {
         .cause(cause)
     })?;
     let client = client.with_headers(&self.headers)?;
-    if let Some(expected) = &self.expected_instance {
+    if let Some(expected) = expected_instance {
       let health =
         tokio::time::timeout(std::time::Duration::from_secs(5), client.health().check(needy_api_client::proto::v1::CheckRequest {}))
           .await
@@ -117,6 +140,17 @@ impl Resolved {
           .map_err(needy_api_client::Error::from)?
           .into_inner();
       if health.role != "control" || &health.instance_id != expected {
+        #[cfg(unix)]
+        if rediscover
+          && self
+            .discovery_dir
+            .as_deref()
+            .is_some_and(|dir| needy_daemon::discovery::read(dir).is_ok_and(|record| &record.instance_id != expected))
+        {
+          return Err(
+            crate::diagnostics::Error::new("connection.unreachable", "Local control changed while reopening the attachment").into(),
+          );
+        }
         return Err(
           crate::diagnostics::Error::new(
             if health.role != "control" {
@@ -204,6 +238,7 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
       headers: BTreeMap::new(),
       credential,
       expected_instance: None,
+      discovery_dir: None,
       config_file: ctx.configuration_file().ok(),
     });
   }
@@ -247,19 +282,20 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
           headers: BTreeMap::new(),
           credential: None,
           expected_instance: None,
+          discovery_dir: None,
           config_file: Some(config_file),
         });
       }
     },
     (None, None) => (config.current_context.clone(), "saved configuration"),
   };
-  let (address, command, headers, credential, expected_instance) = if name == "local" {
+  let (address, command, headers, credential, expected_instance, discovery_dir) = if name == "local" {
     #[cfg(unix)]
     {
       let mut paths = ctx.base_paths()?.with_config_file(config_file.clone());
       paths.apply(&config.paths);
       let record = needy_daemon::discovery::read(&paths.runtime)?;
-      (Some(record.address), None, BTreeMap::new(), None, Some(record.instance_id))
+      (Some(record.address), None, BTreeMap::new(), None, Some(record.instance_id), Some(paths.runtime))
     }
     #[cfg(not(unix))]
     {
@@ -275,7 +311,7 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
         .fact("context", &name)
         .check("List connections with needy config context ls and select an existing name.")
     })?;
-    (record.address.clone(), record.proxy_command.clone(), record.headers.clone(), Some(record.credential.clone()), None)
+    (record.address.clone(), record.proxy_command.clone(), record.headers.clone(), Some(record.credential.clone()), None, None)
   };
   if let Some(execution) = &inherited
     && (execution.address != address || execution.proxy_command != command)
@@ -290,6 +326,7 @@ pub fn resolve(ctx: &Context) -> Result<Resolved> {
     headers,
     credential,
     expected_instance,
+    discovery_dir,
     config_file: Some(config_file),
   })
 }

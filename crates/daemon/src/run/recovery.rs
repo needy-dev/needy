@@ -175,6 +175,16 @@ impl Restored {
         bail!("cannot complete release of executor {} for run {}", instance.name, run.id);
       }
     }
+    // Restore lookup ownership before accepting attachments. Waiting for a
+    // caller's proc list (or a runner's later inventory) would incorrectly
+    // turn a surviving process into NotFound. These records locate its
+    // executor; only that executor can prove the process still exists.
+    let executors = run.executors();
+    for process in daemon.state.processes_of(&run.id).await? {
+      if let Some((_, instance)) = executors.iter().find(|(name, _)| store::executor_instance(&run.id, name) == process.instance) {
+        daemon.remember(&process.id, instance, process.origin, Some(run.id.clone()));
+      }
+    }
     let token = run.cancel.child_token();
     actor::serve_guest(daemon, &run, &token).await?;
     actor::serve_gateway(daemon, &run, &token)?;

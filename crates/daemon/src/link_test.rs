@@ -431,6 +431,66 @@ commands: [{ match: "**", to: project }]
   assert_eq!(output.exit.code, Some(0), "expired work executed after reconnect");
 }
 
+// An attachment's admission timeout does not prove its existing process ended.
+// It must remain retryable after the runner's normal pre-dispatch deadline.
+#[tokio::test]
+async fn an_attachment_can_retry_after_a_runner_rejoins_past_its_wait_deadline() {
+  use needy_api_server::control::Runs;
+  let setup = Setup::start().await;
+  let profile = "actor: { driver: linux-firecracker }\nexecutors: { project: { runner: mac, unavailable_timeout: 1ms } }\ncommands: [{ match: '**', to: project }]";
+  let run = Runs::create(setup.served.daemon(), testing::new_run(profile, setup.served.dir())).await.unwrap();
+  let client = setup.client();
+  let mut started = ExecStream::start(
+    &client,
+    ExecStart {
+      run_id: run.id.clone(),
+      origin: Origin::Cli.into(),
+      detach: true,
+      no_stdin: true,
+      argv: vec!["sleep".into(), "300".into()],
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  let process = loop {
+    if let Some(Event::Started(process)) = started.next().await.unwrap() {
+      break process;
+    }
+  };
+  drop(started);
+  setup.proxy.down();
+  eventually("runner disconnects", async || setup.served.daemon().links.get("mac").is_none()).await;
+  let request = needy_api_client::proto::v1::ExecAttach {
+    process_id: process.process_id.clone(),
+    ..Default::default()
+  };
+  let error = ExecStream::attach(&client, request.clone()).await.err().expect("runner is offline past the deadline");
+  let diagnostic = error.diagnostic().unwrap();
+  let reconnectable = error.is_attachment_reconnectable();
+  let not_started = error.not_started();
+  setup.proxy.restore();
+  setup.connected().await;
+  let mut attached = ExecStream::attach(&client, request).await.unwrap();
+  let Some(Event::Started(resumed)) = attached.next().await.unwrap() else {
+    panic!("missing original process");
+  };
+  assert_eq!(resumed.process_id, process.process_id);
+  assert_eq!(resumed.pid, process.pid);
+  client
+    .processes()
+    .kill_process(KillProcessRequest {
+      process_id: process.process_id,
+      signal: "SIGKILL".into(),
+    })
+    .await
+    .unwrap();
+  let _finished = drain(&mut attached).await;
+  assert_eq!(diagnostic.reason, "runner.not_connected");
+  assert!(reconnectable);
+  assert!(!not_started, "Attach cannot make a statement about process creation");
+}
+
 #[tokio::test]
 async fn a_run_executor_reconnecting_before_its_deadline_starts_once() {
   use needy_api_server::control::Runs;

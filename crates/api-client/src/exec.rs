@@ -121,7 +121,10 @@ impl ExecStream {
         }
         Some(exec_response::Payload::Ended(ended)) => {
           return Err(Error::Ended {
-            reason: (!ended.reason.is_empty()).then_some(ended.reason),
+            // Preserve the explicit frame even when its human text is empty;
+            // only a transport EOF constructs Ended with no reason.
+            reason: Some(ended.reason),
+            diagnostic: message.diagnostic.and_then(|value| needy_api_proto::diagnostic::validated(&value)),
           });
         }
         // A message from a newer server with a payload this build does not
@@ -151,7 +154,12 @@ impl ExecStream {
         Some(Event::Stderr(bytes)) => stderr.extend(bytes),
         Some(Event::Exited(exit)) => break exit,
         Some(Event::Trace(_) | Event::Started(_) | Event::Detached | Event::ClipboardRequest(_) | Event::StageFileResponse(_)) => {}
-        None => return Err(Error::Ended { reason: None }),
+        None => {
+          return Err(Error::Ended {
+            reason: None,
+            diagnostic: None,
+          });
+        }
       }
     };
     // A closed input means the process exited before reading all of it;
@@ -229,3 +237,7 @@ fn exit(exited: ExecExited) -> Exit {
     signal: exited.signal,
   }
 }
+
+#[cfg(test)]
+#[path = "exec_test.rs"]
+mod tests;

@@ -115,6 +115,19 @@ impl Publisher {
         }
       }
     }
+    // The exclusive lock proves no previous publisher still owns this
+    // runtime. Retract its crash-left descriptor before any replacement
+    // listener can answer health checks with a new, unpublished identity.
+    // Invalid or symlinked records fail closed instead of being overwritten.
+    let descriptor = runtime.join("control.json");
+    match std::fs::symlink_metadata(&descriptor) {
+      Ok(_) => {
+        read(runtime).context("cannot validate stale control discovery")?;
+        std::fs::remove_file(&descriptor).context("cannot retract stale control discovery")?;
+      }
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+      Err(error) => return Err(error).context("cannot inspect stale control discovery"),
+    }
     Ok(Self {
       runtime: runtime.to_path_buf(),
       instance: instance.to_string(),
@@ -214,4 +227,29 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
   }
   Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // A crash can leave a valid old descriptor after releasing its lock. The
+  // replacement must hide it before serving, including during delayed publish.
+  #[test]
+  fn a_replacement_retracts_stale_discovery_before_it_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    let first = Publisher::acquire(&runtime, "old").unwrap();
+    first.publish(&format!("unix:{}", runtime.join("old.sock").display())).unwrap();
+    let bytes = std::fs::read(runtime.join("control.json")).unwrap();
+    drop(first);
+    write_atomic(&runtime.join("control.json"), &bytes, Some(0o600)).unwrap();
+    let replacement = Publisher::acquire(&runtime, "new").unwrap();
+    let error = read(&runtime).expect_err("the old identity must not be visible while new publication is delayed");
+    assert_eq!(error.downcast_ref::<Error>().unwrap().reason(), "discovery.not_found");
+    replacement.publish(&format!("unix:{}", runtime.join("new.sock").display())).unwrap();
+    assert_eq!(read(&runtime).unwrap().instance_id, "new");
+    assert!(Publisher::acquire(&runtime, "conflict").is_err());
+    assert_eq!(read(&runtime).unwrap().instance_id, "new");
+  }
 }

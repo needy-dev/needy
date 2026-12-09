@@ -851,7 +851,12 @@ impl From<ExecOutput> for v1::ExecResponse {
       ExecOutput::Exited(exit) => Payload::Exited(proto_exit(exit)),
       ExecOutput::Error(message) => Payload::Error(message),
       ExecOutput::DiagnosticError { .. } => unreachable!("handled above"),
-      ExecOutput::Ended(reason) => Payload::Ended(v1::ExecEnded { reason }),
+      ExecOutput::Ended { reason, diagnostic } => {
+        return Self {
+          payload: Some(Payload::Ended(v1::ExecEnded { reason })),
+          diagnostic: diagnostic.and_then(proto_diagnostic),
+        };
+      }
       ExecOutput::Detached => Payload::Detached(true),
       ExecOutput::ClipboardRequest(request) => Payload::ClipboardRequest(proto_clipboard_request(request)),
       ExecOutput::StageFileResponse(response) => Payload::StageFileResponse(proto_stage_file_response(response)),

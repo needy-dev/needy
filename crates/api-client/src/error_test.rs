@@ -83,10 +83,17 @@ fn transport_loss_distinguishes_local_io_failures_from_terminal_server_statuses(
   assert!(h2_status.is_transport_loss());
 
   assert!(Error::from(tonic::Status::unavailable("proxy returned 502")).is_transport_loss());
-  assert!(Error::Ended { reason: None }.is_transport_loss());
+  assert!(
+    Error::Ended {
+      reason: None,
+      diagnostic: None
+    }
+    .is_transport_loss()
+  );
   assert!(
     !Error::Ended {
       reason: Some("run stopped".into()),
+      diagnostic: None,
     }
     .is_transport_loss()
   );
@@ -116,4 +123,35 @@ fn transport_loss_distinguishes_local_io_failures_from_terminal_server_statuses(
     },
   ));
   assert!(runner_offline.is_transport_loss());
+}
+
+#[test]
+fn control_restart_allows_only_attachment_recovery_and_leaves_the_outcome_unknown() {
+  let restart = Error::Ended {
+    reason: Some("maintenance".into()),
+    diagnostic: Some(needy_api_proto::v1::ErrorDiagnostic {
+      reason: "connection.control_restarting".into(),
+      facts: Default::default(),
+    }),
+  };
+  assert_eq!(restart.kind(), Kind::Ended);
+  assert!(restart.is_attachment_reconnectable());
+  assert!(!restart.is_transport_loss());
+  assert!(!restart.not_started());
+
+  // The same human-readable text, without producer authorization, is final.
+  let legacy = Error::Ended {
+    reason: Some("daemon shutting down".into()),
+    diagnostic: None,
+  };
+  assert!(!legacy.is_attachment_reconnectable());
+
+  let stopped = Error::Ended {
+    reason: None,
+    diagnostic: Some(needy_api_proto::v1::ErrorDiagnostic {
+      reason: "run.ended".into(),
+      facts: Default::default(),
+    }),
+  };
+  assert!(!stopped.is_attachment_reconnectable(), "an explicit terminal diagnostic is final even without human-readable text");
 }

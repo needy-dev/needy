@@ -398,8 +398,7 @@ impl Link {
   /// An exec task: announced on the control stream, carried on the task
   /// stream the runner opens for it. Returns once the runner's executor
   /// started or attached, or with the status it refused with.
-  async fn exec(&self, mut requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
-    let initial = requests.recv().await;
+  async fn exec(&self, initial: Option<ExecRequest>, requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
     let id = self.next.fetch_add(1, Ordering::Relaxed);
     let (opened, stream) = oneshot::channel();
     self.pending().insert(
@@ -538,10 +537,22 @@ pub(crate) fn not_connected(runner: &str) -> String {
 
 #[async_trait::async_trait]
 impl Executor for RunnerExecutor {
-  async fn exec(&self, requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
+  async fn exec(&self, mut requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
+    let initial = requests.recv().await;
+    let attaching = matches!(
+      initial.as_ref().and_then(|request| request.payload.as_ref()),
+      Some(needy_api_client::proto::v1::exec_request::Payload::Attach(_))
+    );
     let link = match self.links.get(&self.runner) {
       Some(link) => link,
       None => self.links.connected(&self.runner, self.unavailable_timeout).await.ok_or_else(|| {
+        // An undelivered attachment says nothing about its existing process.
+        // Let its viewer retry after this runner returns, without advertising
+        // the no-start guarantee reserved for process creation.
+        if attaching {
+          return ControlError::Unavailable(not_connected(&self.runner))
+            .with_diagnostic("runner.not_connected", [("runner".into(), self.runner.clone())]);
+        }
         // No exec task or request has been handed to a runner. A timeout
         // here cannot leave queued work to execute after reconnection.
         ControlError::Unavailable("executor is unavailable; the wait deadline expired; the command was not started".into())
@@ -550,7 +561,7 @@ impl Executor for RunnerExecutor {
     };
     // After this call begins, loss of a response does not prove that the
     // request was never accepted. Do not retry or label it not-started.
-    link.exec(requests).await
+    link.exec(initial, requests).await
   }
 
   async fn list_processes(&self, request: ListProcessesRequest) -> Result<ListProcessesResponse, Status> {

@@ -128,9 +128,24 @@ fn continuity(
   detach(&mut term)?;
   let mut term = attach(env, id, pid, 2)?;
   checks.check("detach/attach preserves the original driving process and memory", true, "same PID, sequence 2, one start");
+  // Capture while the viewer is alive: SIGKILL cannot emit a final hint.
+  let transcript = term.transcript();
+  let resume = transcript
+    .lines()
+    .find_map(|line| line.strip_prefix("needy: resume: "))
+    .context("the viewer published no resume command before termination")?;
+  let resume = shell_words::split(resume).context("the resume command is not shell-quoted argv")?;
+  ensure!(resume.first().map(String::as_str) == Some("needy"), "the resume command must invoke needy");
   term.kill()?;
   term.wait(STEP)?;
-  let mut term = attach(env, id, pid, 3)?;
+  let mut term = env.term(&resume.iter().skip(1).map(String::as_str).collect::<Vec<_>>())?;
+  term.expect("LIFECYCLE> ", STEP)?;
+  probe(&mut term, pid, 3)?;
+  checks.check(
+    "the printed resume command reattaches after viewer termination",
+    true,
+    "command captured before SIGKILL; same driving PID and memory",
+  );
   checks.check("terminating the viewer preserves the original driving process and memory", true, "same PID, sequence 3, one start");
 
   let from = term.mark();
@@ -183,16 +198,15 @@ fn continuity(
       "start\n".to_string(),
       std::fs::read_to_string(workspace.join("native-starts"))?,
     );
-    // The old viewer's connection can fail; adoption opens a new viewer of
-    // the same terminal. Fresh input must advance the existing shell state.
-    drop(term);
+    // Keep the original CLI alive through both graceful detach and a crash.
+    // Its recovery must reopen Attach without restarting the driving program.
     if index == 0 {
       let console = runs::wait_marker(env, id, "E2E native-return=")?;
       checks.value(&console, "native-return", "255");
     }
-    term = attach(env, id, pid, 5 + index as u32)?;
+    probe(&mut term, pid, 5 + index as u32)?;
     checks.check(
-      format!("{signal}: attach resumes the original driving program"),
+      format!("{signal}: the original attached CLI resumes the driving program"),
       true,
       "same PID, retained shell variable and increasing sequence",
     );
