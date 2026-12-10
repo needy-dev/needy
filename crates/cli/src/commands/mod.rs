@@ -9,6 +9,7 @@ pub mod fs;
 pub mod image;
 pub mod proc;
 pub mod profile;
+pub mod resume;
 pub mod run;
 pub mod runner;
 pub mod shell;

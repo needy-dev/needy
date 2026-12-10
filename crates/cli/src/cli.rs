@@ -11,7 +11,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use needy_api_client::Client;
 
-use crate::commands::{client, config, daemon, fs, image, proc, run, runner, shell};
+use crate::commands::{client, config, daemon, fs, image, proc, resume, run, runner, shell};
 use crate::paths::Paths;
 
 /// Control-plane connection options for commands that talk to a daemon.
@@ -73,6 +73,8 @@ enum Command {
   Shell(shell::Args),
   /// Execute, list, attach to, and signal executor processes.
   Proc(proc::Args),
+  /// Search attachable terminals across saved contexts and reconnect to one.
+  Resume(resume::Args),
   /// Copy files between this machine and an executor.
   Fs(fs::Args),
   /// Pull, list, build, edit, export, and remove actor images.
@@ -92,6 +94,7 @@ impl Command {
       Command::Run(args) => args.connection.clone(),
       Command::Shell(args) => args.connection(),
       Command::Proc(args) => args.connection.clone(),
+      Command::Resume(args) => args.connection.clone(),
       Command::Fs(args) => args.connection.clone(),
       Command::Image(args) => args.connection(),
     }
@@ -294,6 +297,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
       Command::Run(args) => run::run(args, &ctx).await,
       Command::Shell(args) => shell::run(args, &ctx).await,
       Command::Proc(args) => proc::run(args, &ctx).await,
+      Command::Resume(args) => resume::run(args, &ctx).await,
       Command::Fs(args) => fs::run(args, &ctx).await,
       Command::Image(args) => image::run(args, &ctx).await,
       Command::Proxy(args) => crate::proxy_command::run(args).await,

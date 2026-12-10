@@ -43,6 +43,20 @@ pub async fn connect_kept_alive(argv: Vec<String>) -> needy_api_client::Result<C
   connect_with(argv, true).await
 }
 
+/// Background inventory never falls back to an interactive connector. A
+/// shared mux has private stdio and keeps its existing idle lifetime.
+pub(crate) async fn connect_discovery(argv: Vec<String>) -> needy_api_client::Result<Client> {
+  match ensure_address(&argv).await {
+    Some(address) => Client::connect(&address).await,
+    None => Err(needy_api_client::Error::Connector {
+      reason: "connector.background_unavailable",
+      program: argv.first().cloned().unwrap_or_default(),
+      message: "background connection unavailable; prepare it with needy config context check".into(),
+      exit_code: None,
+    }),
+  }
+}
+
 async fn connect_with(argv: Vec<String>, keep_alive: bool) -> needy_api_client::Result<Client> {
   if let Some(addr) = ensure_address(&argv).await {
     let connected = if keep_alive {

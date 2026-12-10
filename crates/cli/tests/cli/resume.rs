@@ -1,0 +1,247 @@
+//! The actual picker and attachment relay on a PTY, with isolated control
+//! processes. These are local automated checks, not a cross-machine claim.
+
+use super::*;
+use std::io::{Read as _, Write as _};
+use std::sync::{Arc, Mutex};
+
+struct Picker {
+  child: Box<dyn portable_pty::Child + Send + Sync>,
+  master: Box<dyn portable_pty::MasterPty + Send>,
+  input: Box<dyn std::io::Write + Send>,
+  bytes: Arc<Mutex<Vec<u8>>>,
+  original_flags: u64,
+}
+
+impl Picker {
+  fn start(home: &Home, args: &[&str]) -> Self {
+    let pair = portable_pty::native_pty_system()
+      .openpty(portable_pty::PtySize {
+        rows: 24,
+        cols: 100,
+        pixel_width: 0,
+        pixel_height: 0,
+      })
+      .unwrap();
+    let original_flags = pair.master.get_termios().unwrap().local_flags.bits() as u64;
+    let template = home.needy();
+    let mut command = portable_pty::CommandBuilder::new(template.get_program());
+    command.args(args);
+    for (name, value) in template.get_envs() {
+      match value {
+        Some(value) => command.env(name, value),
+        None => command.env_remove(name),
+      }
+    }
+    command.env("TERM", "xterm-256color");
+    let child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let input = pair.master.take_writer().unwrap();
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let output = bytes.clone();
+    std::thread::spawn(move || {
+      let mut buffer = [0; 4096];
+      while let Ok(count) = reader.read(&mut buffer) {
+        if count == 0 {
+          break;
+        }
+        output.lock().unwrap().extend_from_slice(&buffer[..count]);
+      }
+    });
+    Self {
+      child,
+      master: pair.master,
+      input,
+      bytes,
+      original_flags,
+    }
+  }
+
+  fn text(&self) -> String {
+    String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+  }
+
+  fn wait_text(&mut self, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !self.text().contains(text) {
+      assert!(self.child.try_wait().unwrap().is_none(), "picker exited before {text}: {}", self.text());
+      assert!(Instant::now() < deadline, "picker never showed {text}: {}", self.text());
+      std::thread::sleep(Duration::from_millis(10));
+    }
+  }
+
+  fn send(&mut self, input: &[u8]) {
+    self.input.write_all(input).unwrap();
+    self.input.flush().unwrap();
+  }
+
+  fn finish(&mut self) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+      if let Some(status) = self.child.try_wait().unwrap() {
+        break status;
+      }
+      assert!(Instant::now() < deadline, "picker did not exit: {}", self.text());
+      std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.exit_code(), 0, "{}", self.text());
+    assert_eq!(self.master.get_termios().unwrap().local_flags.bits() as u64, self.original_flags, "raw mode leaked");
+    let mut terminal = vt100::Parser::new(24.try_into().unwrap(), 100.try_into().unwrap(), 0);
+    terminal.process(&self.bytes.lock().unwrap());
+    assert!(!terminal.screen().alternate_screen(), "alternate screen leaked");
+  }
+}
+
+impl Drop for Picker {
+  fn drop(&mut self) {
+    if self.child.try_wait().unwrap().is_none() {
+      self.child.kill().expect("stop fixture picker");
+    }
+    self.child.wait().expect("reap fixture picker");
+  }
+}
+
+const TOKEN: &str = "needy-client.static-resume-test.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn control(home: &Home) -> Daemon {
+  let clients = home.write("clients.yaml", &format!("clients:\n  - name: resume-test\n    token: {TOKEN}\n"));
+  let child = home
+    .needy()
+    .args(["daemon", "serve", "--clients-file"])
+    .arg(clients)
+    .args(stand_in_actor(home))
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+  let mut daemon = Daemon::new(home, child);
+  daemon.wait_ready();
+  daemon
+}
+
+fn context(home: &Home) -> needy_config::global::Context {
+  needy_config::global::Context {
+    address: Some(format!("unix:{}", home.path().join("run/daemon.sock").display())),
+    proxy_command: None,
+    headers: Default::default(),
+    credential: TOKEN.into(),
+    identity: needy_config::global::Identity {
+      client_id: "static-resume-test".into(),
+      name: "resume-test".into(),
+      access: needy_config::global::Access::Runs,
+      paired_at_ms: 0,
+    },
+  }
+}
+
+fn configuration(home: &Home, contexts: std::collections::BTreeMap<String, needy_config::global::Context>) -> PathBuf {
+  use std::os::unix::fs::PermissionsExt as _;
+  let path = home.path().join("picker.yaml");
+  let config = needy_config::global::Config {
+    contexts,
+    paths: needy_config::global::Paths {
+      runtime: Some(home.path().join("unused-runtime")),
+      ..Default::default()
+    },
+    ..Default::default()
+  };
+  std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+  std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  path
+}
+
+#[test]
+fn resume_refuses_piped_input_with_an_actionable_diagnostic() {
+  let home = Home::new();
+  let output = home.run(&["--diagnostic-format", "json", "resume"]);
+  assert_eq!(output.status.code(), Some(1));
+  let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+  assert_eq!(error["reason"], "terminal.tty_required");
+  assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn resume_searches_two_controls_and_attaches_to_the_selected_same_title_terminal() {
+  let first = Home::new();
+  let second = Home::new();
+  let client = Home::new();
+  let _first = control(&first);
+  let _second = control(&second);
+  for (home, label) in [(&first, "node-a"), (&second, "node-b")] {
+    let script = format!(r#"printf '\033]2;shared review\007{label}\n'; while IFS= read -r line; do printf 'received:%s\n' "$line"; done"#);
+    let output = home.run(&["proc", "exec", "--host", "-dt", "--", "sh", "-c", &script]);
+    assert!(output.status.success(), "{}", stderr(&output));
+  }
+  let mut offline = context(&first);
+  offline.address = Some(format!("unix:{}", client.path().join("missing.sock").display()));
+  let config = configuration(
+    &client,
+    [
+      ("context-a".into(), context(&first)),
+      ("context-b".into(), context(&second)),
+      ("offline".into(), offline),
+    ]
+    .into(),
+  );
+  let mut picker = Picker::start(&client, &["--config", config.to_str().unwrap(), "resume"]);
+  picker.wait_text("shared review");
+  picker.wait_text("3/3 sources");
+  picker.send(b"context-b\r");
+  picker.wait_text("node-b");
+  picker.send(b"hello\n");
+  picker.wait_text("received:hello");
+  picker.send(&[0x1d]);
+  picker.finish();
+  let processes = second.run(&["proc", "ls", "-o", "json"]);
+  let rows: Vec<serde_json::Value> = serde_json::from_slice(&processes.stdout).unwrap();
+  assert!(rows.iter().any(|row| row["state"] == "running"), "detach must keep the original process alive");
+}
+
+#[test]
+fn resume_reports_old_control_and_restores_terminal_on_cancel() {
+  let home = Home::new();
+  let daemon = EndingDaemon::start(&home, None);
+  let mut picker = Picker::start(&home, &["resume", "--address", &daemon.endpoint]);
+  picker.wait_text("upgrade control");
+  picker.send(b"\x1b");
+  picker.finish();
+}
+
+#[test]
+fn bare_interactive_run_attach_opens_a_picker_and_can_leave_an_empty_list() {
+  let home = Home::new();
+  let _daemon = Daemon::start(&home);
+  let mut picker = Picker::start(&home, &["run", "attach"]);
+  picker.wait_text("No attachable terminals");
+  picker.send(b"\x1b");
+  picker.finish();
+}
+
+#[test]
+fn resume_restores_terminal_when_terminated_while_scanning() {
+  let home = Home::new();
+  let config = configuration(&home, Default::default());
+  let mut picker = Picker::start(&home, &["resume", "--config", config.to_str().unwrap()]);
+  picker.wait_text("Resume a terminal");
+  kill(picker.child.process_id().unwrap(), "TERM");
+  picker.finish();
+}
+
+#[test]
+fn resume_connector_failure_never_inherits_stderr_into_the_picker() {
+  let home = Home::new();
+  let mut source = context(&home);
+  source.address = None;
+  source.proxy_command = Some(vec![
+    "sh".into(),
+    "-c".into(),
+    "echo forbidden-connector-output >&2; exit 7".into(),
+  ]);
+  let config = configuration(&home, [("proxy".into(), source)].into());
+  let mut picker = Picker::start(&home, &["resume", "--config", config.to_str().unwrap()]);
+  picker.wait_text("No sources could be reached");
+  assert!(!picker.text().contains("forbidden-connector-output"));
+  picker.send(b"\x1b");
+  picker.finish();
+}
