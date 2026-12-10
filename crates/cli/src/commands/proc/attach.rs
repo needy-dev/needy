@@ -103,6 +103,83 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
 /// explicit terminal `ExecEnded` reason). A structured control restart also
 /// reopens the attachment. Never retries `Start` or replays user input.
 pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: RelayOptions<'_>, ctx: &Context) -> Result<i32> {
+  let resume = resume_command(selection, &attach, &opts, ctx)?;
+  let result = relay_attached(selection, &mut attach, opts, &output::command(&resume), ctx).await;
+  match result {
+    Err(error) => {
+      let ended = error.downcast_ref::<relay::Error>().is_some_and(relay::Error::ended);
+      let error = crate::diagnostics::Resume::new(error, resume).into();
+      if ended {
+        crate::diagnostics::render_in(&error, ctx.diagnostic_format, Some(ctx));
+        Ok(needy_core_executor::signals::ENDED)
+      } else {
+        Err(error)
+      }
+    }
+    outcome => outcome,
+  }
+}
+
+/// A manual recovery command reopens only the original attachment. It carries
+/// credential references rather than bearer values and deliberately requests
+/// replay, just like automatic reconnection.
+/// A read-only viewer must stay read-only on resume.
+fn resume_command(selection: &Resolved, attach: &ExecAttach, opts: &RelayOptions<'_>, ctx: &Context) -> Result<Vec<String>> {
+  let run = !attach.run_id.is_empty();
+  let mut argv = vec!["needy".into()];
+  argv.extend(selection.config_selection());
+  argv.extend([
+    if run { "run" } else { "proc" }.into(),
+    "attach".into(),
+    if run {
+      &attach.run_id
+    } else {
+      &attach.process_id
+    }
+    .clone(),
+  ]);
+  argv.extend(selection.remote_selection(ctx));
+  if attach.read_only {
+    argv.push("--read-only".into());
+  }
+  if opts.detach_keys != relay::DEFAULT_DETACH_KEYS {
+    argv.extend(["--detach-keys".into(), opts.detach_keys.into()]);
+  }
+  if run {
+    let clipboard = match opts.clipboard {
+      ClipboardMode::Images => "images",
+      ClipboardMode::All => "all",
+      ClipboardMode::Off => "off",
+    };
+    argv.extend(["--clipboard".into(), clipboard.into()]);
+    if !opts.paste_files {
+      argv.push("--no-paste-files".into());
+    }
+  }
+  if selection.context.is_none() && selection.address.is_none() {
+    // An inherited connector without a saved context has no --address form.
+    // Its existing non-secret execution ABI pins the connector instead of
+    // falling back to whichever context becomes the default later.
+    let execution =
+      selection.execution(None)?.ok_or_else(|| anyhow::anyhow!("the selected connector has no reusable configuration reference"))?;
+    argv.splice(
+      0..0,
+      [
+        "env".into(),
+        format!("{}={execution}", crate::connection::EXECUTION_CONTEXT),
+      ],
+    );
+  }
+  Ok(argv)
+}
+
+async fn relay_attached(
+  selection: &Resolved,
+  attach: &mut ExecAttach,
+  opts: RelayOptions<'_>,
+  reattach_hint: &str,
+  ctx: &Context,
+) -> Result<i32> {
   let detach_keys = relay::DetachKeys::parse(opts.detach_keys)?;
   let tty = relay::interactive();
   let read_only = attach.read_only;
@@ -120,10 +197,11 @@ pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: Re
   } else {
     format!("process {}", attach.process_id)
   };
-  let reattach_hint = resume_command(selection, &attach, ctx);
   // SIGKILL cannot run cleanup or print a final hint. Publish the existing
   // target before entering the relay, while stderr is outside raw mode.
-  output::message(format!("resume: {reattach_hint}"));
+  if !matches!(ctx.diagnostic_format, crate::diagnostics::Format::Json) {
+    output::message(format!("resume: {reattach_hint}"));
+  }
 
   // Establish initial kept-alive connection and attachment stream.
   let progress = output::Progress::new(ctx.connection_feedback(), "Opening attachment stream");
@@ -154,19 +232,25 @@ pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: Re
       Ok(ended) => return super::exec::status(Ok(ended), ctx),
       Err(relay::Error::Client(ref err)) if err.is_attachment_reconnectable() => {
         tracing::debug!("attach stream to {target_label} lost transport: {err}");
-        crate::output::after_terminal(format!("connection lost; resume: {reattach_hint}"));
+        if !matches!(ctx.diagnostic_format, crate::diagnostics::Format::Json) {
+          crate::output::after_terminal(format!("connection lost; resume: {reattach_hint}"));
+        }
         // Only reset backoff when the previous attachment actually became
         // active (received `ExecStarted`), so fast-failing handshakes back off.
         if started_flag.load(Ordering::Acquire) {
           attempt = 0;
         }
       }
-      Err(err) => return super::exec::status(Err(err), ctx),
+      Err(err @ relay::Error::Terminated(_)) => {
+        crate::output::after_terminal(format!("left {target_label}; `{reattach_hint}` returns to it"));
+        return super::exec::status(Err(err), ctx);
+      }
+      Err(err) => return Err(err.into()),
     }
 
     // Reconnect loop: runs until reattached, cancelled by user (`Ctrl-C`), or
     // the server rejects the attachment with a terminal error.
-    let mut status = StatusLine::new(tty);
+    let mut status = StatusLine::new(tty, !ctx.quiet && !matches!(ctx.diagnostic_format, crate::diagnostics::Format::Json));
     let mut cancel = CancelSignals::new();
     stream = loop {
       attempt = attempt.saturating_add(1);
@@ -237,35 +321,6 @@ pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: Re
       }
     };
   }
-}
-
-/// A manual attachment to the existing target, with the original non-secret
-/// connection selection. A read-only viewer must stay read-only on resume.
-fn resume_command(selection: &Resolved, attach: &ExecAttach, ctx: &Context) -> String {
-  let mut args = vec!["needy".to_string()];
-  args.extend(selection.config_selection());
-  args.extend(if attach.run_id.is_empty() {
-    ["proc".into(), "attach".into(), attach.process_id.clone()]
-  } else {
-    ["run".into(), "attach".into(), attach.run_id.clone()]
-  });
-  args.extend(selection.remote_selection(ctx));
-  if attach.read_only {
-    args.push("--read-only".into());
-  }
-  // NOTICE: shell_words::join leaves zsh brace/glob characters bare. Use the
-  // conservative bash/zsh quoting also used by commands::shell::script.
-  args
-    .iter()
-    .map(|word| {
-      if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@+,-".contains(c)) {
-        word.clone()
-      } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
-      }
-    })
-    .collect::<Vec<_>>()
-    .join(" ")
 }
 
 enum WaitOutcome {
@@ -414,15 +469,23 @@ impl CancelSignals {
 /// plain lines when stderr is redirected.
 struct StatusLine {
   tty: bool,
+  enabled: bool,
   active: bool,
 }
 
 impl StatusLine {
-  fn new(tty: bool) -> Self {
-    Self { tty, active: false }
+  fn new(tty: bool, enabled: bool) -> Self {
+    Self {
+      tty,
+      enabled,
+      active: false,
+    }
   }
 
   fn update(&mut self, message: &str) {
+    if !self.enabled {
+      return;
+    }
     let mut stderr = std::io::stderr().lock();
     if self.tty {
       let _ = write!(stderr, "\r\x1b[2K{message}");

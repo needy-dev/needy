@@ -24,12 +24,34 @@ calls do not become automatically retried commands. An ended stream received
 before the attachment became active is eligible only for attachment recovery,
 never for repeating a creation or execution request.
 
+Local HTTP/2 `ENHANCE_YOUR_CALM` failures are transport loss even when tonic
+represents them as `ResourceExhausted`. The classification requires a local
+error source and no producer diagnostic. An executor's actual capacity refusal
+remains terminal. Runner error forwarding normalizes transport failures before
+serialization removes their Rust error sources.
+
+An attachment that exits on an unexpected error prints a copyable command to
+attach to the same run or process. JSON diagnostics include that command in a
+`checks` entry whose summary starts with `Resume`. The command retains the
+selected configuration, context or address, credential-file reference,
+read-only mode and attachment options; it never contains a bearer value.
+An inherited connector without a saved context uses the existing non-secret
+execution reference to retain its transport. Detach and cancelled reconnection
+messages use the same scoped command. Recovery requests replay so the terminal
+can redraw, even if the original invocation disabled replay.
+
+The original failure reason and diagnostic facts remain available. An ended
+stream without an observed process exit keeps exit 255 and an unknown outcome;
+an actual process exit keeps its own exit code without an interruption diagnostic.
+This recovery change does not increase HTTP/2 framing budgets or guarantee that
+the underlying output-pressure condition cannot recur.
+
 ## Manual resume
 
 `run create -it`, `run attach` and `proc attach` print a `resume:` command on
 stderr before opening the attachment relay. This makes the command available
 even if the client is later killed with SIGKILL, when no final output or cleanup
-can run. `--quiet` suppresses this initial non-error message. A recoverable
+can run. `--quiet` and JSON diagnostics suppress this initial non-error message. A recoverable
 disconnect or a viewer detach prints the command again after leaving raw mode.
 
 The command uses the existing run or process ID and the originally selected
@@ -94,6 +116,15 @@ field. Recovery from a graceful restart requires an updated client and control
 daemon; old explicit shutdown responses retain their existing terminal behavior.
 
 ## Verification
+
+The local automated [attachment regressions](../../../../crates/cli/tests/cli/attachments.rs)
+exercise a real HTTP/2 `ENHANCE_YOUR_CALM` reset, scoped manual recovery for both
+runs and processes, credential-file references, and valid JSON after a failed
+reconnect. They execute emitted recovery commands and observe the original
+process's exit. The [API client regressions](../../../../crates/api-client/src/error_test.rs)
+also distinguish genuine capacity refusals and preserve recovery classification
+through runner error serialization. These are local tests, not deployment or
+cross-machine continuity evidence for the HTTP/2 follow-up.
 
 Add behavioral regressions for an attached CLI surviving control restart and
 reattaching to the same process, terminal end conditions, and ordinary exec's

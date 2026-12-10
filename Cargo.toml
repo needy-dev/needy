@@ -47,6 +47,7 @@ fuser = { version = "0.19", default-features = false }
 flate2 = "1"
 gethostname = "1"
 glob-match = "0.2"
+h2 = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }

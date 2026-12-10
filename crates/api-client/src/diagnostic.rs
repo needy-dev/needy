@@ -25,7 +25,14 @@ pub fn with_status(mut status: Status, value: ErrorDiagnostic) -> Status {
 
 pub fn task_error(status: &Status) -> TaskError {
   TaskError {
-    code: status.code() as i32,
+    // The bridge cannot serialize source(). Preserve transport recovery
+    // semantics before it loses the evidence distinguishing a local failure
+    // from a server-returned refusal with the same gRPC code.
+    code: if crate::error::status_is_transport_error(status) {
+      Code::Unavailable
+    } else {
+      status.code()
+    } as i32,
     message: status.message().to_string(),
     details: if status.code() == Code::PermissionDenied && ExecRefusal::decode(status.details()).is_ok() {
       status.details().to_vec()

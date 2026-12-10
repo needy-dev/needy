@@ -228,12 +228,22 @@ impl Error {
 /// error: error reading a body from connection` or keepalive timeouts) into a
 /// `Status` with a concrete `source()` error, whereas server-returned gRPC
 /// statuses decoded from trailers have no `source()`.
-fn status_is_transport_error(status: &tonic::Status) -> bool {
+pub(crate) fn status_is_transport_error(status: &tonic::Status) -> bool {
+  // Source: https://github.com/hyperium/tonic/blob/4c0f455c264fe2ec9f9ab5d0cc7fd2824d5daf70/tonic/src/status.rs#L415-L435
+  // Reference: gRPC's HTTP/2 error mapping in that table.
+  // NOTICE: ENHANCE_YOUR_CALM is ResourceExhausted at the transport layer,
+  // not proof that an executor refused admission. Require its local source
+  // and no producer diagnostic so genuine server capacity errors stay final.
   std::error::Error::source(status).is_some()
     && crate::diagnostic::from_status(status).is_none()
     && matches!(
       status.code(),
-      tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+      tonic::Code::Unknown
+        | tonic::Code::Internal
+        | tonic::Code::Unavailable
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::Cancelled
+        | tonic::Code::ResourceExhausted
     )
 }
 
