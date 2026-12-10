@@ -483,6 +483,9 @@ async fn start_detached_tty(executor: &Executor, script: &str) -> String {
 }
 
 // A title belongs to the process owner's PTY model, even without viewers.
+// Source: xterm patch 412 OSC commands:
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
 #[tokio::test]
 async fn detached_terminal_metadata_tracks_title_changes_and_clear() {
   let executor = executor().await;

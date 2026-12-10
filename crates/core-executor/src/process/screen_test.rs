@@ -1,6 +1,9 @@
 use super::*;
 
 #[test]
+// Source: xterm patch 412 OSC commands; split/invalid bytes are synthetic.
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
 fn title_metadata_follows_split_sequences_without_exposing_controls() {
   let mut screen = Screen::new((5, 20));
   screen.process(b"\x1b]2;review ");

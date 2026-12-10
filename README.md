@@ -116,11 +116,15 @@ Use `ctrl-]` to detach and leave a run active:
 
 ```sh
 needy run ls
-needy run attach                    # defaults to the only live run
+needy resume                        # search terminals across saved connections
+needy run attach                    # choose a run on the selected connection
 needy run exec latest -- uname -a   # routed through the run's rules
 needy run report latest             # trace summary: routed commands, denied hosts, faults
 needy run stop                      # graceful stop + mirror-out / sync merge
 ```
+
+The terminal picker shows program-supplied titles and keeps unavailable sources
+visible. See its [usage and local automated evidence](docs/ai/references/cli/2026-12-10-terminal-resume.md).
 
 To run an agent by typing its name in your own zsh or bash, without the
 `needy` prefix (other commands run as usual):

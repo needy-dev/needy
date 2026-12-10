@@ -257,7 +257,7 @@
       </tr>
     </table>
     <p>责任向下分配：CLI 拥有 TUI、跨 context 合并和连接选择；daemon 拥有可 attach 策略、来源枚举和部分失败语义；core-executor 拥有 PTY 的真实 title 和活动信息；api-server 拥有领域契约与授权及 wire 转换；api-proto 只通过 proto 生成。配置层不增加程序专属字段。实现者选择终端绘图库，但复用仓库现有 crossterm 及 attach relay，不在 CLI 手写终端解析器。</p>
-    <p>设计资料：<code>document/terminal-resume</code> 为完整设计；<code>html/terminal-resume-panel</code> 为交互草图。批准后的仓库记录放在 <code>docs/ai/references/cli/</code> 并更新该目录 INDEX，遵守仓库文档位置要求。当前仅有被 git 忽略的本地 artifact，未改动产品源码。</p>
+    <p>设计资料：<code>document/terminal-resume</code> 为完整设计；<code>html/terminal-resume-panel</code> 为交互草图。仓库记录放在 <code>docs/ai/references/cli/</code> 并更新该目录 INDEX，遵守仓库文档位置要求。本段保留设计阶段的源码观察；实现结论见文末。</p>
   </details>
   <details id="x6RI0e_s" summary="本轮设计检查记录（2026-12-10）" open="false">
     <p>独立 builder 审阅已完成，补充了扫描后退出的最终重放语义、显式 context 的配置优先级，以及共享 mux 与扫描请求的清理边界。复审结论：没有阻碍制定实现方案的重要未决问题。</p>
@@ -267,4 +267,15 @@
   </details>
   <h2 id="ZnQsJ9Ly">确认后实现</h2>
   <p id="eHTr4m_a">本次确认覆盖上述发现范围、终端标题来源、两个命令入口及错误反馈：<ask id="approve"><option value="approve">按这个范围实现</option><option value="revise">先修改方案</option></ask></p>
+  <h2>实现结论</h2>
+  <p><ref verify="terminal-resume"/></p>
+  <p>实现沿用已批准范围。尚未上报标题的旧 guest／executor 使用回退标题；旧 control 需要升级才能使用发现接口。实际跨机与真实 actor 镜像验证和本地自动化证据分别报告。</p>
+  <ul>
+    <li>绘制使用仓库已有 crossterm；同步零超时轮询输入，避免 picker 的后台读取线程与 attach relay 竞争。</li>
+    <li>来源详情用 Tab 打开并支持滚动；保留主列表的紧凑双行布局。</li>
+    <li>刷新后目标消失时保留原选择身份，要求重新选择，防止 Enter 意外进入替代行。</li>
+    <li>共享 mux 不可用或被禁用时，该来源明确失败，发现阶段不回退到继承 stderr 的连接方式。</li>
+  </ul>
+  <p>实现过程的修正：PTY 测试 fixture 改用原始 shell 字符串以免 Rust 将八进制 shell 转义解释为 NUL；bridge fixture 补齐 guest 配置阶段再进入 Ready；现有帮助契约加入已批准的 resume 命令；终端模式断言改用平台原生 flags 类型。未将并行 actor-program 工作混入本任务提交。</p>
 </doc>
+

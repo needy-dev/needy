@@ -144,6 +144,9 @@ fn output(events: &[Event]) -> String {
 }
 
 #[tokio::test]
+// Source: xterm patch 412 OSC commands, matching the terminal owner's parser:
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
 async fn terminal_discovery_reports_runner_titles_and_disconnected_sources() {
   let setup = Setup::start().await;
   let client = setup.client();

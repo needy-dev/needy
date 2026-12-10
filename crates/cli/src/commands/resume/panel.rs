@@ -329,8 +329,8 @@ pub(super) async fn pick(
                   view.message = Some("Choose an available terminal; the previous selection may have ended.".into());
                 }
                 KeyCode::Backspace => { let mut query = model.query.clone(); query.pop(); model.set_query(query); }
-                KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) => {
-                  if model.query.chars().count() < 512 { let mut query = model.query.clone(); query.push(c); model.set_query(query); }
+                KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) && model.query.chars().count() < 512 => {
+                  let mut query = model.query.clone(); query.push(c); model.set_query(query);
                 }
                 _ => {}
               }

@@ -1,5 +1,8 @@
 //! The actual picker and attachment relay on a PTY, with isolated control
 //! processes. These are local automated checks, not a cross-machine claim.
+// Source: xterm patch 412, OSC commands and C0 controls:
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
 
 use super::*;
 use std::io::{Read as _, Write as _};
@@ -10,7 +13,7 @@ struct Picker {
   master: Box<dyn portable_pty::MasterPty + Send>,
   input: Box<dyn std::io::Write + Send>,
   bytes: Arc<Mutex<Vec<u8>>>,
-  original_flags: u64,
+  original_flags: libc::tcflag_t,
 }
 
 impl Picker {
@@ -23,7 +26,7 @@ impl Picker {
         pixel_height: 0,
       })
       .unwrap();
-    let original_flags = pair.master.get_termios().unwrap().local_flags.bits() as u64;
+    let original_flags = pair.master.get_termios().unwrap().local_flags.bits();
     let template = home.needy();
     let mut command = portable_pty::CommandBuilder::new(template.get_program());
     command.args(args);
@@ -86,7 +89,7 @@ impl Picker {
       std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(status.exit_code(), 0, "{}", self.text());
-    assert_eq!(self.master.get_termios().unwrap().local_flags.bits() as u64, self.original_flags, "raw mode leaked");
+    assert_eq!(self.master.get_termios().unwrap().local_flags.bits(), self.original_flags, "raw mode leaked");
     let mut terminal = vt100::Parser::new(24.try_into().unwrap(), 100.try_into().unwrap(), 0);
     terminal.process(&self.bytes.lock().unwrap());
     assert!(!terminal.screen().alternate_screen(), "alternate screen leaked");
@@ -225,6 +228,26 @@ fn resume_restores_terminal_when_terminated_while_scanning() {
   let mut picker = Picker::start(&home, &["resume", "--config", config.to_str().unwrap()]);
   picker.wait_text("Resume a terminal");
   kill(picker.child.process_id().unwrap(), "TERM");
+  picker.finish();
+}
+
+#[test]
+fn resume_can_leave_a_terminal_too_small_for_selection() {
+  let home = Home::new();
+  let config = configuration(&home, Default::default());
+  let mut picker = Picker::start(&home, &["resume", "--config", config.to_str().unwrap()]);
+  picker.wait_text("Resume a terminal");
+  picker
+    .master
+    .resize(portable_pty::PtySize {
+      rows: 8,
+      cols: 30,
+      pixel_width: 0,
+      pixel_height: 0,
+    })
+    .unwrap();
+  picker.wait_text("Enlarge terminal");
+  picker.send(b"\x1b");
   picker.finish();
 }
 

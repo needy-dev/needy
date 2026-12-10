@@ -62,6 +62,9 @@ async fn discovery_excludes_pipes_ended_internal_and_unheld_processes() {
 }
 
 #[tokio::test]
+// Source: xterm patch 412 OSC commands, matching the terminal owner's parser:
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
 async fn discovery_returns_native_terminal_title_and_attachable_target() {
   let started = crate::testing::daemon().await;
   let daemon = &started.daemon;
