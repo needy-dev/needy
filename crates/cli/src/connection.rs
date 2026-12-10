@@ -85,6 +85,7 @@ impl Resolved {
   /// overwrite the picker. Return the concrete discovered identity alongside
   /// the client so Enter attaches to the control that supplied the inventory.
   pub(crate) async fn connect_discovery(&self) -> Result<(Client, Self)> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut snapshot = self.clone();
     #[cfg(unix)]
     if let Some(directory) = &self.discovery_dir {
