@@ -1,0 +1,9 @@
+
+running 4 tests
+test relay::terminals::tests::an_unseen_registered_runner_is_an_explicit_unavailable_source ... ok
+test relay::terminals::tests::discovery_excludes_pipes_ended_internal_and_unheld_processes ... ok
+test relay::terminals::tests::discovery_returns_native_terminal_title_and_attachable_target ... ok
+test relay::terminals::tests::inventory_deadline_covers_metadata_processing_after_a_ready_reply ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 416 filtered out; finished in 5.16s
+

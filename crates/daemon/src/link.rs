@@ -98,12 +98,12 @@ enum Pending {
 /// Removing an abandoned task also drops its queued start request. Without
 /// this guard, cancellation while waiting for the task stream could leave
 /// work for a runner to accept after its caller stopped waiting.
-struct PendingExec<'a> {
+struct PendingTask<'a> {
   link: &'a Link,
   id: u64,
 }
 
-impl Drop for PendingExec<'_> {
+impl Drop for PendingTask<'_> {
   fn drop(&mut self) {
     self.link.take(self.id);
   }
@@ -380,6 +380,8 @@ impl Link {
     let id = self.next.fetch_add(1, Ordering::Relaxed);
     let (reply, answer) = oneshot::channel();
     self.pending().insert(id, Pending::Reply(reply));
+    // Unary inventory can be cancelled before the link's own deadline.
+    let _pending = PendingTask { link: self, id };
     let answered = async {
       self.announce(id, kind).await?;
       tokio::select! {
@@ -409,7 +411,7 @@ impl Link {
         opened,
       },
     );
-    let pending = PendingExec { link: self, id };
+    let pending = PendingTask { link: self, id };
     let opened = async {
       self.announce(id, runner_task::Kind::Exec(ExecTask { initial })).await?;
       tokio::select! {
@@ -455,7 +457,7 @@ impl Link {
         opened,
       },
     );
-    let pending = PendingExec { link: self, id };
+    let pending = PendingTask { link: self, id };
     let opened = async {
       self
         .announce(id, runner_task::Kind::Fs(FsTask { initial }))

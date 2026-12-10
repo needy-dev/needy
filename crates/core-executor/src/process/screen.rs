@@ -199,6 +199,14 @@ impl Screen {
     self.written
   }
 
+  /// A bounded display value; raw terminal sequences remain in the model for
+  /// redraw, while metadata must never execute controls in another terminal.
+  pub(super) fn title(&self) -> Option<String> {
+    let bytes = self.parser.callbacks().title.as_deref()?;
+    let title: String = String::from_utf8_lossy(bytes).chars().filter(|c| !c.is_control()).take(512).collect();
+    (!title.trim().is_empty()).then_some(title)
+  }
+
   /// Follows `bytes` and returns the answers a terminal would send to the
   /// queries in them the model can answer: the cursor position (DSR 6), the
   /// status (DSR 5) and the primary device attributes (DA1).

@@ -113,6 +113,25 @@ impl<P: Processes> ProcessService for Adapter<P> {
     Ok(Response::new(ListProcessesResponse { processes }))
   }
 
+  async fn list_terminals(
+    &self,
+    request: Request<needy_api_proto::v1::ListTerminalsRequest>,
+  ) -> Result<Response<needy_api_proto::v1::ListTerminalsResponse>, Status> {
+    operator(&self.caller, &request, "actors cannot list terminals", "runners cannot list terminals")?;
+    let list = self.processes.terminals().await?;
+    Ok(Response::new(needy_api_proto::v1::ListTerminalsResponse {
+      terminals: list.terminals.into_iter().map(Into::into).collect(),
+      issues: list
+        .issues
+        .into_iter()
+        .map(|issue| needy_api_proto::v1::TerminalIssue {
+          source: issue.source,
+          message: issue.message,
+        })
+        .collect(),
+    }))
+  }
+
   async fn kill_process(&self, request: Request<KillProcessRequest>) -> Result<Response<KillProcessResponse>, Status> {
     let caller = operator(&self.caller, &request, "actors cannot kill processes", "runners cannot kill processes")?;
     let request = request.into_inner();

@@ -12,7 +12,7 @@ fn help_lists_only_the_canonical_command_groups() {
   assert_eq!(
     names,
     [
-      "config", "daemon", "client", "runner", "run", "shell", "proc", "fs", "image", "help"
+      "config", "daemon", "client", "runner", "run", "shell", "proc", "resume", "fs", "image", "help"
     ]
   );
 }

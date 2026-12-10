@@ -371,6 +371,9 @@ fn info(proc: &Proc, executor: &str) -> ProcessInfo {
     // process; the control daemon, which relays every start, fills it in.
     // Keeping it here waits for an executor that serves more than one daemon.
     origin: needy_api_proto::v1::Origin::Unspecified.into(),
+    title: proc.title(),
+    last_activity_ms: proc.last_activity_ms(),
+    attachable: Some(true),
   }
 }
 
@@ -493,6 +496,13 @@ impl ProcessService for ExecutorService {
     Ok(Response::new(self.open(Box::pin(request.into_inner())).await?))
   }
 
+  async fn list_terminals(
+    &self,
+    _request: Request<needy_api_client::proto::v1::ListTerminalsRequest>,
+  ) -> Result<Response<needy_api_client::proto::v1::ListTerminalsResponse>, Status> {
+    Err(Status::unimplemented("terminal discovery is served by the control plane"))
+  }
+
   async fn list_processes(&self, request: Request<ListProcessesRequest>) -> Result<Response<ListProcessesResponse>, Status> {
     let run = request.into_inner().run_id;
     let processes = self.host.list().iter().filter(|p| run.is_empty() || p.run_id == run).map(|p| info(p, &self.name)).collect();
@@ -525,6 +535,13 @@ impl ProcessService for PreservingService {
   async fn exec(&self, request: Request<Streaming<ExecRequest>>) -> Result<Response<Self::ExecStream>, Status> {
     Ok(Response::new(self.0.open_preserving(Box::pin(request.into_inner())).await?))
   }
+  async fn list_terminals(
+    &self,
+    _request: Request<needy_api_client::proto::v1::ListTerminalsRequest>,
+  ) -> Result<Response<needy_api_client::proto::v1::ListTerminalsResponse>, Status> {
+    Err(Status::unimplemented("terminal discovery is served by the control plane"))
+  }
+
   async fn list_processes(&self, request: Request<ListProcessesRequest>) -> Result<Response<ListProcessesResponse>, Status> {
     self.0.list_processes(request).await
   }

@@ -229,6 +229,13 @@ impl ProcessService for TerminalService {
     Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
   }
 
+  async fn list_terminals(
+    &self,
+    _request: Request<needy_api_client::proto::v1::ListTerminalsRequest>,
+  ) -> Result<Response<needy_api_client::proto::v1::ListTerminalsResponse>, Status> {
+    Err(Status::unimplemented("terminal discovery is served by the control plane"))
+  }
+
   async fn list_processes(&self, request: Request<ListProcessesRequest>) -> Result<Response<ListProcessesResponse>, Status> {
     self.processes.list_processes(request).await
   }

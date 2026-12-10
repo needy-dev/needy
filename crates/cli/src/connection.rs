@@ -39,6 +39,7 @@ pub fn inherited() -> Result<Option<Execution>> {
 }
 
 /// Resolved transport and credential. Deliberately has no Debug implementation.
+#[derive(Clone)]
 pub struct Resolved {
   pub context: Option<String>,
   pub source: &'static str,
@@ -65,22 +66,38 @@ impl Resolved {
   }
 
   pub async fn connect(&self) -> Result<Client> {
-    self.connect_with(false, false).await
+    self.connect_with(false, false, false).await
   }
 
   /// Connects with HTTP/2 keepalive enabled for long-lived streams such as
   /// interactive terminal attachments.
   pub async fn connect_kept_alive(&self) -> Result<Client> {
-    self.connect_with(true, false).await
+    self.connect_with(true, false, false).await
   }
 
   /// Reopens an existing attachment, refreshing the protected local daemon
   /// identity while preserving the originally selected connection boundary.
   pub async fn reconnect_attachment(&self) -> Result<Client> {
-    self.connect_with(true, true).await
+    self.connect_with(true, true, false).await
   }
 
-  async fn connect_with(&self, keep_alive: bool, rediscover: bool) -> Result<Client> {
+  /// Inventory connections must not let a connector's inherited stderr
+  /// overwrite the picker. Return the concrete discovered identity alongside
+  /// the client so Enter attaches to the control that supplied the inventory.
+  pub(crate) async fn connect_discovery(&self) -> Result<(Client, Self)> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut snapshot = self.clone();
+    #[cfg(unix)]
+    if let Some(directory) = &self.discovery_dir {
+      let record = needy_daemon::discovery::read(directory)?;
+      snapshot.address = Some(record.address);
+      snapshot.expected_instance = Some(record.instance_id);
+    }
+    let client = snapshot.connect_with(false, false, true).await?;
+    Ok((client, snapshot))
+  }
+
+  async fn connect_with(&self, keep_alive: bool, rediscover: bool, discovery: bool) -> Result<Client> {
     #[cfg(unix)]
     let discovered = if rediscover {
       self.discovery_dir.as_deref().map(needy_daemon::discovery::read).transpose()?.map(|record| (record.address, record.instance_id))
@@ -98,6 +115,7 @@ impl Resolved {
     let client = match (address, &self.proxy_command) {
       (Some(address), None) if keep_alive => Client::connect_kept_alive(address).await,
       (Some(address), None) => Client::connect(address).await,
+      (None, Some(command)) if discovery => crate::proxy_command::connect_discovery(command.clone()).await,
       (None, Some(command)) if keep_alive => crate::proxy_command::connect_kept_alive(command.clone()).await,
       (None, Some(command)) => crate::proxy_command::connect(command.clone()).await,
       _ => bail!("the selected connection has no valid transport"),

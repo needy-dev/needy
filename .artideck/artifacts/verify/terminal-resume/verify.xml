@@ -1,0 +1,35 @@
+<verify title="Needy 终端选择器：实现与验证">
+  <p>PR 代码 7dd6c1f 已迁移到 main 基线 87e6e35：全仓 1798 项通过、0 失败、1 项原有 Docker 测试忽略，workspace check、Clippy 与格式检查通过，Buf lint、生成及 breaking 检查通过。下列原始捕获保留开发阶段的来源：代码 6832d8c，macOS ARM64 干净源码快照：全仓 1787 项通过、0 失败、1 项原有 Docker 测试被忽略；workspace check、Clippy 与格式检查通过。共享工作区另有 CLI 320 项、daemon 420 项通过；并行 ActorStart 改动保留。Buf lint、生成、format 与 breaking 检查已通过。Cargo 仍报告原有的 prost-types 未使用依赖警告。这里确认本地自动化行为，真实多机部署尚未验证。范围见 <ref document="terminal-resume"/>。</p>
+  <claim id="picker" judge="agent" from="macOS ARM64 · 干净源码 6832d8c" capturedAt="2026-12-10T08:57:54+00:00">
+    <title>本地两个认证 control 的选择、输入与 detach 链路可用</title>
+    <result>真实 CLI 与 PTY 验证同名终端按来源搜索、选中后交换输入输出、detach 保留原进程；并覆盖空列表、旧 control、窄窗口、连接器错误、启动超时、control 替换与退出信号。</result>
+    <codeblock>cargo test --quiet --locked -p needy-cli --test cli resume:: -- --format pretty</codeblock>
+    <output src="evidence/pty.txt"/>
+  </claim>
+  <claim id="metadata" judge="agent" from="macOS ARM64 · 干净源码 6832d8c" capturedAt="2026-12-10T08:59:07+00:00">
+    <title>未 attach 的 native PTY 会持续上报 title 与活动信息</title>
+    <result>回归读取无人查看的终端标题，输入后观察中文标题更新及清空；标题不是由面板猜测或从历史对话读取。</result>
+    <codeblock>cargo test --quiet --locked -p needy-core-executor detached_terminal_metadata_tracks_title_changes_and_clear -- --format pretty</codeblock>
+    <output src="evidence/metadata.txt"/>
+  </claim>
+  <claim id="owners" judge="agent" from="macOS ARM64 · 干净源码 6832d8c" capturedAt="2026-12-10T08:59:21+00:00">
+    <title>runner 与 actor bridge 的发现返回标题且不打开 attachment</title>
+    <result>daemon 集成 fixture 验证 runner 标题、断开与移除状态，以及经 actor bridge 查询元数据；这是本地协议集成证据。</result>
+    <codeblock>cargo test --quiet --locked -p needy-daemon terminal_discovery -- --format pretty</codeblock>
+    <output src="evidence/inventory.txt"/>
+  </claim>
+  <claim id="budget" judge="agent" from="macOS ARM64 · 干净源码 6832d8c" capturedAt="2026-12-10T08:59:52+00:00">
+    <title>无效终端被过滤，扫描超预算与未知 runner 可见</title>
+    <result>行为测试覆盖 pipe、已退出、内部和无 hold 进程的排除；整体预算耗尽会报告问题，未上线的有效 runner 会显示来源错误。</result>
+    <codeblock>cargo test --quiet --locked -p needy-daemon relay::terminals::tests:: -- --format pretty</codeblock>
+    <output src="evidence/bounded-inventory.txt"/>
+  </claim>
+  <claim id="cleanup" judge="agent" from="macOS ARM64 · 干净源码 6832d8c" capturedAt="2026-12-10T08:59:58+00:00">
+    <title>取消或超时的 inventory 请求释放待答复所有权</title>
+    <result>两个 live link 的回归验证取消与超时后不积累 pending reply，同时不主动关闭 link。</result>
+    <codeblock>cargo test --quiet --locked -p needy-daemon cancelled_unary_inventory -- --format pretty</codeblock>
+    <output src="evidence/cancelled-replies.txt"/>
+  </claim>
+  <gap id="remote"><title>真实多机 control／runner 联通</title><why>本轮使用本机两个独立认证 control、native executor 和进程内 runner／actor bridge fixture，没有使用真实远程机器。</why><needs>一个已授权且运行本次新版本 control／runner 的远程测试环境。</needs></gap>
+  <gap id="real-actor"><title>真实 actor 终端链路</title><why>已运行 macOS VZ terminal harness；当前源码的 guest 构建成功，基础 actor 镜像构建失败，报告 Dockerfile parse error: unknown instruction，并将唯一选中的 terminal 场景记为 not covered。尚未进入真实 actor 终端流程。</why><needs>镜像构建器能够成功生成当前源码的 macOS VZ 基础 actor 镜像。</needs></gap>
+</verify>

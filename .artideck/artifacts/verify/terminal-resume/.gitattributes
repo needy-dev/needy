@@ -1,0 +1,2 @@
+# Preserve Cargo's captured output verbatim, including its final empty line.
+evidence/*.txt whitespace=-blank-at-eof

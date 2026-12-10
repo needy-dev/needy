@@ -297,7 +297,28 @@ impl Processes for Fake {
       started_ms: 7,
       run: run.into(),
       origin: Some(Origin::Cli),
+      title: None,
+      last_activity_ms: 0,
+      attachable: Some(true),
     }])
+  }
+
+  async fn terminals(&self) -> Result<TerminalList> {
+    self.call("terminals".into());
+    let process = Processes::list(self, "", "").await?.remove(0);
+    Ok(TerminalList {
+      terminals: vec![TerminalInfo {
+        target: TerminalTarget::Process(process.process.clone()),
+        process,
+        name: "sample".into(),
+        profile: String::new(),
+        runner: "runner-a".into(),
+      }],
+      issues: vec![TerminalIssue {
+        source: "runner-b".into(),
+        message: "not connected".into(),
+      }],
+    })
   }
 
   async fn kill(&self, process: &str, signal: &str, by: Principal) -> Result<()> {

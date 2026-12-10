@@ -18,6 +18,7 @@ base64.workspace = true
 bollard.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
+crossterm = { workspace = true, features = ["events", "bracketed-paste"] }
 dotenvy.workspace = true
 etcetera.workspace = true
 flate2.workspace = true
@@ -62,6 +63,7 @@ tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -72,6 +74,7 @@ windows-sys.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 h2.workspace = true
+vt100.workspace = true
 http.workspace = true
 prost.workspace = true
 # `image build --from` tests import synthetic images from an in-process

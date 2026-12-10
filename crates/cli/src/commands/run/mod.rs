@@ -115,7 +115,9 @@ enum Command {
   },
   /// Attach to the driving program's terminal until it exits or you detach.
   Attach {
-    #[arg(help = RUN_HELP)]
+    #[arg(
+      help = "Run ID, prefix, name or latest. Without a reference, an interactive terminal opens a picker; otherwise select the inherited or only live run"
+    )]
     run: Option<String>,
     /// Do not draw the current screen before streaming output.
     #[arg(long)]
@@ -456,6 +458,19 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
       clipboard,
       no_paste_files,
     } => {
+      if run.is_none() && relay::interactive() && crate::runs::wanted(None, ctx)?.is_none() {
+        return super::resume::run_for_runs(
+          super::resume::Options {
+            no_replay,
+            read_only,
+            detach_keys,
+            clipboard,
+            no_paste_files,
+          },
+          ctx,
+        )
+        .await;
+      }
       let progress = output::Progress::new(ctx.connection_feedback(), "Connecting for run attachment...");
       let selection = crate::connection::resolve(ctx)?;
       let connection = selection.connect().await?;

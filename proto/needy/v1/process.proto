@@ -14,6 +14,9 @@ service ProcessService {
   // command cannot start, for example because it does not exist.
   rpc Exec(stream ExecRequest) returns (stream ExecResponse);
   rpc ListProcesses(ListProcessesRequest) returns (ListProcessesResponse);
+  // Control-plane discovery of live attachable terminals, including actors
+  // and executors. Partial source failures are reported alongside results.
+  rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsResponse);
   rpc KillProcess(KillProcessRequest) returns (KillProcessResponse);
 }
 
@@ -285,10 +288,42 @@ message ProcessInfo {
   // relayed; an executor, which does not keep it, and a daemon that did not
   // start the process leave it unspecified.
   Origin origin = 10;
+  // Current window title emitted by the process; absent when unset or empty.
+  optional string title = 11;
+  // Last process input/output in Unix milliseconds; zero when unknown.
+  int64 last_activity_ms = 12;
+  // False for endpoints without held-process attachment support. Absent on
+  // older native owners, whose existing attachment contract still applies.
+  optional bool attachable = 13;
 }
 
 message ListProcessesResponse {
   repeated ProcessInfo processes = 1;
+}
+
+message ListTerminalsRequest {}
+
+message TerminalInfo {
+  // Process-owner metadata. The target below selects the attachment boundary.
+  ProcessInfo process = 1;
+  oneof target {
+    string run_id = 2;
+    string process_id = 3;
+  }
+  string name = 4;
+  string profile = 5;
+  string runner = 6;
+}
+
+message TerminalIssue {
+  // The actor, executor or runner whose inventory could not be checked.
+  string source = 1;
+  string message = 2;
+}
+
+message ListTerminalsResponse {
+  repeated TerminalInfo terminals = 1;
+  repeated TerminalIssue issues = 2;
 }
 
 message KillProcessRequest {
