@@ -173,7 +173,12 @@ mod tests {
       "attach".into(),
       "run-123".into(),
     ];
-    let seq = reporter.format_report(&argv, Some(Path::new("/work/project")), 1_795_543_200).unwrap();
+    #[cfg(windows)]
+    let cwd_str = r"C:\work\project";
+    #[cfg(not(windows))]
+    let cwd_str = "/work/project";
+
+    let seq = reporter.format_report(&argv, Some(Path::new(cwd_str)), 1_795_543_200).unwrap();
 
     let expected_body = format!(
       "pid=74877:time=1795543200:argv={},{},{},{}:cwd={}",
@@ -181,7 +186,7 @@ mod tests {
       STANDARD.encode("run"),
       STANDARD.encode("attach"),
       STANDARD.encode("run-123"),
-      STANDARD.encode("/work/project"),
+      STANDARD.encode(cwd_str),
     );
     let expected_mac = sha256_mac(&expected_body, VALID_TOKEN);
     assert_eq!(seq, format!("\x1b]7577;{expected_body}:mac={expected_mac}\x1b\\"));
