@@ -1,0 +1,17 @@
+
+running 12 tests
+test resume::resume_refuses_piped_input_with_an_actionable_diagnostic ... ok
+test resume::resume_restores_terminal_when_terminated_while_scanning ... ok
+test resume::resume_reports_old_control_and_restores_terminal_on_cancel ... ok
+test resume::resume_terminates_during_the_initial_attachment_handshake ... ok
+test resume::resume_can_leave_a_terminal_too_small_for_selection ... ok
+test resume::resume_connector_failure_never_inherits_stderr_into_the_picker ... ok
+test resume::resume_read_only_viewer_terminates_locally_and_restores_the_terminal ... ok
+test resume::bare_interactive_run_attach_opens_a_picker_and_can_leave_an_empty_list ... ok
+test resume::resume_searches_two_controls_and_attaches_to_the_selected_same_title_terminal ... ok
+test resume::resume_cancelled_connector_startup_is_eventually_reaped ... ok
+test resume::resume_failed_connector_startup_has_a_bounded_lifetime ... ok
+test resume::resume_attaches_using_the_local_identity_discovered_after_control_restart ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 140 filtered out; finished in 8.30s
+

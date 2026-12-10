@@ -1,6 +1,6 @@
 <doc>
   <h1 id="LF2S3yvY">Needy：选择并连接远程终端</h1>
-  <p id="zfpbXenh">状态：已批准，正在实现。交互草图和已批准范围保留在下方。</p>
+  <p id="zfpbXenh">状态：已按批准范围实现，本地自动化验证通过；真实 actor 与多机验证边界见报告。交互草图和已批准范围保留在下方。</p>
   <h2 id="frYc6NVe">要解决的事</h2>
   <p id="B5azRXup">你希望在本机打开一个类似 Codex <code>/resume</code> 的 TUI，自动找到各远程机上可 attach 的 Needy 终端，看到每个终端的 title，搜索、选择并直接进入。你已确认：只列可 attach 的 Needy 终端。</p>
   <p id="01zJQ50V">我的建议是把它做成通用的终端选择器：默认读取已配置的 control context，汇总它们管理的 run 主终端和 executor 进程终端。一个 control 已经管理的远程 runner 由 control 负责查询，CLI 无须逐机 SSH，也不需要为每个 runner 再配置 context。</p>
@@ -267,15 +267,17 @@
   </details>
   <h2 id="ZnQsJ9Ly">确认后实现</h2>
   <p id="eHTr4m_a">本次确认覆盖上述发现范围、终端标题来源、两个命令入口及错误反馈：<ask id="approve"><option value="approve">按这个范围实现</option><option value="revise">先修改方案</option></ask></p>
-  <h2>实现结论</h2>
-  <p><ref verify="terminal-resume"/></p>
-  <p>实现沿用已批准范围。尚未上报标题的旧 guest／executor 使用回退标题；旧 control 需要升级才能使用发现接口。实际跨机与真实 actor 镜像验证和本地自动化证据分别报告。</p>
-  <ul>
-    <li>绘制使用仓库已有 crossterm；同步零超时轮询输入，避免 picker 的后台读取线程与 attach relay 竞争。</li>
-    <li>来源详情用 Tab 打开并支持滚动；保留主列表的紧凑双行布局。</li>
-    <li>刷新后目标消失时保留原选择身份，要求重新选择，防止 Enter 意外进入替代行。</li>
-    <li>共享 mux 不可用或被禁用时，该来源明确失败，发现阶段不回退到继承 stderr 的连接方式。</li>
+  <h2 id="1wd503eL">实现结论</h2>
+  <p id="nIJf4mbh"><ref verify="terminal-resume" to="3Fhiunk7NO44pJe248FTy" /></p>
+  <p id="240qKc_a">实现沿用已批准范围。尚未上报标题的旧 guest／executor 使用回退标题；旧 control 需要升级才能使用发现接口。实际跨机与真实 actor 镜像验证和本地自动化证据分别报告。</p>
+  <ul id="8POfIHor">
+    <li id="-EOPzLbT">绘制使用仓库已有 crossterm；同步零超时轮询输入，避免 picker 的后台读取线程与 attach relay 竞争。</li>
+    <li id="QyALFsqX">来源详情用 Tab 打开并支持滚动；保留主列表的紧凑双行布局。</li>
+    <li id="Lxa64sxf">刷新后目标消失时保留原选择身份，要求重新选择，防止 Enter 意外进入替代行。</li>
+    <li id="rIFMEQun">共享 mux 不可用或被禁用时，该来源明确失败，发现阶段不回退到继承 stderr 的连接方式。</li>
   </ul>
-  <p>实现过程的修正：PTY 测试 fixture 改用原始 shell 字符串以免 Rust 将八进制 shell 转义解释为 NUL；bridge fixture 补齐 guest 配置阶段再进入 Ready；现有帮助契约加入已批准的 resume 命令；终端模式断言改用平台原生 flags 类型。未将并行 actor-program 工作混入本任务提交。</p>
+  <p id="hA2uEPRM">实现过程的修正：PTY 测试 fixture 改用原始 shell 字符串以免 Rust 将八进制 shell 转义解释为 NUL；bridge fixture 补齐 guest 配置阶段再进入 Ready；现有帮助契约加入已批准的 resume 命令；终端模式断言改用平台原生 flags 类型。未将并行 actor-program 工作混入本任务提交。</p>
+  <p id="cJ7OYtkg">最终审查补齐了共享 mux 启动超时与连接器清理、取消请求后的 reply 所有权、刷新所得 control 身份贯穿 attach、握手与只读查看期间的退出信号，以及包含准备和元数据阶段的整体扫描预算。每个问题先以行为回归复现，再修复；最终证据见验证报告。</p>
+  <p id="jhxyd9Pe">已命名 run 仍可按 run ID 搜索，未上线的有效 runner 会显示来源错误，已移除或过期的注册不再持续报错。来源详情保留并换行显示连接修复建议，detach 提示保留连接选择。旧 guest 的 wrapper 命令回退标题及更细的回退类别文案留待单独的标题体验改进；代码中已标记该边界。</p>
 </doc>
 

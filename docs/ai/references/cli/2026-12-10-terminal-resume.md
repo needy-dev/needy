@@ -101,3 +101,9 @@ unknown/removed runner registrations and abandoned unary requests.
 The existing terminal harness's attach-later journey also exercises resume and
 the actor's emitted title. That harness addition needs a current real actor
 image/guest and is distinct from the local automated evidence above.
+
+The current clean-source macOS VZ terminal harness was attempted: the guest
+built successfully, but the base actor image failed to build with a Dockerfile
+parse error (`unknown instruction`). The selected terminal cell was therefore
+reported as not covered; it did not reach the real actor flow. Repairing that
+image-build path is a separate candidate slice.
