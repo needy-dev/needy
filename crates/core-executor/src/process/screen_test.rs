@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+// Source: xterm patch 412 OSC commands; split/invalid bytes are synthetic.
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+fn title_metadata_follows_split_sequences_without_exposing_controls() {
+  let mut screen = Screen::new((5, 20));
+  screen.process(b"\x1b]2;review ");
+  assert_eq!(screen.title(), None);
+  screen.process("中文".as_bytes());
+  screen.process(b"\x07");
+  assert_eq!(screen.title().as_deref(), Some("review 中文"));
+  screen.process(b"\x1b]2;\x07");
+  assert_eq!(screen.title(), None);
+  screen.process(b"\x1b]2;invalid \xff\x07");
+  assert_eq!(screen.title().as_deref(), Some("invalid �"));
+}
+
 /// What a client's terminal shows after it receives `bytes`.
 fn client(rows: u16, cols: u16, bytes: &[u8]) -> vt100::Parser {
   let (rows, cols) = dimensions(rows, cols);

@@ -5,6 +5,7 @@
 //! outside any run is the daemon's.
 
 mod filter;
+mod terminals;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -620,6 +621,10 @@ impl Processes for Daemon {
     }
     processes.sort_by_key(|p| p.started_ms);
     Ok(processes)
+  }
+
+  async fn terminals(&self) -> Result<needy_api_server::control::TerminalList, ControlError> {
+    self.discover_terminals().await
   }
 
   async fn kill(&self, process: &str, signal: &str, by: Principal) -> Result<(), ControlError> {

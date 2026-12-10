@@ -911,6 +911,9 @@ impl From<v1::ProcessInfo> for ProcessInfo {
       run: info.run_id,
       // An executor does not keep the origin; unspecified means unknown.
       origin: origin(info.origin).ok(),
+      title: info.title,
+      last_activity_ms: info.last_activity_ms,
+      attachable: info.attachable,
     }
   }
 }
@@ -932,12 +935,31 @@ impl From<ProcessInfo> for v1::ProcessInfo {
       started_at_ms: info.started_ms,
       run_id: info.run,
       origin: info.origin.map_or(v1::Origin::Unspecified, proto_origin).into(),
+      title: info.title,
+      last_activity_ms: info.last_activity_ms,
+      attachable: info.attachable,
     }
   }
 }
 
 pub fn proto_process_info(info: ProcessInfo) -> v1::ProcessInfo {
   info.into()
+}
+
+impl From<crate::control::TerminalInfo> for v1::TerminalInfo {
+  fn from(info: crate::control::TerminalInfo) -> Self {
+    use crate::control::TerminalTarget;
+    Self {
+      process: Some(info.process.into()),
+      target: Some(match info.target {
+        TerminalTarget::Run(id) => v1::terminal_info::Target::RunId(id),
+        TerminalTarget::Process(id) => v1::terminal_info::Target::ProcessId(id),
+      }),
+      name: info.name,
+      profile: info.profile,
+      runner: info.runner,
+    }
+  }
 }
 
 pub fn exit(exited: v1::ExecExited) -> Exit {

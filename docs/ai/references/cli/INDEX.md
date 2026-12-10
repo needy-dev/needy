@@ -22,3 +22,5 @@ The `needy` command surface, exec streams, traces and reports.
 | 2026-11-23 | [`needy shell`: sandboxed commands in the user's shell](2026-11-23-needy-shell-design.md) | design |
 | 2026-12-01 | [Terminal image paste and clipboard bridge for interactive actors](2026-12-01-terminal-image-paste-design.md) | design |
 | 2026-12-09 | [Attachment recovery across control restart](2026-12-09-control-restart-attachment-recovery.md) | contract, automated tests, and selected live Docker evidence |
+| 2026-12-10 | [Interactive terminal discovery and resume](2026-12-10-terminal-resume.md) | usage, contract, local automated evidence |
+| 2026-12-10 | [Approved terminal resume design](2026-12-10-terminal-resume-design.md) | design |

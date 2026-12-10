@@ -290,6 +290,11 @@ impl Executor for EndpointExecutor {
       started_at_ms: needy_common::time::now_ms(),
       run_id: start.run_id.clone(),
       origin: start.origin,
+      title: None,
+      last_activity_ms: 0,
+      // TODO(endpoint-exec-hold): discovery excludes these terminals until
+      // owner-approved exec.hold support makes them attachable.
+      attachable: Some(false),
     };
     lock(&self.processes).insert(
       process_id.clone(),

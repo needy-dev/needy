@@ -1040,6 +1040,30 @@ pub mod process_service_client {
                 .insert(GrpcMethod::new("needy.v1.ProcessService", "ListProcesses"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn list_terminals(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListTerminalsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListTerminalsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/needy.v1.ProcessService/ListTerminals",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("needy.v1.ProcessService", "ListTerminals"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn kill_process(
             &mut self,
             request: impl tonic::IntoRequest<super::KillProcessRequest>,
@@ -1094,6 +1118,13 @@ pub mod process_service_server {
             request: tonic::Request<super::ListProcessesRequest>,
         ) -> std::result::Result<
             tonic::Response<super::ListProcessesResponse>,
+            tonic::Status,
+        >;
+        async fn list_terminals(
+            &self,
+            request: tonic::Request<super::ListTerminalsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListTerminalsResponse>,
             tonic::Status,
         >;
         async fn kill_process(
@@ -1256,6 +1287,51 @@ pub mod process_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ListProcessesSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/needy.v1.ProcessService/ListTerminals" => {
+                    #[allow(non_camel_case_types)]
+                    struct ListTerminalsSvc<T: ProcessService>(pub Arc<T>);
+                    impl<
+                        T: ProcessService,
+                    > tonic::server::UnaryService<super::ListTerminalsRequest>
+                    for ListTerminalsSvc<T> {
+                        type Response = super::ListTerminalsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ListTerminalsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ProcessService>::list_terminals(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ListTerminalsSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

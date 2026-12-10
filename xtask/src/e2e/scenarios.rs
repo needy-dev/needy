@@ -1020,7 +1020,10 @@ exit 0"#
 // ---------------------------------------------------------------------------
 // Terminals
 
-const TERMINAL_PROGRAM: &str = r#"printf 'E2E-PROMPT> '; read line; echo "E2E got=$line"
+// Source: xterm patch 412 OSC 2 window title, matching the owner's title model:
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+const TERMINAL_PROGRAM: &str = r#"printf '\033]2;needy terminal probe\007'; printf 'E2E-PROMPT> '; read line; echo "E2E got=$line"
 if [ -t 0 ]; then echo "E2E tty=yes"; else echo "E2E tty=no"; fi
 echo "E2E size=$(stty size)"
 printf 'E2E-PROMPT2> '; read line2; echo "E2E got2=$line2"
@@ -1079,7 +1082,11 @@ fn terminal(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
       let row = runs::row(env, &id)?;
       checks.eq("run ls after detaching: state", "running", runs::state(&row));
       checks.eq("run ls after detaching: actor", Some("ready"), row["actor"].as_str());
-      let mut second = env.term(&["run", "attach", &id])?;
+      let mut second = env.term(&["resume"])?;
+      second.expect("Resume a terminal", STEP)?;
+      second.expect("needy terminal probe", STEP)?;
+      second.send(&format!("{id}\r"))?;
+      checks.check("resume discovers the detached actor's title", true, "the picker showed the actor's emitted window title");
       // The replay redraws the screen the program left.
       second.expect("E2E-PROMPT2> ", STEP)?;
       let mark = second.mark();

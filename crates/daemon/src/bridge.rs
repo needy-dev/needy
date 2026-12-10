@@ -78,12 +78,12 @@ enum Pending {
   },
 }
 
-struct PendingExec<'a> {
+struct PendingTask<'a> {
   link: &'a BridgeLink,
   id: u64,
 }
 
-impl Drop for PendingExec<'_> {
+impl Drop for PendingTask<'_> {
   fn drop(&mut self) {
     self.link.take(self.id);
   }
@@ -145,6 +145,8 @@ impl BridgeLink {
     let id = self.next.fetch_add(1, Ordering::Relaxed);
     let (reply, answer) = oneshot::channel();
     self.pending().insert(id, Pending::Reply(reply));
+    // Unary inventory can be cancelled before the link's own deadline.
+    let _pending = PendingTask { link: self, id };
     let answered = async {
       self.announce(id, kind).await?;
       tokio::select! {
@@ -164,7 +166,7 @@ impl BridgeLink {
     let id = self.next.fetch_add(1, Ordering::Relaxed);
     let (opened, stream) = oneshot::channel();
     self.pending().insert(id, Pending::Exec { requests, opened });
-    let pending = PendingExec { link: self, id };
+    let pending = PendingTask { link: self, id };
     let opened = async {
       self.announce(id, bridge_terminal_task::Kind::Exec(BridgeExecTask {})).await?;
       tokio::select! {

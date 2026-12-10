@@ -91,8 +91,13 @@ only the commands it starts.
 With `run create -t`, the driving program has a terminal; `-it` also
 attaches immediately and exits with the driving program's exit status.
 Arguments after `--` are appended to the profile's `actor.command`.
-`run attach [RUN]` reconnects to that terminal (without `RUN`, to
-`NEEDY_RUN` or the only live run), and detaching leaves the run alive.
+`run attach [RUN]` reconnects to that terminal. Without an explicit or inherited
+run reference, an interactive terminal opens a run picker on the selected
+control; noninteractive calls retain the only-live-run selection rule.
+`needy resume` discovers attachable actor and executor terminals across saved
+control contexts, displays their program-supplied window titles, and attaches
+to the selected existing target. Detaching leaves that target alive. See the
+[local automated evidence and compatibility limits](ai/references/cli/2026-12-10-terminal-resume.md).
 Init keeps its output in the actor's console
 while no client is attached. See the [automated and live-probe evidence](ai/references/cli/2026-11-11-interactive-actor-evidence.md).
 

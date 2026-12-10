@@ -88,6 +88,40 @@ fn operator(served: &Served) -> Client {
   served.client.clone().with_token(CONTROL_TOKEN).unwrap()
 }
 
+// ROOT CAUSE:
+// Inventory deadlines cancelled ask before its trailing take(id), retaining
+// an unanswered sender on a live link on every refresh.
+#[tokio::test]
+async fn cancelled_unary_inventory_releases_runner_reply_ownership() {
+  let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+  let link = std::sync::Arc::new(super::Link {
+    id: 1,
+    runner: "runner-a".into(),
+    tasks: tx,
+    next: std::sync::atomic::AtomicU64::new(1),
+    pending: std::sync::Mutex::new(Default::default()),
+    closed: CancellationToken::new(),
+  });
+  let caller = link.clone();
+  let request =
+    tokio::spawn(
+      async move { caller.ask(needy_api_client::proto::v1::runner_task::Kind::ListProcesses(ListProcessesRequest::default())).await },
+    );
+  rx.recv().await.unwrap();
+  request.abort();
+  assert!(request.await.unwrap_err().is_cancelled());
+  let cancelled = link.pending().len();
+  let timed_out = tokio::time::timeout(
+    Duration::from_millis(10),
+    link.ask(needy_api_client::proto::v1::runner_task::Kind::ListProcesses(ListProcessesRequest::default())),
+  )
+  .await;
+  assert!(timed_out.is_err());
+  assert!(!link.closed.is_cancelled());
+  assert_eq!(cancelled, 0, "cancelled request retained its reply");
+  assert!(link.pending().is_empty(), "timed-out request retained its reply");
+}
+
 async fn list(client: &Client, runner: &str) -> Result<Vec<ProcessInfo>, tonic::Status> {
   let request = ListProcessesRequest {
     runner: runner.into(),
@@ -141,6 +175,60 @@ fn output(events: &[Event]) -> String {
     })
     .collect();
   String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+// Source: xterm patch 412 OSC commands, matching the terminal owner's parser:
+// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
+// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+async fn terminal_discovery_reports_runner_titles_and_disconnected_sources() {
+  let setup = Setup::start().await;
+  let client = setup.client();
+  let mut stream = ExecStream::start(
+    &client,
+    ExecStart {
+      tty: Some(WindowSize { rows: 24, cols: 80 }),
+      detach: true,
+      ..on_runner(
+        "mac",
+        &[
+          "sh",
+          "-c",
+          r"printf '\033]2;runner review\007'; exec sleep 300",
+        ],
+      )
+    },
+  )
+  .await
+  .unwrap();
+  let mut id = String::new();
+  loop {
+    match stream.next().await.unwrap().unwrap() {
+      Event::Started(started) => id = started.process_id,
+      Event::Stdout(_) => break,
+      _ => {}
+    }
+  }
+  drop(stream);
+  let list = client.processes().list_terminals(needy_api_client::proto::v1::ListTerminalsRequest {}).await.unwrap().into_inner();
+  client
+    .processes()
+    .kill_process(KillProcessRequest {
+      process_id: id.clone(),
+      signal: "SIGKILL".into(),
+    })
+    .await
+    .unwrap();
+  let terminal = list.terminals.iter().find(|t| t.process.as_ref().is_some_and(|p| p.process_id == id)).expect("runner terminal listed");
+  assert_eq!(terminal.process.as_ref().unwrap().title.as_deref(), Some("runner review"));
+  assert_eq!(terminal.runner, "mac");
+  setup.stop.cancel();
+  eventually("runner disconnects", async || setup.served.daemon().links.get("mac").is_none()).await;
+  let list = client.processes().list_terminals(needy_api_client::proto::v1::ListTerminalsRequest {}).await.unwrap().into_inner();
+  assert!(list.issues.iter().any(|i| i.source == "runner mac" && i.message == "not connected"), "{list:?}");
+  client.runners().remove_runner(RemoveRunnerRequest { name: "mac".into() }).await.unwrap();
+  let list = client.processes().list_terminals(needy_api_client::proto::v1::ListTerminalsRequest {}).await.unwrap().into_inner();
+  assert!(!list.issues.iter().any(|i| i.source == "runner mac"), "removed registrations are not unavailable sources");
 }
 
 #[tokio::test]
