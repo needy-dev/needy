@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
-use super::session::{Session, StreamSender};
 use crate::FsSession;
+use boxide_rbep::{Session, StreamSender};
 
 const QUEUE: usize = 64;
 /// Room in a frame for everything but a read's or a write's payload.
@@ -72,20 +72,22 @@ async fn run(
     return Err(Status::invalid_argument("a file session starts with FsMount"));
   };
   let stream = session
-    .open(rbep::stream_open::Kind::Fs(rbep::FsMount {
+    .open_fs(rbep::FsMount {
       root: mount.source.into_bytes(),
       read_only: !mount.writable,
       lock_mode: mount.lock_mode,
       resume: Vec::new(),
       extensions: HashMap::new(),
-    }))
+    })
     .map_err(|e| Status::unavailable(e.to_string()))?;
-  let sender = stream.sender;
-  let mut receiver = stream.receiver;
+  let (sender, mut receiver) = stream.into_split();
 
   let mounted = loop {
-    let Some(frame) = receiver.recv().await else {
-      return Err(Status::unavailable("the endpoint session ended before the mount"));
+    let frame = match receiver.recv().await {
+      Ok(Some(frame)) => frame,
+      Ok(None) | Err(_) => {
+        return Err(Status::unavailable("the endpoint session ended before the mount"));
+      }
     };
     match frame.body {
       Some(frame::Body::FsResponse(rbep::FsResponse {
@@ -135,7 +137,22 @@ async fn run(
   let reader_state = state.clone();
   let reader_responses = responses.clone();
   let reader = tokio::spawn(async move {
-    while let Some(frame) = receiver.recv().await {
+    loop {
+      let frame = match receiver.recv().await {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+          // The session ended: requests still waiting are never answered, so
+          // the needy client must see the session fail and mount again.
+          let reason = receiver.session_reason().unwrap_or_else(|| "the endpoint stream ended".into());
+          let _ = reader_responses.send(Err(Status::unavailable(reason))).await;
+          return;
+        }
+        Err(err) => {
+          let reason = receiver.session_reason().unwrap_or_else(|| err.to_string());
+          let _ = reader_responses.send(Err(Status::unavailable(reason))).await;
+          return;
+        }
+      };
       match frame.body {
         Some(frame::Body::FsResponse(response)) => {
           if let Some(reply) = answer(&reader_state, response)
@@ -158,10 +175,6 @@ async fn run(
         _ => {}
       }
     }
-    // The session ended: requests still waiting are never answered, so
-    // the needy client must see the session fail and mount again.
-    let reason = receiver.session_reason().unwrap_or_else(|| "the endpoint stream ended".into());
-    let _ = reader_responses.send(Err(Status::unavailable(reason))).await;
   });
 
   while let Some(request) = requests.recv().await {

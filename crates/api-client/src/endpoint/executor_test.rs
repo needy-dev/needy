@@ -114,14 +114,7 @@ struct Pipe(Mutex<Option<DuplexStream>>);
 impl Connector for Pipe {
   async fn connect(&self) -> Result<Session, SessionError> {
     let io = self.0.lock().unwrap().take().expect("one session");
-    Session::connect(
-      io,
-      Hello {
-        capabilities: vec!["exec".into(), "fs".into()],
-        token: b"t".to_vec(),
-      },
-    )
-    .await
+    Session::connect(io, Hello::new().with_capabilities(vec!["exec".into(), "fs".into()]).with_token(b"t".to_vec())).await
   }
 }
 

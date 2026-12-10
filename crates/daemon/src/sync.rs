@@ -681,7 +681,7 @@ async fn run_merge_driver(
 
   // Three-tree driver contract: `<driver> <base_dir> <run_dir> <current_dir> <merged_dir>`.
   // NOTICE: place the four directories directly under `/tmp` (mode 1777) rather
-  // than nested under a shared `/tmp/needy-merge/` parent: guest `init` unpacks
+  // than nested under a shared `/tmp/.merge/` parent: guest `init` unpacks
   // `copy_in` as root, which would leave an intermediate parent owned by root
   // and cause `mkdir -p` for the output directory to fail with EACCES when the
   // merge driver runs as the non-root profile user.
@@ -698,19 +698,19 @@ async fn run_merge_driver(
       "-c".into(),
       format!(r#"mkdir -p "$1" "$2" "$3" "$4" && exec {} "$1" "$2" "$3" "$4""#, claim.driver),
       "sh".into(),
-      "/tmp/needy-merge-base".into(),
-      "/tmp/needy-merge-run".into(),
-      "/tmp/needy-merge-current".into(),
-      "/tmp/needy-merge-merged".into(),
+      "/tmp/.merge-base".into(),
+      "/tmp/.merge-run".into(),
+      "/tmp/.merge-current".into(),
+      "/tmp/.merge-merged".into(),
     ],
     cwd: "/".into(),
     env: BTreeMap::new(),
     copy_in: vec![
-      ("base".into(), "/tmp/needy-merge-base".into(), seed_tar),
-      ("run".into(), "/tmp/needy-merge-run".into(), run_tar),
-      ("current".into(), "/tmp/needy-merge-current".into(), store_tar),
+      ("base".into(), "/tmp/.merge-base".into(), seed_tar),
+      ("run".into(), "/tmp/.merge-run".into(), run_tar),
+      ("current".into(), "/tmp/.merge-current".into(), store_tar),
     ],
-    mirror_out: vec![("merged".into(), "/tmp/needy-merge-merged".into())],
+    mirror_out: vec![("merged".into(), "/tmp/.merge-merged".into())],
     route_names: Vec::new(),
     session: GuestSession {
       upper: UpperLayer::Disposable,

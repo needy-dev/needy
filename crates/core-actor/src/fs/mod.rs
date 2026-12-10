@@ -1,28 +1,23 @@
 //! Actor-side async FUSE3 workspace mount client over `FsService`.
 //!
-//! Platform-neutral components ([`client`], [`exec_epoch`], [`meta_cache`],
-//! [`neg_cache`], [`prefetch`], [`write_behind`]) build and test on every OS.
-//! The Linux FUSE3 adapter lives in `fuse` (`#[cfg(target_os = "linux")]`).
+//! Thin `needy.v1` (`FsService.Session`) <-> `rbep.v1` adapter over
+//! [`boxide_fs::client`], which owns the Linux FUSE3 adapter, caching stack,
+//! hybrid `/tmp` overlay, and session reconnection driver.
 
-pub mod client;
-pub mod exec_epoch;
-#[cfg(target_os = "linux")]
-pub mod fuse;
-#[cfg(all(unix, any(target_os = "linux", test)))]
-pub(crate) mod hybrid_tmp;
-pub mod meta_cache;
-pub mod neg_cache;
-pub mod prefetch;
-#[cfg(all(unix, any(target_os = "linux", test)))]
-mod target;
-pub mod write_behind;
+#[cfg(any(target_os = "linux", test))]
+mod bridge;
 
 #[cfg(test)]
 mod mod_test;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
+use boxide_fs::client::{CacheConfig, MountOptions};
 use needy_api_proto::v1::FsLockMode;
+use needy_core_executor::fs::wire::lock_mode_to_rbep;
+
+pub use boxide_fs::client::{detach, is_absent_remote_mount};
 
 #[cfg(target_os = "linux")]
 pub use crate::sshfs::Mount;
@@ -42,11 +37,28 @@ pub const FS_BACKEND_ENV: &str = "NEEDY_FS_BACKEND";
 /// (`attr_ttl`, `entry_ttl`, and negative-lookup cache TTL) in seconds.
 pub const FS_TTL_ENV: &str = "NEEDY_FS_TTL";
 
+/// Shared tmpfs log written by guest `proxy` whenever a routed command
+/// finishes on an executor, so overlapping writable FUSE3 mounts invalidate
+/// their read-through caches without wiping unrelated mounts.
+pub const EXEC_EPOCH_PATH: &str = "/run/needy/fs-epoch";
+
+/// Default local backing directory for hybrid `/tmp` overlay mounts inside an
+/// actor when [`MountConfig::hybrid_tmp_dir`] is unset.
+const DEFAULT_HYBRID_TMP_DIR: &str = "/run/needy/tmp-local";
+
+/// Neutral FUSE filesystem name reported to the kernel (`MountOption::FSName`).
+const DEFAULT_FS_NAME: &str = "fuse-remote";
+
+/// Actor-private top-level entry patterns under `/tmp` that stay on the local
+/// backing directory in hybrid `/tmp` mode:
+/// - `.attachments`: client-staged terminal attachments (`crate::terminal::PASTE_DIR`).
+/// - `.merge-*`: daemon three-way merge driver staging trees.
+const HYBRID_TMP_LOCAL_PREFIXES: &[&str] = &[".attachments", ".merge-*"];
+
 /// Parses a positive integer seconds value from `NEEDY_FS_TTL`.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_ttl_secs(raw: Option<&str>) -> Option<Duration> {
-  let secs: u64 = raw?.trim().parse().ok()?;
-  (secs > 0).then(|| Duration::from_secs(secs))
+  boxide_fs::client::parse_ttl_secs(raw)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -120,21 +132,21 @@ pub struct MountConfig {
   /// tmpfs while forwarding ordinary files to the executor (hybrid `/tmp`).
   pub hybrid_tmp: bool,
   /// Optional override for the local backing directory of a hybrid `/tmp`
-  /// mount. When `None`, [`crate::fs::hybrid_tmp::DEFAULT_BACKING_DIR`] is used.
-  pub hybrid_tmp_dir: Option<std::path::PathBuf>,
+  /// mount. When `None`, `/run/needy/tmp-local` is used.
+  pub hybrid_tmp_dir: Option<PathBuf>,
 }
 
 impl MountConfig {
   /// Default kernel attribute cache TTL for writable mounts.
-  pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(15);
+  pub const DEFAULT_ATTR_TTL: Duration = CacheConfig::DEFAULT_ATTR_TTL;
   /// Default kernel directory entry cache TTL for writable mounts.
-  pub const DEFAULT_ENTRY_TTL: Duration = Duration::from_secs(15);
+  pub const DEFAULT_ENTRY_TTL: Duration = CacheConfig::DEFAULT_ENTRY_TTL;
   /// Default kernel attribute and entry cache TTL for writable mounts backed
   /// by active host-side `FsEventBatch` push invalidation (`watch_supported`).
-  pub const DEFAULT_WATCHED_TTL: Duration = Duration::from_secs(300);
+  pub const DEFAULT_WATCHED_TTL: Duration = CacheConfig::DEFAULT_WATCHED_TTL;
   /// Default kernel attribute and entry cache TTL for read-only mounts
   /// (e.g. `/Applications`, `/opt/homebrew`), which change rarely.
-  pub const DEFAULT_READONLY_TTL: Duration = Duration::from_secs(300);
+  pub const DEFAULT_READONLY_TTL: Duration = CacheConfig::DEFAULT_READONLY_TTL;
 
   /// Creates a `MountConfig` with default attribute/entry TTLs (15s writable,
   /// 300s read-only) and local kernel VFS locking.
@@ -161,19 +173,34 @@ impl MountConfig {
       hybrid_tmp_dir: None,
     }
   }
-}
 
-/// Shared tmpfs log written by guest `proxy` whenever a routed command
-/// finishes on an executor, so overlapping writable FUSE3 mounts invalidate
-/// their read-through caches without wiping unrelated mounts.
-#[cfg(target_os = "linux")]
-pub use exec_epoch::EXEC_EPOCH_PATH;
+  /// Converts this configuration into [`boxide_fs::client::MountOptions`].
+  pub fn to_mount_options(&self) -> MountOptions {
+    let cache = CacheConfig::default().attr_ttl(self.attr_ttl).entry_ttl(self.entry_ttl).negative_ttl(self.entry_ttl).prefetch(!self.lazy);
+    let mut opts = MountOptions::new(&self.target)
+      .executor(&self.executor)
+      .source(&self.source)
+      .writable(self.writable)
+      .lock_mode(lock_mode_to_rbep(self.lock_mode))
+      .owner(self.uid, self.gid)
+      .cache(cache)
+      .fs_name(DEFAULT_FS_NAME)
+      .exec_epoch_path(EXEC_EPOCH_PATH)
+      .case_insensitive(self.case_insensitive)
+      .watch_supported(self.watch_supported);
+    if self.hybrid_tmp {
+      let dir = self.hybrid_tmp_dir.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_HYBRID_TMP_DIR));
+      opts = opts.hybrid_tmp_dir(dir).hybrid_tmp_local_prefixes(HYBRID_TMP_LOCAL_PREFIXES.iter().copied());
+    }
+    opts
+  }
+}
 
 /// Creates [`EXEC_EPOCH_PATH`] as world-writable (`0o666`) so non-root guest
 /// proxy invocations can append routed-command records after commands finish.
 #[cfg(target_os = "linux")]
 pub fn init_exec_epoch() {
-  exec_epoch::init_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH));
+  boxide_fs::client::init_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH));
 }
 
 /// Records a completed routed command `(executor, cwd)` in [`EXEC_EPOCH_PATH`]
@@ -181,7 +208,7 @@ pub fn init_exec_epoch() {
 /// `cwd` invalidate their caches. Best-effort: never fails the command.
 #[cfg(target_os = "linux")]
 pub fn record_exec_epoch(executor: &str, cwd: &str) {
-  exec_epoch::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), executor, cwd);
+  boxide_fs::client::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), executor, cwd);
 }
 
 /// Appends an unscoped invalidation marker to [`EXEC_EPOCH_PATH`] (matching
@@ -189,45 +216,21 @@ pub fn record_exec_epoch(executor: &str, cwd: &str) {
 /// working directory are known.
 #[cfg(target_os = "linux")]
 pub fn bump_exec_epoch() {
-  exec_epoch::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), "", "");
+  boxide_fs::client::record_exec_epoch_at(std::path::Path::new(EXEC_EPOCH_PATH), "", "");
 }
 
-/// Detaches the FUSE mount at `target` so the kernel stops forwarding requests
-/// and the serving session exits cleanly.
-///
-/// Uses `umount2(MNT_DETACH)` when privileged (e.g. inside a VM guest `init`),
-/// falling back to `fusermount3 -u -z` when unprivileged.
-// Reference: https://man7.org/linux/man-pages/man8/fusermount3.8.html
-// (read 2026-11-27: `-u` unmounts, `-z` lazily, matching `MNT_DETACH`).
+/// Opens an initial `FsService.Session` on `client`, bridges it to `rbep.v1`,
+/// reads the `FsMounted` handshake, and wires automatic reconnection and
+/// immediate `FsForceUnmount` cancellation into an [`boxide_fs::client::FsClient`].
 #[cfg(target_os = "linux")]
-pub fn detach(target: &str) -> anyhow::Result<()> {
-  use anyhow::Context as _;
+async fn connect_bridged(
+  client: &needy_api_client::Client,
+  config: &MountConfig,
+) -> anyhow::Result<(needy_api_proto::rbep::v1::FsMounted, std::sync::Arc<boxide_fs::client::FsClient>)> {
+  use boxide_fs::client::{DEFAULT_RECONNECT_WINDOW, FsClient, SessionConnector};
+  use boxide_fs::wire::errno;
 
-  let target = target.trim_end_matches('/');
-  match nix::mount::umount2(target, nix::mount::MntFlags::MNT_DETACH) {
-    Ok(()) => Ok(()),
-    Err(nix::errno::Errno::EPERM) => {
-      let status = std::process::Command::new("fusermount3").args(["-u", "-z", target]).status().context("cannot run fusermount3")?;
-      anyhow::ensure!(status.success(), "fusermount3 -u -z {target}: {status}");
-      Ok(())
-    }
-    Err(e) => Err(anyhow::anyhow!("cannot detach {target}: {e}")),
-  }
-}
-
-/// Non-Linux stub for [`detach`].
-#[cfg(not(target_os = "linux"))]
-pub fn detach(target: &str) -> anyhow::Result<()> {
-  anyhow::bail!("FUSE mount detach is only supported on Linux (target: {target})")
-}
-
-/// Opens an `FsService.Session` stream on `client`, mounts the workspace at
-/// `config.target` via FUSE3 with automatic session reconnection across
-/// transient disconnects, and keeps the [`fuse::MountGuard`] alive in a
-/// background task until unmounted or permanently cancelled.
-#[cfg(target_os = "linux")]
-pub async fn mount(client: &needy_api_client::Client, config: MountConfig) -> anyhow::Result<()> {
-  let (tx, rx) = client.fs_session().await?;
+  let (needy_tx, needy_rx) = client.fs_session().await?;
   let mount_req = needy_api_proto::v1::FsMount {
     executor: config.executor.clone(),
     source: config.source.clone(),
@@ -237,17 +240,41 @@ pub async fn mount(client: &needy_api_client::Client, config: MountConfig) -> an
     exclude: Vec::new(),
     read_only: Vec::new(),
   };
+
+  let force_unmount = bridge::ForceUnmountHandle::default();
+  let (rbep_tx, rbep_rx) = bridge::bridge_session(needy_tx, needy_rx, mount_req.clone(), force_unmount.clone()).await?;
+  let (mounted, rbep_rx) =
+    FsClient::read_mounted(rbep_rx).await.map_err(|code| boxide_fs::Error::backend(code, format!("FsMount failed with errno {code}")))?;
+
   let reconnect_client = client.clone();
-  let connector: client::SessionConnector = std::sync::Arc::new(move || {
+  let reconnect_mount = mount_req;
+  let reconnect_force_unmount = force_unmount.clone();
+  let connector: SessionConnector = std::sync::Arc::new(move || {
     let reconnect_client = reconnect_client.clone();
+    let reconnect_mount = reconnect_mount.clone();
+    let reconnect_force_unmount = reconnect_force_unmount.clone();
     Box::pin(async move {
-      let (tx, rx) = reconnect_client.fs_session().await.map_err(|e| e.to_string())?;
-      let rx: client::SessionResponseStream = Box::pin(rx);
-      Ok((tx, rx))
+      if reconnect_force_unmount.is_triggered() {
+        return Err(boxide_fs::Error::backend(errno::EIO, "fs session force-unmounted"));
+      }
+      let (tx, rx) = reconnect_client.fs_session().await.map_err(|e| boxide_fs::Error::backend(errno::EIO, e.to_string()))?;
+      bridge::bridge_session(tx, rx, reconnect_mount, reconnect_force_unmount).await
     })
   });
-  let rpc = client::FsRpcClient::with_connector(tx, rx, connector, mount_req, client::DEFAULT_RECONNECT_WINDOW);
-  let guard = fuse::spawn_mount(rpc, config).await?;
+
+  let rpc = FsClient::with_connector(rbep_tx, rbep_rx, connector, DEFAULT_RECONNECT_WINDOW);
+  force_unmount.attach(&rpc);
+  Ok((mounted, rpc))
+}
+
+/// Opens an `FsService.Session` stream on `client`, mounts the workspace at
+/// `config.target` via FUSE3 with automatic session reconnection across
+/// transient disconnects, and keeps the [`boxide_fs::client::MountGuard`] alive
+/// in a background task until unmounted or permanently cancelled.
+#[cfg(target_os = "linux")]
+pub async fn mount(client: &needy_api_client::Client, config: MountConfig) -> anyhow::Result<()> {
+  let (mounted, rpc) = connect_bridged(client, &config).await?;
+  let guard = boxide_fs::client::spawn_mount(rpc, mounted, config.to_mount_options()).await?;
   tokio::spawn(guard.wait());
   Ok(())
 }
@@ -256,14 +283,6 @@ pub async fn mount(client: &needy_api_client::Client, config: MountConfig) -> an
 #[cfg(all(unix, not(target_os = "linux")))]
 pub async fn mount(_client: &needy_api_client::Client, config: MountConfig) -> anyhow::Result<()> {
   anyhow::bail!("FUSE3 workspace mounts are only supported on Linux (target: {})", config.target)
-}
-
-/// True when `err` came from the remote executor reporting `ENOENT` for a
-/// mount source path (for example an optional `host_fs` auto-root such as
-/// `/opt/homebrew` or `/data` that does not exist on that executor).
-pub fn is_absent_remote_mount(err: &anyhow::Error) -> bool {
-  let msg = format!("{err:#}");
-  msg.contains("FsMount failed with errno 2") || msg.contains("FsMount failed (errno 2)")
 }
 
 /// Mounts an executor workspace at `m.target` for `uid:gid`.

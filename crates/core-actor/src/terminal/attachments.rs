@@ -1,4 +1,4 @@
-//! Staged attachment store inside an actor (`/tmp/needy-paste/`): atomic
+//! Staged attachment store inside an actor (`/tmp/.attachments/`): atomic
 //! writes owned by the run's user with sanitized filenames, a per-file size
 //! cap and a FIFO session byte budget so repeated drops cannot fill tmpfs.
 
@@ -131,7 +131,7 @@ fn write_private(path: &Path, data: &[u8], owner: Option<(u32, u32)>) -> std::io
 }
 
 /// Strips directory separators (POSIX and Windows) and replaces unsafe bytes
-/// with `_`, keeping a short ASCII-safe basename for `/tmp/needy-paste/`.
+/// with `_`, keeping a short ASCII-safe basename for `/tmp/.attachments/`.
 pub(crate) fn sanitize_filename(raw: &str) -> String {
   let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
   let cleaned: String = base

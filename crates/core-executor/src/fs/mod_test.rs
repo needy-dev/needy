@@ -5,7 +5,7 @@ use needy_api_proto::v1;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::{FileName, HostFs, ROOT_INO, errno, linux_flags};
+use super::{HostFs, PathPolicy, ROOT_INO, errno, linux_flags};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -249,13 +249,35 @@ async fn single_file_read_only_mount_rejects_truncation_and_writes() {
 
 #[tokio::test]
 async fn filename_validation_rejects_escapes_and_nul() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::write(tmp.path().join("hello.txt"), b"ok").unwrap();
+  std::fs::write(tmp.path().join(".hidden"), b"ok").unwrap();
+  std::fs::write(tmp.path().join("..dots"), b"ok").unwrap();
+  let fs = HostFs::open(tmp.path(), true, v1::FsLockMode::Local).unwrap();
   for bad in ["", ".", "..", "a/b", "/abs", "bad\0name"] {
-    let err = FileName::parse(bad).expect_err(&format!("should reject {bad:?}"));
-    assert_eq!(err.errno, errno::EINVAL);
+    expect_err(
+      call(
+        &fs,
+        v1::session_request::Body::Lookup(v1::FsLookup {
+          parent: ROOT_INO,
+          name: bad.into(),
+        }),
+      )
+      .await,
+      errno::EINVAL,
+    );
   }
-  assert_eq!(FileName::parse("hello.txt").unwrap().as_str(), "hello.txt");
-  assert_eq!(FileName::parse(".hidden").unwrap().as_str(), ".hidden");
-  assert_eq!(FileName::parse("..dots").unwrap().as_str(), "..dots");
+  for good in ["hello.txt", ".hidden", "..dots"] {
+    let resp = call(
+      &fs,
+      v1::session_request::Body::Lookup(v1::FsLookup {
+        parent: ROOT_INO,
+        name: good.into(),
+      }),
+    )
+    .await;
+    assert!(matches!(resp, v1::session_response::Body::Entry(_)), "expected Entry for {good:?}, got {resp:?}");
+  }
 }
 
 #[tokio::test]
@@ -1816,7 +1838,7 @@ async fn repro_f8_prefetch_tree_on_subdirectory_enforces_policy_and_records_full
   std::fs::write(dir.path().join("sub/secret.txt"), "top-secret").unwrap();
   std::fs::write(dir.path().join("sub/visible.txt"), "hello").unwrap();
 
-  let policy = super::PathPolicy::new(dir.path(), vec!["sub/secret.txt".to_string()], Vec::new());
+  let policy = PathPolicy::builder().root(dir.path()).exclude(["sub/secret.txt"]).build().unwrap();
   let fs = HostFs::open_with_policy(dir.path(), true, v1::FsLockMode::Local, Some(policy)).unwrap();
 
   // Lookup `sub` to get its inode (`ino != ROOT_INO`).
@@ -1848,112 +1870,58 @@ async fn repro_f8_prefetch_tree_on_subdirectory_enforces_policy_and_records_full
   let names: Vec<&str> = reply.dirs.iter().flat_map(|d| d.entries.iter().map(|e| e.name.as_str())).collect();
   assert!(!names.contains(&"secret.txt"), "excluded sub/secret.txt leaked via PrefetchTree(sub_ino): {names:?}");
   assert!(names.contains(&"visible.txt"));
-  let (vis_ino, _, _) = fs.resolve_watch_inodes("sub/visible.txt");
-  assert_ne!(vis_ino, 0, "PrefetchTree(sub_ino) must record full relative path sub/visible.txt");
+  let vis_ino = reply.dirs.iter().flat_map(|d| d.entries.iter()).find(|e| e.name == "visible.txt").map(|e| e.ino).unwrap_or(0);
+  assert_ne!(vis_ino, 0, "PrefetchTree(sub_ino) must return a valid inode for sub/visible.txt");
+  expect_err(
+    call(
+      &fs,
+      v1::session_request::Body::Lookup(v1::FsLookup {
+        parent: sub_ino,
+        name: "secret.txt".into(),
+      }),
+    )
+    .await,
+    errno::ENOENT,
+  );
 }
 
 #[tokio::test]
-async fn repro_f7_self_echo_does_not_swallow_external_host_write_within_200ms() {
+async fn prefetch_tree_inlines_small_metadata_files() {
   let dir = tempfile::tempdir().unwrap();
-  let file = dir.path().join("fmt.rs");
-  std::fs::write(&file, b"fn main(){}").unwrap();
+  std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+  std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+  std::fs::write(dir.path().join("Cargo.toml"), b"[package]\nname = \"demo\"\n").unwrap();
+  std::fs::write(dir.path().join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+  std::fs::write(dir.path().join(".claude/note.md"), b"agent meta").unwrap();
+  std::fs::write(dir.path().join("other.txt"), b"not inlined").unwrap();
+
   let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
-
-  // Guest opens and writes via HostFs.
-  let entry = match fs
-    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
-      parent: ROOT_INO,
-      name: "fmt.rs".into(),
-    })))
-    .await
-    .body
-  {
-    Some(v1::session_response::Body::Entry(e)) => e,
-    other => panic!("unexpected: {other:?}"),
-  };
-  let ino = entry.attr.unwrap().ino;
-  let fh = match fs
-    .handle(req(v1::session_request::Body::Open(v1::FsOpen {
-      ino,
-      flags: linux_flags::O_RDWR,
-      writeback: false,
-    })))
-    .await
-    .body
-  {
-    Some(v1::session_response::Body::Opened(o)) => o.fh,
-    other => panic!("unexpected: {other:?}"),
-  };
-  let _ = fs
-    .handle(req(v1::session_request::Body::Write(v1::FsWrite {
-      ino,
-      fh,
-      offset: 0,
-      data: b"fn main() { 1 }".to_vec(),
-    })))
-    .await;
-
-  // Immediately (<200ms) an external host formatter modifies the file to a different size/content.
-  std::fs::write(&file, b"fn main() {\n    let formatted = 1;\n}\n").unwrap();
-
-  // A state-aware self-echo filter must NOT suppress this external modification.
-  assert!(!fs.is_recent_self_echo("fmt.rs"), "external host write within 200ms of guest write was wrongly swallowed as self-echo");
-}
-
-#[tokio::test]
-async fn repro_f15b_watch_resolve_survives_external_host_dir_rename() {
-  let dir = tempfile::tempdir().unwrap();
-  std::fs::create_dir_all(dir.path().join("dir_a")).unwrap();
-  std::fs::write(dir.path().join("dir_a/file.txt"), b"v1").unwrap();
-  let fs = HostFs::open(dir.path(), true, v1::FsLockMode::Local).unwrap();
-
-  // Guest tracks dir_a and dir_a/file.txt.
-  let dir_ino = match fs
-    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
-      parent: ROOT_INO,
-      name: "dir_a".into(),
-    })))
-    .await
-    .body
-  {
-    Some(v1::session_response::Body::Entry(e)) => e.attr.unwrap().ino,
-    other => panic!("unexpected: {other:?}"),
-  };
-  let file_ino = match fs
-    .handle(req(v1::session_request::Body::Lookup(v1::FsLookup {
-      parent: dir_ino,
-      name: "file.txt".into(),
-    })))
-    .await
-    .body
-  {
-    Some(v1::session_response::Body::Entry(e)) => e.attr.unwrap().ino,
-    other => panic!("unexpected: {other:?}"),
+  let resp = call(
+    &fs,
+    v1::session_request::Body::PrefetchTree(v1::FsPrefetchTree {
+      ino: ROOT_INO,
+      max_depth: 3,
+      max_dirs: 32,
+      skip_names: Vec::new(),
+      max_inline_file_bytes: 4096,
+      max_inline_total_bytes: 65536,
+    }),
+  )
+  .await;
+  let v1::session_response::Body::PrefetchTree(reply) = resp else {
+    panic!("expected PrefetchTreeReply, got {resp:?}");
   };
 
-  // External host renames dir_a -> dir_b and edits dir_b/file.txt.
-  std::fs::rename(dir.path().join("dir_a"), dir.path().join("dir_b")).unwrap();
-  std::fs::write(dir.path().join("dir_b/file.txt"), b"v2").unwrap();
-
-  let (resolved_ino, resolved_parent, name) = fs.resolve_watch_inodes("dir_b/file.txt");
-  assert_eq!(name, "file.txt");
-  assert_eq!(resolved_ino, file_ino, "must resolve tracked inode even after external host directory rename");
-  assert_eq!(resolved_parent, dir_ino, "must resolve tracked parent dir inode after external rename");
-}
-
-#[test]
-fn watch_overflow_folds_large_bursts_into_single_overflow_event() {
-  let burst: Vec<v1::FsEvent> = (0..super::watch::MAX_BATCH_EVENTS + 10)
-    .map(|i| v1::FsEvent {
-      kind: v1::FsEventKind::Write as i32,
-      path: format!("file-{i}.txt"),
-      old_path: String::new(),
-      ino: i as u64 + 2,
-      parent_ino: ROOT_INO,
-      name: format!("file-{i}.txt"),
-    })
-    .collect();
-  let folded = super::watch::fold_events_for_test(burst);
-  assert_eq!(folded.len(), 1);
-  assert_eq!(folded[0].kind, v1::FsEventKind::Overflow as i32);
+  let mut by_ino: HashMap<u64, &str> = HashMap::new();
+  for d in &reply.dirs {
+    for e in &d.entries {
+      by_ino.insert(e.ino, e.name.as_str());
+    }
+  }
+  let inlined: HashMap<&str, &[u8]> =
+    reply.files.iter().map(|f| (*by_ino.get(&f.ino).expect("inlined inode present in dirs"), f.data.as_slice())).collect();
+  assert_eq!(inlined.get("Cargo.toml"), Some(&b"[package]\nname = \"demo\"\n".as_slice()));
+  assert_eq!(inlined.get("HEAD"), Some(&b"ref: refs/heads/main\n".as_slice()));
+  assert_eq!(inlined.get("note.md"), Some(&b"agent meta".as_slice()));
+  assert!(!inlined.contains_key("other.txt"), "regular non-metadata file should not be inlined");
 }

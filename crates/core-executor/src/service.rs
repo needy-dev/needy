@@ -329,6 +329,7 @@ fn spawn_status(error: Error) -> Status {
     Error::Full => return Status::resource_exhausted(error.to_string()),
     Error::InvalidCapacity | Error::CapacityChanged => return Status::invalid_argument(error.to_string()),
     Error::ShuttingDown => return Status::unavailable(error.to_string()),
+    _ => ("process.start_failed", Vec::new()),
   };
   let status = Status::failed_precondition(error.to_string());
   let diagnostic = needy_api_proto::v1::ErrorDiagnostic {

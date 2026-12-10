@@ -13,6 +13,8 @@ test-support = []
 [dependencies]
 async-trait.workspace = true
 bollard.workspace = true
+boxide-exec.workspace = true
+boxide-fs.workspace = true
 bytes.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
@@ -21,11 +23,9 @@ needy-api-client.workspace = true
 needy-api-proto.workspace = true
 needy-common.workspace = true
 needy-config.workspace = true
-notify.workspace = true
-portable-pty.workspace = true
 shell-words.workspace = true
 tar.workspace = true
-vt100.workspace = true
+vte.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -42,11 +42,9 @@ nix = { workspace = true, features = ["poll", "socket", "term", "user"] }
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
-
 [dev-dependencies]
 prost.workspace = true
 needy-common = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tonic = { workspace = true, features = ["router", "transport"] }
+vt100.workspace = true

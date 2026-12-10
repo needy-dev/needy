@@ -36,7 +36,7 @@ const LAYERS_DIR: &str = "/run/needy/layers";
 const OVERLAY_DIR: &str = "/run/needy/overlay";
 /// Temporary mountpoint for the merged overlayfs root before `pivot_root`.
 /// Kept under `/tmp` (not `/run`) so `/run` can be `MS_MOVE`d into it.
-const NEW_ROOT: &str = "/tmp/needy-root";
+const NEW_ROOT: &str = "/tmp/.root";
 /// Where `boot.c` (`images/stub/boot.c`) mounts the guest disk `/dev/vdb`.
 const GUEST_DISK_DIR: &str = "/.needy/disk";
 

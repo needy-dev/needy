@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 backon.workspace = true
+boxide-rbep.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 needy-api-proto.workspace = true
 needy-common.workspace = true

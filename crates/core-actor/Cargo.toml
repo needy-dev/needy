@@ -18,6 +18,7 @@ test-support = ["oci-registry/test-support"]
 anyhow.workspace = true
 async-trait.workspace = true
 backhand.workspace = true
+boxide-fs.workspace = true
 bytes.workspace = true
 devcontainer-features.workspace = true
 flate2.workspace = true
@@ -73,7 +74,6 @@ sysinfo.workspace = true
 # The guest runs only inside a Linux actor, KVM is Linux's, and a container
 # actor's host-side workspace mounts (sshfs, FUSE) are Linux's too.
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser.workspace = true
 kvm-bindings.workspace = true
 kvm-ioctls.workspace = true
 backon.workspace = true
