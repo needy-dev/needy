@@ -1,13 +1,26 @@
-//! Plain startup phases for launchers whose connector owns terminal progress.
+//! Startup phases that redraw in place on terminals and stay plain in pipes.
 //! A timer lives only as long as its pending operation, never as a detached task.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+#[derive(Clone)]
 pub(crate) struct Startup {
   enabled: bool,
   interval: Duration,
+  display: Arc<Mutex<Option<ProgressBar>>>,
+}
+
+struct Feedback<'a>(&'a Startup);
+
+impl Drop for Feedback<'_> {
+  fn drop(&mut self) {
+    self.0.clear();
+  }
 }
 
 impl Startup {
@@ -20,6 +33,7 @@ impl Startup {
     Self {
       enabled: human && !super::is_quiet() && std::env::var_os("NEEDY_STARTUP_PROGRESS").is_some_and(|value| value == "1"),
       interval: Duration::from_secs_f64(seconds.max(0.01)),
+      display: Arc::default(),
     }
   }
 
@@ -27,11 +41,28 @@ impl Startup {
     self.enabled
   }
 
+  /// Called before the relay writes child output, including during raw mode.
+  pub(crate) fn clear(&self) {
+    if let Some(bar) = self.display.lock().unwrap_or_else(|p| p.into_inner()).take() {
+      bar.finish_and_clear();
+    }
+  }
+
   pub(crate) async fn wait<T, E>(&self, phase: &str, operation: impl Future<Output = Result<T, E>>) -> Result<T, E> {
     let since = Instant::now();
     tracing::debug!(phase, "exec startup: beginning phase");
+    let terminal = self.enabled && super::stderr_animated();
+    let feedback = Feedback(self);
     if self.enabled {
-      super::message(phase);
+      if terminal {
+        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
+          .with_style(ProgressStyle::with_template("needy: {msg}").expect("startup progress template is valid"))
+          .with_message(phase.to_owned());
+        bar.tick();
+        *self.display.lock().unwrap_or_else(|p| p.into_inner()) = Some(bar);
+      } else {
+        super::message(phase);
+      }
     }
     tokio::pin!(operation);
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + self.interval, self.interval);
@@ -40,10 +71,18 @@ impl Startup {
         biased;
         result = &mut operation => break result,
         _ = timer.tick(), if self.enabled => {
-          super::message(format_args!("{phase}: still waiting ({:.1}s)", since.elapsed().as_secs_f64()));
+          let message = format!("{phase}: still waiting ({:.1}s)", since.elapsed().as_secs_f64());
+          if terminal {
+            if let Some(bar) = self.display.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+              bar.set_message(message);
+            }
+          } else {
+            super::message(message);
+          }
         }
       }
     };
+    drop(feedback);
     tracing::debug!(phase, elapsed_ms = since.elapsed().as_millis(), failed = result.is_err(), "exec startup: phase finished");
     if self.enabled && result.is_err() {
       super::message(format_args!("{phase}: failed after {:.1}s", since.elapsed().as_secs_f64()));

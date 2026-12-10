@@ -222,7 +222,7 @@ async fn relay_attached(
       clipboard,
       paste_files,
       started: Some(started_flag.clone()),
-      output_received: None,
+      before_output: None,
     };
 
     match relay::run(stream, options).await {

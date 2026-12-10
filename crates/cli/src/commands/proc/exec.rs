@@ -153,7 +153,10 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
     }
   }
   let forward_stdin = !(args.no_stdin || args.detach);
-  let progress = output::Progress::new(args.output == Output::Human && ctx.connection_feedback(), "Connecting for command execution");
+  let progress = output::Progress::new(
+    !startup.enabled() && args.output == Output::Human && ctx.connection_feedback(),
+    "Connecting for command execution",
+  );
   let selected = startup.wait("Resolving control connection configuration", async { crate::connection::resolve(ctx) }).await?;
   let connection = startup.wait("Connecting to control service", selected.connect()).await?;
   let (run, runner, executor, actor) = match target {
@@ -218,6 +221,8 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
     Output::Human => {
       let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
       let output_received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let feedback = startup.clone();
+      let received = output_received.clone();
       let options = relay::Options {
         tty,
         stdin: forward_stdin,
@@ -230,7 +235,10 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
         },
         paste_files: actor && tty,
         started: Some(started.clone()),
-        output_received: Some(output_received.clone()),
+        before_output: Some(Box::new(move || {
+          feedback.clear();
+          received.store(true, std::sync::atomic::Ordering::Release);
+        })),
         ..relay::Options::default()
       };
       let running = relay::run(stream, options);

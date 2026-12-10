@@ -2245,7 +2245,17 @@ fn on_terminal(home: &Home, args: &[&str], size: (u16, u16)) -> (Option<i32>, Ve
 fn on_terminal_with(
   home: &Home,
   args: &[&str],
+  size: (u16, u16),
+  meanwhile: impl FnOnce(u32, &std::sync::Mutex<Vec<u8>>),
+) -> (Option<i32>, Vec<u8>) {
+  on_terminal_with_env(home, args, size, &[], meanwhile)
+}
+
+fn on_terminal_with_env(
+  home: &Home,
+  args: &[&str],
   (rows, cols): (u16, u16),
+  env: &[(&str, &str)],
   meanwhile: impl FnOnce(u32, &std::sync::Mutex<Vec<u8>>),
 ) -> (Option<i32>, Vec<u8>) {
   use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -2271,6 +2281,9 @@ fn on_terminal_with(
   // unset, which makes indicatif correctly hide progress. Give this terminal
   // fixture a known capability while preserving NO_COLOR for opt-out checks.
   command.env("TERM", "xterm-256color");
+  for (name, value) in env {
+    command.env(name, value);
+  }
   let mut child = pair.slave.spawn_command(command).unwrap();
   drop(pair.slave);
   let mut reader = pair.master.try_clone_reader().unwrap();
