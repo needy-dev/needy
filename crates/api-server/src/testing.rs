@@ -240,7 +240,7 @@ impl Processes for Fake {
   /// started process's executor names the run it was placed in.
   async fn exec(&self, open: ExecOpen, mut input: Inputs) -> Result<Outputs> {
     let (process, executor) = match open {
-      ExecOpen::Start(spec) => {
+      ExecOpen::Start(spec) | ExecOpen::ActorStart(spec) => {
         match &spec.by {
           Some(Principal::Operator) | None => self.call(format!("exec {} in {:?} from {:?}", spec.argv.join(" "), spec.run, spec.origin)),
           Some(by) => self.call(format!("exec {} in {:?} from {:?} by {by}", spec.argv.join(" "), spec.run, spec.origin)),

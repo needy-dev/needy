@@ -4,7 +4,7 @@
 //! the faults chaos injected and the placement decision. Those formats live
 //! here, not in the executor relay.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 use base64::Engine;
@@ -56,6 +56,9 @@ pub struct Options {
   /// Start from an empty environment.
   #[arg(long)]
   clear_env: bool,
+  /// Read environment entries from a file; repeat to merge in order.
+  #[arg(long, value_name = "PATH")]
+  env_file: Vec<std::path::PathBuf>,
   /// Output format (`human`, `json`, or `ndjson`).
   #[arg(short = 'o', long, value_enum, default_value = "human")]
   output: Output,
@@ -87,6 +90,9 @@ pub struct RunArgs {
   /// Override the run's routing with this bound executor.
   #[arg(long)]
   executor: Option<String>,
+  /// Start an independent program inside this run's actor, using its user and environment.
+  #[arg(long, conflicts_with = "executor")]
+  actor: bool,
   #[command(flatten)]
   options: Options,
 }
@@ -95,6 +101,7 @@ enum Target {
   Run {
     run: Option<String>,
     executor: String,
+    actor: bool,
   },
   Outside {
     runner: String,
@@ -120,6 +127,7 @@ pub async fn run_in_run(args: RunArgs, ctx: &Context) -> Result<i32> {
     Target::Run {
       run: args.run,
       executor: args.executor.unwrap_or_default(),
+      actor: args.actor,
     },
     ctx,
   )
@@ -131,7 +139,8 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   let interactive = relay::interactive();
   let tty = (args.tty || (interactive && !args.no_tty)) && args.output == Output::Human;
   let window = tty.then(relay::window);
-  let mut env: HashMap<String, String> = args.env.into_iter().collect();
+  let mut env = crate::commands::environment::read(&args.env_file)?;
+  env.extend(args.env);
   // The terminal's type and color support go with it; the executor replaces
   // a `TERM` it has no terminfo entry for.
   if tty {
@@ -145,11 +154,15 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   let progress = output::Progress::new(args.output == Output::Human && ctx.connection_feedback(), "Connecting for command execution");
   let selected = crate::connection::resolve(ctx)?;
   let connection = selected.connect().await?;
-  let (run, runner, executor) = match target {
-    Target::Run { run, executor } => (crate::runs::select(&connection, run, ctx).await?, String::new(), executor),
-    Target::Outside { runner, executor } => (String::new(), runner, executor),
+  let (run, runner, executor, actor) = match target {
+    Target::Run {
+      run,
+      executor,
+      actor,
+    } => (crate::runs::select(&connection, run, ctx).await?, String::new(), executor, actor),
+    Target::Outside { runner, executor } => (String::new(), runner, executor, false),
   };
-  if let Some(execution) = selected.execution((!run.is_empty()).then(|| run.clone()))? {
+  if !actor && let Some(execution) = selected.execution((!run.is_empty()).then(|| run.clone()))? {
     env.entry(crate::connection::EXECUTION_CONTEXT.into()).or_insert(execution);
   }
   let start = ExecStart {
@@ -168,7 +181,11 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
     search_path_if_missing: false,
   };
   progress.message("Opening command stream");
-  let opened = ExecStream::start(&connection, start).await;
+  let opened = if actor {
+    ExecStream::start_actor(&connection, start).await
+  } else {
+    ExecStream::start(&connection, start).await
+  };
   // Refusals can render JSON/events themselves, and a successful stream may
   // already contain child output. Neither shares the terminal with progress.
   progress.finish();
@@ -186,6 +203,12 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
         stdin: forward_stdin,
         // Detach keys are read from a terminal only; piped input is data.
         detach_keys: detach_keys.filter(|_| tty),
+        clipboard: if actor && tty {
+          relay::ClipboardMode::Images
+        } else {
+          relay::ClipboardMode::Off
+        },
+        paste_files: actor && tty,
         ..relay::Options::default()
       };
       status(relay::run(stream, options).await, ctx)

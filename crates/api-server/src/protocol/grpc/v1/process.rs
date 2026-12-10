@@ -61,6 +61,20 @@ impl<P: Processes> ProcessService for Adapter<P> {
     let mut inbound = request.into_inner();
     let first = inbound.message().await?.ok_or_else(|| ControlError::Invalid("empty request stream".into()))?;
     let open = match first.payload {
+      Some(exec_request::Payload::ActorStart(start)) => {
+        if !caller.is_operator() {
+          return Err(ControlError::role_denied("only operator clients may start actor programs").into());
+        }
+        let mut spec: ExecSpec = start.try_into()?;
+        if spec.run.is_empty() || !spec.executor.is_empty() || !spec.runner.is_empty() {
+          return Err(ControlError::Invalid("an actor program requires a run and cannot name an executor or runner".into()).into());
+        }
+        if spec.origin != needy_core::types::Origin::Cli {
+          return Err(ControlError::Invalid("an actor program must have CLI origin".into()).into());
+        }
+        spec.by = Some(caller.principal());
+        ExecOpen::ActorStart(spec)
+      }
       Some(exec_request::Payload::Start(start)) => {
         let mut spec: ExecSpec = start.try_into()?;
         spec.run = run(&caller, spec.run)?;

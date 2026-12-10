@@ -475,6 +475,8 @@ pub trait Runs: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecOpen {
   Start(ExecSpec),
+  /// An independent process inside a run's actor, under the actor's user.
+  ActorStart(ExecSpec),
   /// `window` is the attaching client's terminal size, if it has one; a
   /// `read_only` client only watches.
   /// An empty `process` with a `run` attaches to the run's driving

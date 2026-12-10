@@ -721,7 +721,7 @@ pub fn exec_input(payload: v1::exec_request::Payload) -> Option<ExecInput> {
     Payload::Detach(_) => Some(ExecInput::Detach),
     Payload::ClipboardResponse(response) => Some(ExecInput::ClipboardResponse(clipboard_response(response))),
     Payload::StageFile(request) => Some(ExecInput::StageFile(stage_file_request(request))),
-    Payload::Start(_) | Payload::LimitedStart(_) | Payload::Attach(_) => None,
+    Payload::Start(_) | Payload::ActorStart(_) | Payload::LimitedStart(_) | Payload::Attach(_) => None,
   }
 }
 

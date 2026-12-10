@@ -42,6 +42,30 @@ struct ExecLine {
   args: Args,
 }
 
+#[derive(clap::Parser)]
+struct RunExecLine {
+  #[command(flatten)]
+  args: RunArgs,
+}
+
+#[test]
+fn an_actor_command_names_a_run_and_cannot_also_name_an_executor() {
+  use clap::Parser as _;
+  assert!(RunExecLine::try_parse_from(["exec", "shared", "--actor", "--", "claude"]).is_ok());
+  assert!(
+    RunExecLine::try_parse_from([
+      "exec",
+      "shared",
+      "--actor",
+      "--executor",
+      "local",
+      "--",
+      "claude"
+    ])
+    .is_err()
+  );
+}
+
 // ROOT CAUSE:
 //
 // `proc exec -e` parsed raw strings and used `.filter_map(|kv| kv.split_once('='))`,

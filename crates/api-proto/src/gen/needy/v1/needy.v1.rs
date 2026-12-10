@@ -1076,6 +1076,12 @@ pub mod exec_request {
         /// to be staged in the actor's temporary directory.
         #[prost(message, tag="10")]
         StageFile(super::StageFileRequest),
+        /// Start an independent program inside an existing run's actor. A distinct
+        /// variant makes older control/guest services reject it before execution.
+        /// Only operator clients may request this; run_id is required and executor
+        /// and runner must be empty. The guest applies the actor's user and env.
+        #[prost(message, tag="11")]
+        ActorStart(super::ExecStart),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

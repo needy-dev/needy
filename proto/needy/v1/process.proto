@@ -132,6 +132,11 @@ message ExecRequest {
     // Client-initiated attachment upload (for example a dragged local image)
     // to be staged in the actor's temporary directory.
     StageFileRequest stage_file = 10;
+    // Start an independent program inside an existing run's actor. A distinct
+    // variant makes older control/guest services reject it before execution.
+    // Only operator clients may request this; run_id is required and executor
+    // and runner must be empty. The guest applies the actor's user and env.
+    ExecStart actor_start = 11;
   }
 }
 

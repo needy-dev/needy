@@ -18,6 +18,90 @@ use super::clipboard::{bind_socket, serve_socket};
 use super::shim::{Action, Tool, parse_args, run as run_shim};
 use super::*;
 
+#[tokio::test]
+async fn independent_actor_terminals_route_clipboard_only_to_their_own_client() {
+  let dir = tempfile::tempdir().unwrap();
+  let grpc = dir.path().join("actor.sock");
+  let host = Host::default();
+  let service = TerminalService {
+    programs: Some(programs::Programs {
+      wrapper: vec![],
+      env: Default::default(),
+      cwd: "/".into(),
+    }),
+    sessions: sessions::Sessions::new(dir.path().join("s"), None),
+    processes: ExecutorService {
+      host: host.clone(),
+      name: "actor".into(),
+    },
+    start: Arc::new(Notify::new()),
+    clipboard: Arc::new(ClipboardHub::default()),
+    attachments: Arc::new(AttachmentStore::new(dir.path().join("paste"), None)),
+  };
+  let listener = tokio::net::UnixListener::bind(&grpc).unwrap();
+  let cancel = CancellationToken::new();
+  let stop = cancel.clone();
+  tokio::spawn(async move {
+    tonic::transport::Server::builder()
+      .add_service(ProcessServiceServer::new(service))
+      .serve_with_incoming_shutdown(UnixListenerStream::new(listener), stop.cancelled_owned())
+      .await
+      .unwrap();
+  });
+  let client = Client::connect(&format!("unix:{}", grpc.display())).await.unwrap();
+  let start = || needy_api_proto::v1::ExecStart {
+    argv: vec![
+      "/bin/sh".into(),
+      "-c".into(),
+      "printf '%s\\n' \"$NEEDY_CLIPBOARD_SOCKET\"; read line".into(),
+    ],
+    tty: Some(needy_api_proto::v1::WindowSize { rows: 24, cols: 80 }),
+    ..Default::default()
+  };
+  let mut first = ExecStream::start_actor(&client, start()).await.unwrap();
+  let mut second = ExecStream::start_actor(&client, start()).await.unwrap();
+  async fn socket(stream: &mut ExecStream) -> String {
+    let mut bytes = Vec::new();
+    loop {
+      if let Some(Event::Stdout(value)) = stream.next().await.unwrap() {
+        bytes.extend(value);
+        if bytes.contains(&b'\n') {
+          return String::from_utf8(bytes).unwrap().trim().into();
+        }
+      }
+    }
+  }
+  let a = socket(&mut first).await;
+  let b = socket(&mut second).await;
+  assert_ne!(a, b);
+  for (path, stream, content) in [
+    (a, &mut first, b"first".to_vec()),
+    (b, &mut second, b"second".to_vec()),
+  ] {
+    let requested = tokio::task::spawn_blocking(move || shim::query_socket(Path::new(&path), vec!["image/png".into()], 64));
+    let response = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap().unwrap();
+    let Some(Event::ClipboardRequest(request)) = response else {
+      panic!("no clipboard request: {response:?}");
+    };
+    stream
+      .input()
+      .clipboard_response(ClipboardResponse {
+        id: request.id,
+        status: ClipboardStatus::Ok.into(),
+        mime_type: "image/png".into(),
+        data: content.clone(),
+        ..Default::default()
+      })
+      .await
+      .unwrap();
+    assert_eq!(requested.await.unwrap().unwrap().data, content);
+  }
+  first.input().stdin(b"done\n".to_vec()).await.unwrap();
+  second.input().stdin(b"done\n".to_vec()).await.unwrap();
+  host.shutdown().await;
+  cancel.cancel();
+}
+
 #[test]
 fn attachment_filenames_are_sanitized_and_never_escape_directory() {
   assert_eq!(sanitize_filename("/Users/example/Desktop/Screen Shot 1.png"), "Screen_Shot_1.png");
@@ -147,6 +231,8 @@ async fn terminal_service_stages_files_and_routes_clipboard_to_active_writable_s
   let clipboard = Arc::new(ClipboardHub::with_timeout(Duration::from_secs(2)));
   let attachments = Arc::new(AttachmentStore::new(paste_dir.clone(), None));
   let service = TerminalService {
+    sessions: sessions::Sessions::new(dir.path().join("sessions"), None),
+    programs: None,
     processes: ExecutorService {
       host: host.clone(),
       name: "actor".into(),
