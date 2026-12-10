@@ -71,9 +71,9 @@ pub struct Options {
   /// on this stream (used by callers to reset reconnect backoff only after
   /// the attachment actually became active).
   pub started: Option<Arc<AtomicBool>>,
-  /// Optional flag set on the first nonempty stdout or stderr message, before
-  /// writing it to the terminal so startup feedback can stop drawing.
-  pub output_received: Option<Arc<AtomicBool>>,
+  /// Runs once before the first nonempty stdout or stderr message is written,
+  /// so callers can clear startup feedback without overwriting child output.
+  pub before_output: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,7 +133,7 @@ impl BridgeState {
 /// for the duration. A stream that ends before the process exited fails,
 /// [`Error::ended`]. A second termination signal ends the relay with
 /// [`Error::Terminated`]; the terminal is restored on every way out.
-pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Error> {
+pub async fn run(mut stream: ExecStream, mut options: Options) -> Result<Ended, Error> {
   let raw = if options.tty { RawMode::enable() } else { None };
   let bridge = BridgeState::default();
   let clipboard_mode = if options.read_only || !options.tty {
@@ -186,9 +186,9 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
     match event {
       Event::Stdout(bytes) => {
         if !bytes.is_empty()
-          && let Some(flag) = &options.output_received
+          && let Some(before_output) = options.before_output.take()
         {
-          flag.store(true, Ordering::Release);
+          before_output();
         }
         if raw.is_some() {
           modes.observe(&bytes);
@@ -198,9 +198,9 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
       }
       Event::Stderr(bytes) => {
         if !bytes.is_empty()
-          && let Some(flag) = &options.output_received
+          && let Some(before_output) = options.before_output.take()
         {
-          flag.store(true, Ordering::Release);
+          before_output();
         }
         stderr.write_all(&bytes).await?;
         stderr.flush().await?;
