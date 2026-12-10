@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "devcontainer-features"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2615,7 +2615,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "needy-api-client"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "async-trait",
  "backon",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "needy-api-proto"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "boxide-proto",
  "prost",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "needy-api-server"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "needy-chaos"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "glob-match",
  "needy-common",
@@ -2691,7 +2691,7 @@ dependencies = [
 
 [[package]]
 name = "needy-cli"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "needy-common"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "anyhow",
  "glob-match",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "needy-config"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "glob-match",
  "http",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "needy-core"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "anstyle",
  "devcontainer-features",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "needy-core-actor"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "needy-core-executor"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "async-trait",
  "bollard",
@@ -2894,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "needy-daemon"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "needy-trace"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "async-trait",
  "needy-common",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "oci-layer"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "backhand",
  "flate2",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "oci-registry"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6329,7 +6329,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
