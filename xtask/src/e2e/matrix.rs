@@ -356,6 +356,8 @@ pub enum Scenario {
   Terminal,
   /// Independent programs and Unix socket IPC inside one long-lived actor.
   ActorPrograms,
+  /// Actor session startup and cleanup while /tmp is served by FUSE.
+  ActorProgramsHybridTmp,
   /// What agents do without an account: nested config under the home,
   /// routed shells, input on a terminal, waiting to be stopped, and its
   /// login kept across two runs.
@@ -434,6 +436,7 @@ impl Cell {
       Scenario::Identity => format!("{driver}/identity/user={},executor={executor}", self.user.name()),
       Scenario::Terminal => format!("{driver}/terminal/mode={}", self.terminal.name()),
       Scenario::ActorPrograms => format!("{driver}/actor-programs"),
+      Scenario::ActorProgramsHybridTmp => format!("{driver}/actor-programs-hybrid-tmp"),
       Scenario::FakeAgent => format!("{driver}/fake-agent"),
       Scenario::Runner(RunnerAt::Local(transport)) => format!("{driver}/runner/at=local,transport={}", transport.name()),
       Scenario::Runner(at) => format!("{driver}/runner/at={}", at.name()),
@@ -472,6 +475,7 @@ impl Cell {
       Scenario::Workspace(Workspace::Executor(_)) => vec!["workspace from executor (mount)"],
       Scenario::Workspace(Workspace::Host) => vec!["workspace from host (copied in)"],
       Scenario::FileMount => vec!["file and populated-directory mounts, nested under sync"],
+      Scenario::ActorProgramsHybridTmp => vec!["hybrid /tmp from native executor"],
       Scenario::FakeAgent => vec![
         "copy-in host->actor nested (filtered)",
         "mirror-out actor->host filtered",
@@ -616,6 +620,12 @@ pub fn cells() -> Vec<Cell> {
       });
     }
     cells.push(cell(Scenario::ActorPrograms));
+    if matches!(driver, Driver::Firecracker | Driver::Vz) {
+      cells.push(Cell {
+        end: End::Stop,
+        ..cell(Scenario::ActorProgramsHybridTmp)
+      });
+    }
     cells.push(Cell {
       terminal: Terminal::Later,
       end: End::Stop,
