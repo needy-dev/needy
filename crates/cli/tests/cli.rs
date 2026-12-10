@@ -15,6 +15,9 @@ mod env_files;
 #[path = "cli/attachments.rs"]
 mod attachments;
 
+#[path = "cli/startup.rs"]
+mod startup;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};

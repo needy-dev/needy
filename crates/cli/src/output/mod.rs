@@ -2,6 +2,7 @@
 //! typed structs; each command defines its own.
 
 pub(crate) mod progress;
+pub(crate) mod startup;
 mod table;
 
 pub use progress::Progress;

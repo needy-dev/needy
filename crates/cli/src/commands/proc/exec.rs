@@ -135,11 +135,13 @@ pub async fn run_in_run(args: RunArgs, ctx: &Context) -> Result<i32> {
 }
 
 async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
+  let startup =
+    output::startup::Startup::new(args.output == Output::Human && !matches!(ctx.diagnostic_format, crate::diagnostics::Format::Json));
   let detach_keys = relay::DetachKeys::parse(&args.detach_keys)?;
   let interactive = relay::interactive();
   let tty = (args.tty || (interactive && !args.no_tty)) && args.output == Output::Human;
   let window = tty.then(relay::window);
-  let mut env = crate::commands::environment::read(&args.env_file)?;
+  let mut env = startup.wait("Reading command environment", async { crate::commands::environment::read(&args.env_file) }).await?;
   env.extend(args.env);
   // The terminal's type and color support go with it; the executor replaces
   // a `TERM` it has no terminfo entry for.
@@ -152,14 +154,19 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   }
   let forward_stdin = !(args.no_stdin || args.detach);
   let progress = output::Progress::new(args.output == Output::Human && ctx.connection_feedback(), "Connecting for command execution");
-  let selected = crate::connection::resolve(ctx)?;
-  let connection = selected.connect().await?;
+  let selected = startup.wait("Resolving control connection configuration", async { crate::connection::resolve(ctx) }).await?;
+  let connection = startup.wait("Connecting to control service", selected.connect()).await?;
   let (run, runner, executor, actor) = match target {
     Target::Run {
       run,
       executor,
       actor,
-    } => (crate::runs::select(&connection, run, ctx).await?, String::new(), executor, actor),
+    } => (
+      startup.wait("Resolving target shared environment", crate::runs::select(&connection, run, ctx)).await?,
+      String::new(),
+      executor,
+      actor,
+    ),
     Target::Outside { runner, executor } => (String::new(), runner, executor, false),
   };
   if !actor && let Some(execution) = selected.execution((!run.is_empty()).then(|| run.clone()))? {
@@ -181,11 +188,22 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
     search_path_if_missing: false,
   };
   progress.message("Opening command stream");
-  let opened = if actor {
-    ExecStream::start_actor(&connection, start).await
-  } else {
-    ExecStream::start(&connection, start).await
-  };
+  let opened = startup
+    .wait(
+      if actor {
+        "Requesting independent actor process"
+      } else {
+        "Requesting command execution"
+      },
+      async {
+        if actor {
+          ExecStream::start_actor(&connection, start).await
+        } else {
+          ExecStream::start(&connection, start).await
+        }
+      },
+    )
+    .await;
   // Refusals can render JSON/events themselves, and a successful stream may
   // already contain child output. Neither shares the terminal with progress.
   progress.finish();
@@ -198,6 +216,7 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   }
   match args.output {
     Output::Human => {
+      let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
       let options = relay::Options {
         tty,
         stdin: forward_stdin,
@@ -209,9 +228,23 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
           relay::ClipboardMode::Off
         },
         paste_files: actor && tty,
+        started: Some(started.clone()),
         ..relay::Options::default()
       };
-      status(relay::run(stream, options).await, ctx)
+      let running = relay::run(stream, options);
+      tokio::pin!(running);
+      let relayed = if startup.enabled() {
+        tokio::select! {
+          result = &mut running => result,
+          () = startup.started(&started) => {
+            startup.ready(tty);
+            running.await
+          }
+        }
+      } else {
+        running.await
+      };
+      status(relayed, ctx)
     }
     Output::Json | Output::Ndjson => {
       let _forward = relay::Forward::start(stream.input(), forward_stdin, false);
