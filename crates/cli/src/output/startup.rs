@@ -12,6 +12,8 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 pub(crate) struct Startup {
   enabled: bool,
   interval: Duration,
+  since: Instant,
+  offset: Duration,
   display: Arc<Mutex<Option<ProgressBar>>>,
 }
 
@@ -33,8 +35,22 @@ impl Startup {
     Self {
       enabled: human && !super::is_quiet() && std::env::var_os("NEEDY_STARTUP_PROGRESS").is_some_and(|value| value == "1"),
       interval: Duration::from_secs_f64(seconds.max(0.01)),
+      since: Instant::now(),
+      offset: std::env::var("NEEDY_STARTUP_ORIGIN_MS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|origin| *origin >= 0)
+        .map(|origin| Duration::from_millis(needy_common::time::now_ms().saturating_sub(origin).max(0) as u64))
+        .unwrap_or_default(),
       display: Arc::default(),
     }
+  }
+
+  fn message(&self, message: impl std::fmt::Display) -> String {
+    // The launcher's epoch aligns independent local processes. Once aligned,
+    // keep elapsed time monotonic even if the wall clock is adjusted.
+    let elapsed = (self.offset + self.since.elapsed()).as_secs_f64();
+    format!("[+{elapsed:.1}s] {message}")
   }
 
   pub(crate) fn enabled(&self) -> bool {
@@ -57,11 +73,11 @@ impl Startup {
       if terminal {
         let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
           .with_style(ProgressStyle::with_template("needy: {msg}").expect("startup progress template is valid"))
-          .with_message(phase.to_owned());
+          .with_message(self.message(phase));
         bar.tick();
         *self.display.lock().unwrap_or_else(|p| p.into_inner()) = Some(bar);
       } else {
-        super::message(phase);
+        super::message(self.message(phase));
       }
     }
     tokio::pin!(operation);
@@ -71,7 +87,7 @@ impl Startup {
         biased;
         result = &mut operation => break result,
         _ = timer.tick(), if self.enabled => {
-          let message = format!("{phase}: still waiting ({:.1}s)", since.elapsed().as_secs_f64());
+          let message = self.message(format_args!("{phase}: still waiting ({:.1}s)", since.elapsed().as_secs_f64()));
           if terminal {
             if let Some(bar) = self.display.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
               bar.set_message(message);
@@ -85,7 +101,7 @@ impl Startup {
     drop(feedback);
     tracing::debug!(phase, elapsed_ms = since.elapsed().as_millis(), failed = result.is_err(), "exec startup: phase finished");
     if self.enabled && result.is_err() {
-      super::message(format_args!("{phase}: failed after {:.1}s", since.elapsed().as_secs_f64()));
+      super::message(self.message(format_args!("{phase}: failed after {:.1}s", since.elapsed().as_secs_f64())));
     }
     result
   }
@@ -117,7 +133,8 @@ impl Startup {
     if self.enabled {
       // The relay has entered raw mode. CRLF leaves the next frame at column 0.
       let carriage = if tty { "\r" } else { "" };
-      super::stderr_ln(format_args!("{carriage}needy: Remote process created; waiting for initial output.{carriage}"));
+      let message = self.message("Remote process created; waiting for initial output.");
+      super::stderr_ln(format_args!("{carriage}needy: {message}{carriage}"));
     }
     tracing::debug!("exec startup: remote process start confirmed");
   }
