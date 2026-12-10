@@ -64,3 +64,28 @@ fn startup_feedback_remains_visible_while_the_control_connection_is_stalled() {
   assert!(feedback.contains("still waiting"), "no live wait feedback: {feedback}");
   assert!(!feedback.contains("example-credential"), "credential leaked into progress");
 }
+
+#[test]
+fn feedback_waits_for_initial_output_and_preserves_process_output_and_exit() {
+  let home = Home::new();
+  let _daemon = Daemon::start(&home);
+  let result = home
+    .needy()
+    .env("NEEDY_STARTUP_PROGRESS", "1")
+    .env("NEEDY_STARTUP_TICK_SECONDS", "0.03")
+    .args([
+      "proc",
+      "exec",
+      "--host",
+      "-T",
+      "--",
+      "/bin/sh",
+      "-c",
+      "sleep .2; printf READY; exit 7",
+    ])
+    .output()
+    .unwrap();
+  assert_eq!(result.status.code(), Some(7), "{}", stderr(&result));
+  assert_eq!(result.stdout, b"READY");
+  assert!(stderr(&result).contains("Waiting for first process output: still waiting"), "{}", stderr(&result));
+}

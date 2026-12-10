@@ -217,6 +217,7 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   match args.output {
     Output::Human => {
       let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let output_received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
       let options = relay::Options {
         tty,
         stdin: forward_stdin,
@@ -229,6 +230,7 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
         },
         paste_files: actor && tty,
         started: Some(started.clone()),
+        output_received: Some(output_received.clone()),
         ..relay::Options::default()
       };
       let running = relay::run(stream, options);
@@ -237,8 +239,13 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
         tokio::select! {
           result = &mut running => result,
           () = startup.started(&started) => {
-            startup.ready(tty);
-            running.await
+            if !output_received.load(std::sync::atomic::Ordering::Acquire) {
+              startup.ready(tty);
+            }
+            tokio::select! {
+              result = &mut running => result,
+              () = startup.first_output(&output_received) => running.await,
+            }
           }
         }
       } else {

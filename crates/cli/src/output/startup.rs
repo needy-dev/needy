@@ -52,8 +52,19 @@ impl Startup {
   }
 
   pub(crate) async fn started(&self, flag: &AtomicBool) {
+    self.wait_flag("Waiting for remote process start confirmation", flag).await;
+  }
+
+  pub(crate) async fn first_output(&self, flag: &AtomicBool) {
+    self.wait_flag("Waiting for first process output", flag).await;
+  }
+
+  async fn wait_flag(&self, phase: &str, flag: &AtomicBool) {
+    if flag.load(Ordering::Acquire) {
+      return;
+    }
     let result: Result<(), std::convert::Infallible> = self
-      .wait("Waiting for remote process start confirmation", async {
+      .wait(phase, async {
         while !flag.load(Ordering::Acquire) {
           tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -66,7 +77,8 @@ impl Startup {
   pub(crate) fn ready(&self, tty: bool) {
     if self.enabled {
       // The relay has entered raw mode. CRLF leaves the next frame at column 0.
-      super::stderr_ln(format_args!("\rneedy: Remote process started; terminal connected.{}", if tty { "\r" } else { "" }));
+      let carriage = if tty { "\r" } else { "" };
+      super::stderr_ln(format_args!("{carriage}needy: Remote process created; waiting for initial output.{carriage}"));
     }
     tracing::debug!("exec startup: remote process start confirmed");
   }

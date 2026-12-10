@@ -71,6 +71,9 @@ pub struct Options {
   /// on this stream (used by callers to reset reconnect backoff only after
   /// the attachment actually became active).
   pub started: Option<Arc<AtomicBool>>,
+  /// Optional flag set on the first nonempty stdout or stderr message, before
+  /// writing it to the terminal so startup feedback can stop drawing.
+  pub output_received: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +185,11 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
     };
     match event {
       Event::Stdout(bytes) => {
+        if !bytes.is_empty()
+          && let Some(flag) = &options.output_received
+        {
+          flag.store(true, Ordering::Release);
+        }
         if raw.is_some() {
           modes.observe(&bytes);
         }
@@ -189,6 +197,11 @@ pub async fn run(mut stream: ExecStream, options: Options) -> Result<Ended, Erro
         stdout.flush().await?;
       }
       Event::Stderr(bytes) => {
+        if !bytes.is_empty()
+          && let Some(flag) = &options.output_received
+        {
+          flag.store(true, Ordering::Release);
+        }
         stderr.write_all(&bytes).await?;
         stderr.flush().await?;
       }
