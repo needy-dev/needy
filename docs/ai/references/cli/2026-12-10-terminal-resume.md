@@ -77,6 +77,13 @@ between discovery and attachment retains ordinary final-replay/exit semantics.
 
 ## Verification
 
+The PR code at `7dd6c1f` was replayed onto `main` at `87e6e35` (the v0.0.46
+base). Its fresh `cargo test --locked --workspace` run passed 1798 tests with
+zero failures and one existing Docker-daemon ignore; workspace all-targets
+checking, Clippy, formatting, Buf lint/generation and breaking checks passed.
+The earlier raw captures retain their original build identity.
+Upstream structured resume hints were preserved when resolving the overlap.
+
 The executor regression first failed because a detached PTY reported no title
 or activity metadata. It then passed while reading the first title without any
 viewer, accepting input that changed the title to Chinese, and clearing it.

@@ -1,5 +1,5 @@
 <verify title="Needy 终端选择器：实现与验证">
-  <p>代码 6832d8c，macOS ARM64 干净源码快照：全仓 1787 项通过、0 失败、1 项原有 Docker 测试被忽略；workspace check、Clippy 与格式检查通过。共享工作区另有 CLI 320 项、daemon 420 项通过；并行 ActorStart 改动保留。Buf lint、生成、format 与 breaking 检查已通过。Cargo 仍报告原有的 prost-types 未使用依赖警告。这里确认本地自动化行为，真实多机部署尚未验证。范围见 <ref document="terminal-resume"/>。</p>
+  <p>PR 代码 7dd6c1f 已迁移到 main 基线 87e6e35：全仓 1798 项通过、0 失败、1 项原有 Docker 测试忽略，workspace check、Clippy 与格式检查通过，Buf lint、生成及 breaking 检查通过。下列原始捕获保留开发阶段的来源：代码 6832d8c，macOS ARM64 干净源码快照：全仓 1787 项通过、0 失败、1 项原有 Docker 测试被忽略；workspace check、Clippy 与格式检查通过。共享工作区另有 CLI 320 项、daemon 420 项通过；并行 ActorStart 改动保留。Buf lint、生成、format 与 breaking 检查已通过。Cargo 仍报告原有的 prost-types 未使用依赖警告。这里确认本地自动化行为，真实多机部署尚未验证。范围见 <ref document="terminal-resume"/>。</p>
   <claim id="picker" judge="agent" from="macOS ARM64 · 干净源码 6832d8c" capturedAt="2026-12-10T08:57:54+00:00">
     <title>本地两个认证 control 的选择、输入与 detach 链路可用</title>
     <result>真实 CLI 与 PTY 验证同名终端按来源搜索、选中后交换输入输出、detach 保留原进程；并覆盖空列表、旧 control、窄窗口、连接器错误、启动超时、control 替换与退出信号。</result>
