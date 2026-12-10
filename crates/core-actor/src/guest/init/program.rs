@@ -321,7 +321,7 @@ pub(super) async fn run_on_terminal(
     }
   }
   let service = TerminalService {
-    sessions: crate::terminal::sessions::Sessions::new("/run/needy/sessions".into(), Some((user.uid, user.gid))),
+    sessions: crate::terminal::sessions::Sessions::new("/run/needy/sessions".into(), PASTE_DIR.into(), Some((user.uid, user.gid))),
     programs: Some(crate::terminal::programs::Programs {
       wrapper: {
         let mut wrapper = spec_wrapper(&init, &user);

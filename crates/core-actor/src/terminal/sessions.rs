@@ -17,6 +17,7 @@ pub struct Session {
   pub socket: PathBuf,
   cancel: CancellationToken,
   _directory: tempfile::TempDir,
+  _paste: tempfile::TempDir,
 }
 
 impl Drop for Session {
@@ -29,13 +30,15 @@ impl Drop for Session {
 pub struct Sessions {
   directory: PathBuf,
   owner: Option<(u32, u32)>,
+  paste: PathBuf,
   programs: Arc<Mutex<HashMap<String, Arc<Session>>>>,
 }
 
 impl Sessions {
-  pub fn new(directory: PathBuf, owner: Option<(u32, u32)>) -> Self {
+  pub fn new(directory: PathBuf, paste: PathBuf, owner: Option<(u32, u32)>) -> Self {
     Self {
       directory,
+      paste,
       owner,
       programs: Arc::default(),
     }
@@ -53,7 +56,9 @@ impl Sessions {
       let socket = directory.path().join("clipboard.sock");
       let listener = clipboard::bind_socket(&socket, self.owner)?;
       let clipboard = Arc::new(ClipboardHub::default());
-      let attachments = Arc::new(AttachmentStore::new(directory.path().join("paste"), self.owner));
+      std::fs::create_dir_all(&self.paste)?;
+      let paste = tempfile::Builder::new().prefix("p-").tempdir_in(&self.paste)?;
+      let attachments = Arc::new(AttachmentStore::new(paste.path().to_owned(), self.owner));
       let cancel = CancellationToken::new();
       tokio::spawn(clipboard::serve_socket(listener, clipboard.clone(), cancel.clone()));
       Ok(Arc::new(Session {
@@ -62,6 +67,7 @@ impl Sessions {
         socket,
         cancel,
         _directory: directory,
+        _paste: paste,
       }))
     };
     make().map_err(|error| Status::internal(format!("cannot create actor program session: {error:#}")))

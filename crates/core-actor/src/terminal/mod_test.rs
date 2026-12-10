@@ -29,7 +29,7 @@ async fn independent_actor_terminals_route_clipboard_only_to_their_own_client() 
       env: Default::default(),
       cwd: "/".into(),
     }),
-    sessions: sessions::Sessions::new(dir.path().join("s"), None),
+    sessions: sessions::Sessions::new(dir.path().join("s"), dir.path().join("p"), None),
     processes: ExecutorService {
       host: host.clone(),
       name: "actor".into(),
@@ -231,7 +231,7 @@ async fn terminal_service_stages_files_and_routes_clipboard_to_active_writable_s
   let clipboard = Arc::new(ClipboardHub::with_timeout(Duration::from_secs(2)));
   let attachments = Arc::new(AttachmentStore::new(paste_dir.clone(), None));
   let service = TerminalService {
-    sessions: sessions::Sessions::new(dir.path().join("sessions"), None),
+    sessions: sessions::Sessions::new(dir.path().join("sessions"), dir.path().join("p"), None),
     programs: None,
     processes: ExecutorService {
       host: host.clone(),
