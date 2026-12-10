@@ -40,6 +40,8 @@ docker_credential = "1.4"
 dotenvy = "0.15.7"
 etcetera = "0.11"
 bollard = { version = "0.21", features = ["buildkit", "time"] }
+boxide-proto = "0.1.6"
+boxide-rbep = "0.1.6"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"

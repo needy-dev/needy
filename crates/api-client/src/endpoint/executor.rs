@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
-use super::session::{Hello, Session, SessionError, StreamSender};
 use crate::{Executor, FsSession, Responses};
+use boxide_rbep::{Hello, Session, SessionError, Stream, StreamSender};
 
 /// What the daemon asks an endpoint for (spec §7). It runs commands
 /// with or without a terminal and mounts the executor's files writable.
@@ -81,10 +81,12 @@ where
 {
   Session::connect(
     io,
-    Hello {
-      capabilities: WANTED.iter().map(|c| (*c).to_string()).collect(),
-      token: token.to_vec(),
-    },
+    Hello::new().with_capabilities(WANTED.iter().map(|c| (*c).to_string()).collect()).with_token(token.to_vec()).with_implementation(
+      rbep::Implementation {
+        name: "needy".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+      },
+    ),
   )
   .await
 }
@@ -208,13 +210,13 @@ impl EndpointExecutor {
   }
 
   /// Opens an exec stream and waits until the server started the command.
-  async fn open(&self, session: &Session, start: &ExecStart, argv: Vec<String>) -> Result<(super::session::Stream, i64), Status> {
+  async fn open(&self, session: &Session, start: &ExecStart, argv: Vec<String>) -> Result<(Stream, i64), Status> {
     let mut extensions = HashMap::new();
     if !start.run_id.is_empty() {
       extensions.insert("dev.needy.run".to_string(), start.run_id.clone().into_bytes());
     }
     let mut stream = session
-      .open(rbep::stream_open::Kind::Exec(rbep::ExecStart {
+      .open_exec(rbep::ExecStart {
         argv,
         cwd: start.cwd.clone(),
         env: start.env.clone(),
@@ -225,13 +227,19 @@ impl EndpointExecutor {
         }),
         no_stdin: start.no_stdin,
         extensions,
-      }))
+      })
       .map_err(unavailable)?;
-    let Some(frame) = stream.receiver.recv().await else {
-      return Err(Status::unavailable(format!(
-        "the endpoint session ended before the command started: {}",
-        stream.receiver.session_reason().unwrap_or_default()
-      )));
+    let frame = match stream.receiver.recv().await {
+      Ok(Some(frame)) => frame,
+      Ok(None) => {
+        return Err(Status::unavailable(format!(
+          "the endpoint session ended before the command started: {}",
+          stream.receiver.session_reason().unwrap_or_default()
+        )));
+      }
+      Err(err) => {
+        return Err(Status::unavailable(format!("the endpoint session ended before the command started: {err}")));
+      }
     };
     match frame.body {
       Some(frame::Body::ExecOutput(rbep::ExecOutput {
@@ -357,10 +365,18 @@ impl Executor for EndpointExecutor {
     tokio::spawn(async move {
       let mut exited = None;
       loop {
-        let Some(frame) = receiver.recv().await else {
-          let reason = receiver.session_reason().unwrap_or_else(|| "the endpoint stream ended".into());
-          let _ = tx.send(Ok(payload(exec_response::Payload::Ended(needy_api_proto::v1::ExecEnded { reason })))).await;
-          break;
+        let frame = match receiver.recv().await {
+          Ok(Some(frame)) => frame,
+          Ok(None) => {
+            let reason = receiver.session_reason().unwrap_or_else(|| "the endpoint stream ended".into());
+            let _ = tx.send(Ok(payload(exec_response::Payload::Ended(needy_api_proto::v1::ExecEnded { reason })))).await;
+            break;
+          }
+          Err(err) => {
+            let reason = receiver.session_reason().unwrap_or_else(|| err.to_string());
+            let _ = tx.send(Ok(payload(exec_response::Payload::Ended(needy_api_proto::v1::ExecEnded { reason })))).await;
+            break;
+          }
         };
         let out = match frame.body {
           Some(frame::Body::ExecOutput(output)) => match output.body {

@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+boxide-proto.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 tonic = { workspace = true, features = ["codegen", "router", "transport"] }
