@@ -660,9 +660,9 @@ dependencies = [
 
 [[package]]
 name = "boxide-exec"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12262240c3559fa902c3329529f51b7587c509c6705f529a18c7affc71c7b7a6"
+checksum = "54ec3f06fc3fc644e8503658f0fe19fca1fcc2f1fbebe3cd53837a5cb1baefd6"
 dependencies = [
  "boxide-proto",
  "bytes",
@@ -680,9 +680,9 @@ dependencies = [
 
 [[package]]
 name = "boxide-fs"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59504cbb3b12cfe647bb0cd6b0f184d48e837c924662455a13b68d1eb71a765e"
+checksum = "c6af6a59ae89c6969013a852019494fab19dab2515e61ce680f3ad1105094af9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -705,9 +705,9 @@ dependencies = [
 
 [[package]]
 name = "boxide-proto"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5606cae5c469a896655b1857376467ddb708c89c07f9bcfec8d894203c161b9e"
+checksum = "53d38add1c018d72ce923ad565fd1b3a87e94447e06f99171092f8a00e05137a"
 dependencies = [
  "prost",
  "prost-build",
@@ -716,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "boxide-rbep"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bb958acdb216f0cb5e09a3401fda6f62077b3dd896b02c6557e60988a344e75"
+checksum = "f589067790472cba04ba8a8dd7901e64d557730a50558b1024cdcce8df64d7bd"
 dependencies = [
  "boxide-proto",
  "bytes",
