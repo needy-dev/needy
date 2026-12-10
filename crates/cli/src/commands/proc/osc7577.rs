@@ -165,6 +165,31 @@ mod tests {
   }
 
   #[test]
+  fn format_report_matches_rex_spec_test_vectors() {
+    // Source: https://www.superlogical.com/rex/docs/build/program-resume
+    // Official spec examples using `OSC7577_TOKEN=dummy-token-replace-me`.
+    let token = "dummy-token-replace-me";
+
+    let mut nvim = Reporter::new(Some(token.into()), 74877);
+    let nvim_argv = vec![
+      "nvim".into(),
+      "-S".into(),
+      "/home/user/.local/state/nvim/sessions/8f2c1d.vim".into(),
+    ];
+    assert_eq!(
+      nvim.format_report(&nvim_argv, None, 1_795_543_200).unwrap(),
+      "\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\"
+    );
+
+    let mut ssh = Reporter::new(Some(token.into()), 90412);
+    let ssh_argv = vec!["resume-wrap".into(), "ssh".into(), "devbox".into()];
+    assert_eq!(
+      ssh.format_report(&ssh_argv, None, 1_795_543_200).unwrap(),
+      "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\"
+    );
+  }
+
+  #[test]
   fn format_report_encodes_argv_cwd_and_monotonic_time() {
     let mut reporter = Reporter::new(Some(VALID_TOKEN.into()), 74877);
     let argv = vec![
