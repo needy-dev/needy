@@ -28,6 +28,8 @@ five seconds and arrive per context. Selection follows the target's identity;
 when it disappears, Enter cannot silently select the replacement row. Detach
 uses the normal `ctrl-]` shortcut and returns to the shell, keeping the original
 process running. An attachment failure returns to the picker with the error.
+Detach hints retain the selected configuration and context/address. Termination
+during the initial handshake or a read-only relay stops only the viewer.
 
 Titles come from the terminal owner's existing window-title model. Programs
 that never emit a title fall back to a supplied run name, command, or process
@@ -38,6 +40,10 @@ characters. The window title never replaces an explicitly assigned run name.
 The control-only `ProcessService.ListTerminals` query returns explicit run or
 process targets and per-source issues. Inventory has bounded concurrency and
 deadlines; inaccessible sources are not represented as successful empty lists.
+The whole inventory budget includes registry preparation and metadata lookup.
+Cancelled runner/actor-bridge requests release their pending replies. Removed
+or expired runner registrations are skipped; unseen active registrations are
+reported as unavailable sources.
 Actor and runner callers cannot enumerate terminals. Paired clients retain
 their existing operator-level run/process permissions.
 
@@ -55,7 +61,10 @@ between discovery and attachment retains ordinary final-replay/exit semantics.
 - Saved proxy commands must connect without interactive authentication. Discovery
   uses the normal shared mux and never falls back to inherited connector stderr.
   A disabled/unavailable mux is shown as a source failure; prepare the connection
-  with `needy config context check`. Normal direct-attach behavior is unchanged.
+  with `needy config context check`. Unpublished mux startup has its own timeout
+  and cleans up the connector even after the picker leaves. Source details wrap
+  long diagnostics so remediation remains readable. Normal direct-attach
+  behavior is unchanged.
 - RBEP endpoints currently do not negotiate `exec.hold`; their unheld processes
   are excluded. Image-edit sessions require separate finalization ownership and
   are intentionally excluded. Both deferrals are marked at their code sites.
@@ -63,7 +72,8 @@ between discovery and attachment retains ordinary final-replay/exit semantics.
   SSH configuration, arbitrary tmux sessions or exited conversation histories.
 - Connections and credentials are resolved once per picker invocation. Local
   discovery may refresh a restarted control's protected descriptor; a global
-  default-context change cannot redirect the selected attachment.
+  default-context change cannot redirect the selected attachment. The current
+  inventory carries its concrete local control identity through Enter.
 
 ## Verification
 
@@ -83,6 +93,10 @@ and checks the process is still running. It also verifies restored termios and
 alternate-screen state. Other cases cover an empty run picker, old controls,
 connector stderr isolation and termination during scanning. Model tests cover
 recent-activity ordering and refreshes that remove the selected target.
+Review regressions cover cancellation during the first attachment handshake and
+read-only relay, a replaced local control, bounded/cancelled connector startup,
+connection-qualified detach hints, full source remediation, named run-ID search,
+unknown/removed runner registrations and abandoned unary requests.
 
 The existing terminal harness's attach-later journey also exercises resume and
 the actor's emitted title. That harness addition needs a current real actor

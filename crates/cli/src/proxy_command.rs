@@ -128,14 +128,13 @@ pub(crate) fn socket_path(dir: &Path, argv: &[String]) -> PathBuf {
 
 #[cfg(unix)]
 mod unix {
-  use std::io::{Read as _, Write as _};
+  use std::io::Read as _;
   use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-  use std::os::unix::process::CommandExt as _;
   #[cfg(any(unix, test))]
   use std::path::Path;
   use std::path::PathBuf;
   use std::pin::Pin;
-  use std::process::{Command, Stdio};
+  use std::process::Stdio;
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex as StdMutex};
   use std::task::{Context, Poll};
@@ -146,7 +145,7 @@ mod unix {
   use hyper::body::{Body, Frame, Incoming, SizeHint};
   use hyper::service::service_fn;
   use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-  use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+  use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
   use tokio::net::{UnixListener, UnixStream};
   use tokio::process::{Child, ChildStdin, ChildStdout};
   use tokio::sync::{Mutex, Notify};
@@ -211,7 +210,7 @@ mod unix {
 
     let exe = std::env::current_exe().ok()?;
     let payload = serde_json::to_vec(argv).ok()?;
-    let mut child = match spawn_mux(&exe, &sock, &payload) {
+    let mut child = match spawn_mux(&exe, &sock, &payload).await {
       Ok(child) => child,
       Err(error) => {
         tracing::debug!("proxy-command mux: spawn failed: {error:#}");
@@ -245,8 +244,8 @@ mod unix {
     None
   }
 
-  fn spawn_mux(exe: &Path, sock: &Path, payload: &[u8]) -> Result<std::process::Child> {
-    let mut cmd = Command::new(exe);
+  async fn spawn_mux(exe: &Path, sock: &Path, payload: &[u8]) -> Result<Child> {
+    let mut cmd = tokio::process::Command::new(exe);
     cmd.args(["proxy-command", "--socket"]).arg(sock).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     // Detach into its own session so Ctrl+C in the calling CLI does not kill
     // the shared background proxy.
@@ -263,11 +262,12 @@ mod unix {
     let mut stdin = child.stdin.take().context("proxy-command mux stdin pipe missing")?;
     // Deliver the proxy_command argv (which may contain tokens) over the
     // anonymous stdin pipe so it never appears in `ps` or on disk.
-    let write_res = stdin.write_all(payload);
+    let write_res = stdin.write_all(payload).await;
     drop(stdin);
     if let Err(error) = write_res {
-      let _ = child.kill();
-      let _ = child.wait();
+      if let Err(cleanup) = child.kill().await {
+        tracing::debug!("proxy-command mux startup cleanup: {cleanup}");
+      }
       return Err(error).context("cannot write proxy_command argv to mux");
     }
     Ok(child)
@@ -537,9 +537,16 @@ mod unix {
     }
 
     async fn invalidate(&self) {
-      let mut slot = self.conn.lock().await;
-      if let Some(old) = slot.take() {
+      let old = self.conn.lock().await.take();
+      if let Some(old) = old {
         old.driver.abort();
+        // Await the abort so the connector's kill-on-drop runs before a
+        // failed startup lets the mux process exit.
+        if let Err(error) = old.driver.await
+          && !error.is_cancelled()
+        {
+          tracing::debug!("proxy-command driver shutdown: {error}");
+        }
       }
     }
 
@@ -550,6 +557,23 @@ mod unix {
     /// Sends a role-neutral gRPC `Health.Check` on the warmed HTTP/2 tunnel to
     /// verify the `proxy_command` actually reached a speaking gRPC server.
     async fn probe_health(&self) -> Result<()> {
+      // This deadline belongs to the mux itself: a discovery client may
+      // leave before startup publishes a socket or starts its idle watchdog.
+      let result = tokio::time::timeout(Duration::from_secs(4), self.check_health()).await;
+      match result {
+        Ok(Ok(())) => Ok(()),
+        failed => {
+          self.close().await;
+          match failed {
+            Ok(Err(error)) => Err(error),
+            Err(_) => anyhow::bail!("proxy-command startup timed out"),
+            Ok(Ok(())) => unreachable!(),
+          }
+        }
+      }
+    }
+
+    async fn check_health(&self) -> Result<()> {
       let mut sender = self.get_sender().await?;
       sender.ready().await.context("upstream HTTP/2 tunnel not ready")?;
       let req = Request::builder()

@@ -2,7 +2,10 @@ use needy_api_client::proto::v1::{self, ExecStart, WindowSize};
 use needy_api_server::control::{ExecOpen, ExecOutput, Processes};
 use tokio_stream::StreamExt as _;
 
-struct Inventory;
+#[derive(Default)]
+struct Inventory {
+  late: bool,
+}
 
 #[async_trait::async_trait]
 impl needy_api_client::Executor for Inventory {
@@ -11,6 +14,11 @@ impl needy_api_client::Executor for Inventory {
   }
 
   async fn list_processes(&self, _: v1::ListProcessesRequest) -> Result<v1::ListProcessesResponse, tonic::Status> {
+    if self.late {
+      // Simulate a ready RPC whose synchronous decoding consumed the budget;
+      // timeout(next()) alone cannot preempt this already-ready response.
+      std::thread::sleep(std::time::Duration::from_secs(5));
+    }
     let live = v1::ProcessInfo {
       process_id: "live".into(),
       running: true,
@@ -53,12 +61,41 @@ impl needy_api_client::Executor for Inventory {
 #[tokio::test]
 async fn discovery_excludes_pipes_ended_internal_and_unheld_processes() {
   let mut started = crate::testing::daemon().await;
-  started.daemon.local = crate::pool::Instance::actor("inventory", std::sync::Arc::new(Inventory));
+  started.daemon.local = crate::pool::Instance::actor("inventory", std::sync::Arc::new(Inventory::default()));
   let list = started.daemon.terminals().await.unwrap();
   started.daemon.shutdown().await;
   assert_eq!(list.terminals.len(), 1, "{list:?}");
   assert_eq!(list.terminals[0].process.process, "live");
   assert_eq!(list.terminals[0].process.title, None, "older owners without title still list");
+}
+
+#[tokio::test]
+async fn inventory_deadline_covers_metadata_processing_after_a_ready_reply() {
+  let mut started = crate::testing::daemon().await;
+  started.daemon.local = crate::pool::Instance::actor("inventory", std::sync::Arc::new(Inventory { late: true }));
+  let list = started.daemon.terminals().await.unwrap();
+  started.daemon.shutdown().await;
+  assert!(list.terminals.is_empty(), "a reply beyond the whole-RPC deadline must not enter metadata processing");
+  assert!(!list.issues.is_empty(), "deadline exhaustion must be visible");
+}
+
+#[tokio::test]
+async fn an_unseen_registered_runner_is_an_explicit_unavailable_source() {
+  use needy_api_server::control::{MintRunnerCredential, Runners};
+  let started = crate::testing::daemon().await;
+  Runners::mint_credential(
+    &started.daemon,
+    MintRunnerCredential {
+      name: "unseen".into(),
+      ttl_ms: 60_000,
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  let list = started.daemon.terminals().await.unwrap();
+  started.daemon.shutdown().await;
+  assert!(list.issues.iter().any(|i| i.source == "runner unseen"), "{list:?}");
 }
 
 #[tokio::test]

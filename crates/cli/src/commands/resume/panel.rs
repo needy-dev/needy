@@ -1,6 +1,6 @@
 use std::io::{self, Write as _};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -63,6 +63,7 @@ struct Status {
   failed: bool,
   count: usize,
   issues: Vec<String>,
+  selection: Option<Arc<crate::connection::Resolved>>,
 }
 
 /// Clip by terminal cells, removing control characters from all remote data.
@@ -97,6 +98,27 @@ fn source_lines(sources: &[Source], statuses: &[Status], scanning: bool) -> Vec<
       std::iter::once(format!("{}: {state}", source.label)).chain(status.issues.iter().map(|issue| format!("  {issue}"))).collect::<Vec<_>>()
     })
     .collect()
+}
+
+/// Source diagnostics can be longer than a row; wrapping keeps remediation
+/// available in the scrollable source view instead of silently clipping it.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+  let mut lines = Vec::new();
+  let mut current = String::new();
+  let mut columns = 0;
+  for c in text.chars().filter(|c| !c.is_control()) {
+    let next = c.width().unwrap_or(0);
+    if columns + next > width && !current.is_empty() {
+      lines.push(std::mem::take(&mut current));
+      columns = 0;
+    }
+    current.push(c);
+    columns += next;
+  }
+  if !current.is_empty() {
+    lines.push(current);
+  }
+  lines
 }
 
 struct View {
@@ -144,7 +166,7 @@ fn draw(model: &Model, sources: &[Source], statuses: &[Status], scanning: bool, 
     ),
   )?;
   if view.sources {
-    let lines = source_lines(sources, statuses, scanning);
+    let lines: Vec<_> = source_lines(sources, statuses, scanning).iter().flat_map(|text| wrap(text, usize::from(cols - 1))).collect();
     let visible = usize::from(rows - 8);
     view.source_offset = view.source_offset.min(lines.len().saturating_sub(visible));
     for (index, text) in lines.iter().skip(view.source_offset).take(visible).enumerate() {
@@ -193,6 +215,10 @@ fn draw(model: &Model, sources: &[Source], statuses: &[Status], scanning: bool, 
       } else {
         "process"
       };
+      let target_id = match &entry.terminal.target {
+        Some(Target::RunId(id) | Target::ProcessId(id)) => id,
+        None => &process.process_id,
+      };
       let fallback = if process.title.as_deref().is_none_or(|s| s.trim().is_empty()) {
         " · fallback title"
       } else {
@@ -205,7 +231,7 @@ fn draw(model: &Model, sources: &[Source], statuses: &[Status], scanning: bool, 
         &format!(
           "    {} / {runner} · {kind} {} · {}{fallback}",
           entry.context,
-          process.process_id,
+          target_id,
           crate::output::ago(process.last_activity_ms.max(process.started_at_ms))
         ),
       )?;
@@ -231,7 +257,9 @@ fn draw(model: &Model, sources: &[Source], statuses: &[Status], scanning: bool, 
   out.flush()
 }
 
-fn stop_signals() -> io::Result<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+pub(super) type Stopped = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+pub(super) fn stop_signals() -> io::Result<Stopped> {
   #[cfg(unix)]
   {
     use tokio::signal::unix::{SignalKind, signal};
@@ -253,8 +281,8 @@ pub(super) async fn pick(
   model: &mut Model,
   runs_only: bool,
   message: Option<String>,
-) -> Result<Option<(usize, Target)>> {
-  let mut stopped = stop_signals()?;
+  stopped: &mut Stopped,
+) -> Result<Option<(Arc<crate::connection::Resolved>, Target)>> {
   let _terminal = Terminal::enter()?;
   let mut view = View {
     sources: false,
@@ -276,14 +304,16 @@ pub(super) async fn pick(
       drawn = tokio::time::Instant::now();
     }
     tokio::select! {
-      () = &mut stopped => return Ok(None),
+      () = stopped.as_mut() => return Ok(None),
       update = updates.next(), if scanning => {
         match update {
           Some((index, result)) => {
             let status = &mut statuses[index];
             status.loaded = true;
             match result {
-              Ok(mut result) => {
+              Ok(inventory) => {
+                status.selection = Some(inventory.selection);
+                let mut result = inventory.response;
                 if runs_only { result.terminals.retain(|t| matches!(t.target, Some(Target::RunId(_)))); }
                 status.failed = false;
                 status.count = result.terminals.len();
@@ -291,7 +321,7 @@ pub(super) async fn pick(
                 model.replace(index, &sources[index].label, result.terminals);
               }
               Err(error) => {
-                status.failed = true; status.count = 0; status.issues = vec![error];
+                status.failed = true; status.count = 0; status.issues = vec![error]; status.selection = None;
                 model.replace(index, &sources[index].label, vec![]);
               }
             }
@@ -325,7 +355,9 @@ pub(super) async fn pick(
                 KeyCode::Enter if !view.sources => {
                   let (cols, rows) = terminal::size()?;
                   if cols < 40 || rows < 10 { continue; }
-                  if let Some(entry) = model.current() { return Ok(Some((entry.source, entry.terminal.target.clone().unwrap()))); }
+                  if let Some(entry) = model.current() && let Some(selection) = &statuses[entry.source].selection {
+                    return Ok(Some((selection.clone(), entry.terminal.target.clone().unwrap())));
+                  }
                   view.message = Some("Choose an available terminal; the previous selection may have ended.".into());
                 }
                 KeyCode::Backspace => { let mut query = model.query.clone(); query.pop(); model.set_query(query); }

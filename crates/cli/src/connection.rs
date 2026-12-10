@@ -39,6 +39,7 @@ pub fn inherited() -> Result<Option<Execution>> {
 }
 
 /// Resolved transport and credential. Deliberately has no Debug implementation.
+#[derive(Clone)]
 pub struct Resolved {
   pub context: Option<String>,
   pub source: &'static str,
@@ -81,9 +82,18 @@ impl Resolved {
   }
 
   /// Inventory connections must not let a connector's inherited stderr
-  /// overwrite the picker; refresh local discovery without changing identity.
-  pub(crate) async fn connect_discovery(&self) -> Result<Client> {
-    self.connect_with(false, true, true).await
+  /// overwrite the picker. Return the concrete discovered identity alongside
+  /// the client so Enter attaches to the control that supplied the inventory.
+  pub(crate) async fn connect_discovery(&self) -> Result<(Client, Self)> {
+    let mut snapshot = self.clone();
+    #[cfg(unix)]
+    if let Some(directory) = &self.discovery_dir {
+      let record = needy_daemon::discovery::read(directory)?;
+      snapshot.address = Some(record.address);
+      snapshot.expected_instance = Some(record.instance_id);
+    }
+    let client = snapshot.connect_with(false, false, true).await?;
+    Ok((client, snapshot))
   }
 
   async fn connect_with(&self, keep_alive: bool, rediscover: bool, discovery: bool) -> Result<Client> {

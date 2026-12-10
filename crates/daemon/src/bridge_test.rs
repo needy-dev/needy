@@ -41,6 +41,32 @@ commands:
     to: here
 ";
 
+// ROOT CAUSE: a cancelled inventory future skipped take(id) while its bridge
+// remained open, so every later scan retained another unanswered reply.
+#[tokio::test]
+async fn cancelled_unary_inventory_releases_actor_bridge_reply_ownership() {
+  let (tx, mut rx) = mpsc::channel(4);
+  let link = Arc::new(super::BridgeLink {
+    run: "run-a".into(),
+    outbound: std::sync::Mutex::new(Some(tx)),
+    next: std::sync::atomic::AtomicU64::new(1),
+    pending: std::sync::Mutex::new(Default::default()),
+    closed: CancellationToken::new(),
+  });
+  let caller = link.clone();
+  let request = tokio::spawn(async move { caller.ask(bridge_terminal_task::Kind::ListProcesses(Default::default())).await });
+  rx.recv().await.unwrap();
+  request.abort();
+  assert!(request.await.unwrap_err().is_cancelled());
+  let cancelled = link.pending().len();
+  let timed_out =
+    tokio::time::timeout(Duration::from_millis(10), link.ask(bridge_terminal_task::Kind::ListProcesses(Default::default()))).await;
+  assert!(timed_out.is_err());
+  assert!(!link.closed.is_cancelled());
+  assert_eq!(cancelled, 0, "cancelled request retained its reply");
+  assert!(link.pending().is_empty(), "timed-out request retained its reply");
+}
+
 pub(crate) struct ConnectedActorRunner {
   pub(crate) credential: String,
   _ctrl_tx: mpsc::Sender<ControlRequest>,

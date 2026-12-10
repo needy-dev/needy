@@ -56,12 +56,12 @@ async fn open(options: Options, ctx: &Context, runs_only: bool) -> Result<i32> {
   relay::DetachKeys::parse(&options.detach_keys)?;
   let sources = discovery::sources(ctx, runs_only)?;
   let mut model = model::Model::default();
+  let mut stopped = panel::stop_signals()?;
   let mut error = None;
   loop {
-    let Some((source, target)) = panel::pick(&sources, &mut model, runs_only, error.take()).await? else {
+    let Some((selection, target)) = panel::pick(&sources, &mut model, runs_only, error.take(), &mut stopped).await? else {
       return Ok(0);
     };
-    let selection = sources[source].selection.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut attach = ExecAttach {
       replay: !options.no_replay,
       read_only: options.read_only,
@@ -76,7 +76,11 @@ async fn open(options: Options, ctx: &Context, runs_only: bool) -> Result<i32> {
       clipboard: options.clipboard.into(),
       paste_files: !options.no_paste_files,
     };
-    match super::proc::attach::relay(selection, attach, relay_options, ctx).await {
+    let result = tokio::select! {
+      () = stopped.as_mut() => { relay::restore(); return Ok(0); }
+      result = super::proc::attach::relay(&selection, attach, relay_options, ctx) => result,
+    };
+    match result {
       Ok(code) => return Ok(code),
       Err(cause) => error = Some(cause.to_string()),
     }

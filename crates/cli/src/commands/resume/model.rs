@@ -48,6 +48,10 @@ impl Model {
         let Some(process) = terminal.process.as_ref() else {
           return false;
         };
+        let target = match &terminal.target {
+          Some(Target::RunId(id) | Target::ProcessId(id)) => id.as_str(),
+          None => "",
+        };
         let text = format!(
           "{} {} {} {} {} {} {} {}",
           entry.context,
@@ -58,8 +62,11 @@ impl Model {
           process.process_id,
           process.title.as_deref().unwrap_or_default(),
           process.argv.join(" ")
-        )
-        .to_lowercase();
+        ) + " "
+          + &process.run_id
+          + " "
+          + target;
+        let text = text.to_lowercase();
         terms.iter().all(|term| text.contains(term))
       })
       .collect();
@@ -98,6 +105,9 @@ impl Model {
 }
 
 pub(super) fn title(terminal: &TerminalInfo) -> String {
+  // TODO: Distinguish fallback categories and hide actor wrapper argv when an
+  // owner-approved title UX slice defines their presentation; attachment IDs
+  // and explicit fallback labeling already keep discovery unambiguous.
   let Some(process) = terminal.process.as_ref() else {
     return String::new();
   };
@@ -164,5 +174,17 @@ mod tests {
     model.replace(0, "control-a", vec![]);
     assert_eq!(model.filtered().len(), 1);
     assert!(model.current().is_none(), "the other context must not take over Enter");
+  }
+
+  #[test]
+  fn a_named_run_can_be_found_by_its_attachment_id() {
+    let mut model = Model::default();
+    let mut run = terminal("actor-process", "review", 1);
+    run.target = Some(Target::RunId("run-123".into()));
+    run.name = "my-review".into();
+    run.process.as_mut().unwrap().run_id = "run-123".into();
+    model.replace(0, "control-a", vec![run]);
+    model.set_query("run-123".into());
+    assert!(model.current().is_some(), "search must use the attach ID, even with an explicit name");
   }
 }

@@ -1,7 +1,7 @@
 //! Attach discovery is separate from ordinary process/run listings: callers
 //! must see incomplete sources, and inventory probes must not open attachments.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +26,32 @@ struct Source {
 impl Daemon {
   pub(super) async fn discover_terminals(&self) -> Result<TerminalList, ControlError> {
     let mut list = TerminalList::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let collected = {
+      let work = self.collect_terminals(&mut list, deadline);
+      tokio::select! {
+        () = self.cancel.cancelled() => return Err(ControlError::Unavailable("control is shutting down".into())),
+        result = tokio::time::timeout_at(deadline, work) => result,
+      }
+    };
+    match collected {
+      Ok(result) => result?,
+      Err(_) => list.issues.push(TerminalIssue {
+        source: "control inventory".into(),
+        message: "inventory deadline exceeded; some sources remain unchecked".into(),
+      }),
+    }
+    list.terminals.sort_by(|a, b| {
+      b.process
+        .last_activity_ms
+        .max(b.process.started_ms)
+        .cmp(&a.process.last_activity_ms.max(a.process.started_ms))
+        .then_with(|| a.process.process.cmp(&b.process.process))
+    });
+    Ok(list)
+  }
+
+  async fn collect_terminals(&self, list: &mut TerminalList, deadline: tokio::time::Instant) -> Result<(), ControlError> {
     let runs = self.runs.live();
     let mut instances = vec![(self.local.clone(), String::new())];
     instances.extend(self.pool.instances().await.into_iter().map(|instance| (instance, String::new())));
@@ -48,7 +74,12 @@ impl Daemon {
       }
     }
     for runner in Runners::runners(self).await? {
-      if runner.capabilities.executor.is_empty() {
+      if runner.status == needy_api_server::control::RunnerStatus::Removed
+        || runner.expires_ms.is_some_and(|expires| expires <= needy_common::time::now_ms())
+      {
+        continue;
+      }
+      if runner.capabilities.executor.is_empty() && !runner.capabilities.actor.is_empty() {
         continue;
       }
       if self.links.get(&runner.name).is_none() {
@@ -102,7 +133,12 @@ impl Daemon {
     }
     // TODO(image-edit-resume): edit sessions require their initiating client's
     // commit/finalization ownership; reopen only with an approved edit lifecycle.
-    let mut pending: BTreeSet<_> = sources.iter().map(|source| source.label.clone()).collect();
+    for source in &sources {
+      list.issues.push(TerminalIssue {
+        source: source.label.clone(),
+        message: "inventory deadline exceeded".into(),
+      });
+    }
     let mut requests = stream::iter(sources)
       .map(|source| async move {
         let result = tokio::time::timeout(
@@ -116,7 +152,6 @@ impl Daemon {
         (source, result)
       })
       .buffer_unordered(8);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     let mut seen = HashSet::new();
     loop {
       let next = tokio::select! {
@@ -126,15 +161,8 @@ impl Daemon {
       let (source, result) = match next {
         Ok(Some(result)) => result,
         Ok(None) => break,
-        Err(_) => {
-          list.issues.extend(pending.into_iter().map(|source| TerminalIssue {
-            source,
-            message: "inventory deadline exceeded".into(),
-          }));
-          break;
-        }
+        Err(_) => break,
       };
-      pending.remove(&source.label);
       let processes = match result {
         Ok(Ok(listed)) => listed.processes,
         error => {
@@ -143,10 +171,11 @@ impl Daemon {
             Err(_) => "inventory timed out".into(),
             Ok(Ok(_)) => unreachable!(),
           };
-          list.issues.push(TerminalIssue {
-            source: source.label,
-            message,
-          });
+          if let Some(issue) =
+            list.issues.iter_mut().find(|issue| issue.source == source.label && issue.message == "inventory deadline exceeded")
+          {
+            issue.message = message;
+          }
           continue;
         }
       };
@@ -154,6 +183,9 @@ impl Daemon {
       // actor-local user programs, when present, retain process-ID attachment.
       let driving = source.actor.as_ref().and_then(|_| processes.iter().find(|p| p.tty)).map(|p| p.process_id.clone());
       for p in processes {
+        if tokio::time::Instant::now() >= deadline {
+          return Ok(());
+        }
         if !p.running || !p.tty || p.attachable == Some(false) {
           continue;
         }
@@ -191,15 +223,9 @@ impl Daemon {
           profile: run.as_ref().map(|r| r.profile_name.clone()).unwrap_or_default(),
         });
       }
+      list.issues.retain(|issue| !(issue.source == source.label && issue.message == "inventory deadline exceeded"));
     }
-    list.terminals.sort_by(|a, b| {
-      b.process
-        .last_activity_ms
-        .max(b.process.started_ms)
-        .cmp(&a.process.last_activity_ms.max(a.process.started_ms))
-        .then_with(|| a.process.process.cmp(&b.process.process))
-    });
-    Ok(list)
+    Ok(())
   }
 }
 

@@ -51,7 +51,12 @@ pub(super) fn sources(ctx: &Context, selected_only: bool) -> Result<Vec<Source>>
   Ok(sources)
 }
 
-pub(super) type Updates = std::pin::Pin<Box<dyn Stream<Item = (usize, Result<ListTerminalsResponse, String>)> + Send>>;
+pub(super) struct Inventory {
+  pub response: ListTerminalsResponse,
+  pub selection: Arc<Resolved>,
+}
+
+pub(super) type Updates = std::pin::Pin<Box<dyn Stream<Item = (usize, Result<Inventory, String>)> + Send>>;
 
 /// Futures belong to the open picker: dropping the stream cancels its pending
 /// RPCs. Results are yielded per context instead of waiting for every machine.
@@ -64,14 +69,22 @@ pub(super) fn scan(sources: &[Source]) -> Updates {
           Err(error) => Err(error),
           Ok(selection) => {
             match tokio::time::timeout(Duration::from_secs(5), async {
-              let client = selection.connect_discovery().await.map_err(|e| e.to_string())?;
-              client.processes().list_terminals(ListTerminalsRequest {}).await.map(|r| r.into_inner()).map_err(|e| {
-                if e.code() == tonic::Code::Unimplemented {
-                  "upgrade control to enable terminal discovery".to_string()
-                } else {
-                  e.message().to_string()
-                }
-              })
+              let (client, snapshot) = selection.connect_discovery().await.map_err(|e| format!("{e:#}"))?;
+              client
+                .processes()
+                .list_terminals(ListTerminalsRequest {})
+                .await
+                .map(|r| Inventory {
+                  response: r.into_inner(),
+                  selection: Arc::new(snapshot),
+                })
+                .map_err(|e| {
+                  if e.code() == tonic::Code::Unimplemented {
+                    "upgrade control to enable terminal discovery".to_string()
+                  } else {
+                    e.message().to_string()
+                  }
+                })
             })
             .await
             {
