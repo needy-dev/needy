@@ -634,6 +634,12 @@ pub struct ProcessInfo {
   pub run: String,
   /// Who started the process; `None` for a process the daemon did not start.
   pub origin: Option<Origin>,
+  /// Current window title, when the program provided one.
+  pub title: Option<String>,
+  /// Last input/output observed by the process owner; zero when unknown.
+  pub last_activity_ms: i64,
+  /// Older native owners omit this; endpoints without held processes set false.
+  pub attachable: Option<bool>,
 }
 
 #[async_trait::async_trait]

@@ -1041,7 +1041,7 @@ pub struct ExecAttach {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecRequest {
-    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub payload: ::core::option::Option<exec_request::Payload>,
 }
 /// Nested message and enum types in `ExecRequest`.
@@ -1274,6 +1274,16 @@ pub struct ProcessInfo {
     /// start the process leave it unspecified.
     #[prost(enumeration="Origin", tag="10")]
     pub origin: i32,
+    /// Current window title emitted by the process; absent when unset or empty.
+    #[prost(string, optional, tag="11")]
+    pub title: ::core::option::Option<::prost::alloc::string::String>,
+    /// Last process input/output in Unix milliseconds; zero when unknown.
+    #[prost(int64, tag="12")]
+    pub last_activity_ms: i64,
+    /// False for endpoints without held-process attachment support. Absent on
+    /// older native owners, whose existing attachment contract still applies.
+    #[prost(bool, optional, tag="13")]
+    pub attachable: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProcessesResponse {

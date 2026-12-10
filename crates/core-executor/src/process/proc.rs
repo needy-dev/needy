@@ -2,7 +2,7 @@
 //! the terminal-state model of a process on a terminal, and the exit.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ pub struct Proc {
   pub pid: i64,
   pub tty: bool,
   pub started_at_ms: i64,
+  last_activity_ms: AtomicI64,
   pub run_id: String,
   /// The terminal type the executor set instead of the client's.
   pub term_fallback: Option<TermFallback>,
@@ -306,6 +307,7 @@ impl Proc {
       pid,
       tty,
       started_at_ms: now_ms(),
+      last_activity_ms: AtomicI64::new(now_ms()),
       run_id: spec.run_id.clone(),
       term_fallback,
       input,
@@ -341,6 +343,7 @@ impl Proc {
   /// or delivers a signal to its process group immediately. Use
   /// [`Proc::send_input`] when streaming stdin so backpressure applies.
   pub fn send(&self, input: Input) {
+    self.touch_input(&input);
     if let Input::Signal(name) = &input {
       // The first signal is the one that ends the process where signals
       // terminate; see `ended`.
@@ -364,6 +367,7 @@ impl Proc {
   /// in the bounded input queue so callers feel backpressure; signals are
   /// delivered to the process group immediately.
   pub async fn send_input(&self, input: Input) {
+    self.touch_input(&input);
     if let Input::Signal(name) = &input {
       self.signalled.get_or_init(|| name.clone());
       platform::signal_group(self.pid, name);
@@ -377,6 +381,22 @@ impl Proc {
 
   pub fn exit(&self) -> Option<Exit> {
     self.exited.borrow().clone()
+  }
+
+  /// Current program-supplied window title, available without a subscription.
+  pub fn title(&self) -> Option<String> {
+    lock(&self.fanout).screen.as_ref().and_then(Screen::title)
+  }
+
+  /// Last stdin or process output observed by this owner, in Unix milliseconds.
+  pub fn last_activity_ms(&self) -> i64 {
+    self.last_activity_ms.load(Ordering::Relaxed)
+  }
+
+  fn touch_input(&self, input: &Input) {
+    if matches!(input, Input::Stdin(bytes) if !bytes.is_empty()) {
+      self.last_activity_ms.fetch_max(now_ms(), Ordering::Relaxed);
+    }
   }
 
   pub async fn wait(&self) -> Exit {
@@ -441,6 +461,9 @@ impl Proc {
   /// Records `event` and fans it out: to each viewer without waiting, and to
   /// the owner, whom the process waits for. No lock is held while it waits.
   pub(super) async fn emit(&self, event: Output) {
+    if matches!(&event, Output::Stdout(bytes) | Output::Stderr(bytes) if !bytes.is_empty()) {
+      self.last_activity_ms.fetch_max(now_ms(), Ordering::Relaxed);
+    }
     let _order = self.owner_order.lock().await;
     let (owner, answers) = {
       let mut fanout = lock(&self.fanout);

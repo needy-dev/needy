@@ -297,6 +297,9 @@ impl Processes for Fake {
       started_ms: 7,
       run: run.into(),
       origin: Some(Origin::Cli),
+      title: None,
+      last_activity_ms: 0,
+      attachable: Some(true),
     }])
   }
 

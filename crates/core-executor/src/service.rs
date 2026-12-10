@@ -370,6 +370,9 @@ fn info(proc: &Proc, executor: &str) -> ProcessInfo {
     // process; the control daemon, which relays every start, fills it in.
     // Keeping it here waits for an executor that serves more than one daemon.
     origin: needy_api_proto::v1::Origin::Unspecified.into(),
+    title: proc.title(),
+    last_activity_ms: proc.last_activity_ms(),
+    attachable: Some(true),
   }
 }
 

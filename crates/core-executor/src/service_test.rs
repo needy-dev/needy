@@ -482,6 +482,52 @@ async fn start_detached_tty(executor: &Executor, script: &str) -> String {
   }
 }
 
+// A title belongs to the process owner's PTY model, even without viewers.
+#[tokio::test]
+async fn detached_terminal_metadata_tracks_title_changes_and_clear() {
+  let executor = executor().await;
+  let process = start_detached_tty(
+    &executor,
+    r"printf '\033]2;first title\007'; read first; printf '\033]2;第二个标题\007'; read second; printf '\033]2;\007'; read last",
+  )
+  .await;
+  async fn title(executor: &Executor, process: &str, expected: Option<&str>) -> bool {
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+      let list = needy_api_client::Executor::list_processes(&executor.client, Default::default()).await.unwrap();
+      let info = list.processes.iter().find(|p| p.process_id == process).unwrap();
+      if info.title.as_deref() == expected && info.last_activity_ms >= info.started_at_ms {
+        return true;
+      }
+      if tokio::time::Instant::now() >= until {
+        return false;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+  }
+  let initial = title(&executor, &process, Some("first title")).await;
+  if !initial {
+    kill(&executor, &process).await;
+    panic!("detached terminal did not report its window title and activity");
+  }
+  let stream = ExecStream::attach(
+    &executor.client,
+    ExecAttach {
+      process_id: process.clone(),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  stream.input().stdin(b"next\n".to_vec()).await.unwrap();
+  let changed = title(&executor, &process, Some("第二个标题")).await;
+  stream.input().stdin(b"clear\n".to_vec()).await.unwrap();
+  let cleared = title(&executor, &process, None).await;
+  kill(&executor, &process).await;
+  assert!(changed, "title update was lost");
+  assert!(cleared, "empty title must clear the old title");
+}
+
 // ROOT CAUSE:
 //
 // If a program on a terminal asked for the cursor position (DSR 6) while no

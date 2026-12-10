@@ -911,6 +911,9 @@ impl From<v1::ProcessInfo> for ProcessInfo {
       run: info.run_id,
       // An executor does not keep the origin; unspecified means unknown.
       origin: origin(info.origin).ok(),
+      title: info.title,
+      last_activity_ms: info.last_activity_ms,
+      attachable: info.attachable,
     }
   }
 }
@@ -932,6 +935,9 @@ impl From<ProcessInfo> for v1::ProcessInfo {
       started_at_ms: info.started_ms,
       run_id: info.run,
       origin: info.origin.map_or(v1::Origin::Unspecified, proto_origin).into(),
+      title: info.title,
+      last_activity_ms: info.last_activity_ms,
+      attachable: info.attachable,
     }
   }
 }

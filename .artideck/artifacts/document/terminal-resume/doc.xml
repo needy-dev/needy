@@ -1,0 +1,270 @@
+<doc>
+  <h1 id="LF2S3yvY">Needy：选择并连接远程终端</h1>
+  <p id="zfpbXenh">状态：已批准，正在实现。交互草图和已批准范围保留在下方。</p>
+  <h2 id="frYc6NVe">要解决的事</h2>
+  <p id="B5azRXup">你希望在本机打开一个类似 Codex <code>/resume</code> 的 TUI，自动找到各远程机上可 attach 的 Needy 终端，看到每个终端的 title，搜索、选择并直接进入。你已确认：只列可 attach 的 Needy 终端。</p>
+  <p id="01zJQ50V">我的建议是把它做成通用的终端选择器：默认读取已配置的 control context，汇总它们管理的 run 主终端和 executor 进程终端。一个 control 已经管理的远程 runner 由 control 负责查询，CLI 无须逐机 SSH，也不需要为每个 runner 再配置 context。</p>
+  <h2 id="tFzLiKcG">已确定和本次默认选择</h2>
+  <table id="BaI8_H1r">
+    <tr>
+      <th>
+        <p>项目</p>
+      </th>
+      <th>
+        <p>决定</p>
+      </th>
+      <th>
+        <p>来源</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>核心动作</p>
+      </td>
+      <td>
+        <p>自动发现、显示 title、键盘选择、attach</p>
+      </td>
+      <td>
+        <p>你的要求</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>会话范围</p>
+      </td>
+      <td>
+        <p>仍可直接 attach 的 Needy 终端；不列已退出的对话历史</p>
+      </td>
+      <td>
+        <p>你已确认</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>入口</p>
+      </td>
+      <td>
+        <p><code>needy resume</code>；默认汇总所有已配置 context 和已启动的本地 control</p>
+      </td>
+      <td>
+        <p>我的建议</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>标题</p>
+      </td>
+      <td>
+        <p>终端上报的 window title；无标题时回退到人工 run 名、启动命令、短 ID</p>
+      </td>
+      <td>
+        <p>我的建议</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>列表内容</p>
+      </td>
+      <td>
+        <p>run 主终端，以及 executor 上独立启动或属于 run 的用户进程终端</p>
+      </td>
+      <td>
+        <p>我的建议</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>刷新</p>
+      </td>
+      <td>
+        <p>打开即拉取，保持自动刷新；离线来源单独提示，其他来源继续可用</p>
+      </td>
+      <td>
+        <p>我的建议</p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="0R8vrmDp">面板</h2>
+  <p id="6u4c2sDS"><ref html="terminal-resume-panel" to="KameewtwqxALQ296LZaJv">打开面板草图</ref></p>
+  <p id="G6wPfPYJ">草图使用示例终端和示例来源，允许搜索、上下选择和模拟进入；它不会连接真实远程机。布局沿用终端网格和等宽文字，突出 title，以较弱文字显示 context、runner、run／process 类型、活动时间和 ID。界面文字延续 CLI 的英文惯例。</p>
+  <p id="6lJ6EdNl">视觉方向：经常在多台机器间切换的终端用户；精确、紧凑、安静；使用终端自身的颜色和字符网格；注意力集中在当前选择和来源异常；不用额外品牌装饰。真实实现随用户终端配色，草图提供深浅两种背景。</p>
+  <ul id="m-bncESf">
+    <li id="J12Hpish">直接输入搜索 title、run 名、context、runner、命令和 ID。上下键移动，Enter 进入，Esc 清空搜索后再退出，Ctrl-C 直接退出；Ctrl-R 刷新。</li>
+    <li id="nfJWbLOb">按最近活动倒序排列，活动时间未知时按创建时间。刷新保留查询与所选对象的稳定标识，不能按行号误连另一终端。</li>
+    <li id="kAEDNtxF">初次加载立即显示面板及扫描进度；来源完成一个就更新一个，不等所有机器完成。</li>
+    <li id="xPoZ73Zx">区分“还在扫描”“没有可 attach 的终端”“搜索无结果”“部分来源不可达”“全部来源失败”。来源错误要有可读原因和重试提示。</li>
+    <li id="_U0CVzb0">窄终端改为两行显示，保留 title 和来源；宽度不足以安全操作时明确提示扩大窗口，仍允许退出。</li>
+  </ul>
+  <h2 id="a3_6f0z-">命令行为</h2>
+  <table id="V5hsSAyB">
+    <tr>
+      <th>
+        <p>调用</p>
+      </th>
+      <th>
+        <p>行为</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><code>needy resume</code></p>
+      </td>
+      <td>
+        <p>汇总全部已保存 context，加上已运行的 local；每个来源单独认证。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>needy resume --context NAME</code></p>
+      </td>
+      <td>
+        <p>只查询指定 context 及其 runner。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>needy resume --address URI --credential-file FILE</code></p>
+      </td>
+      <td>
+        <p>只查询指定地址，沿用现有连接和凭证解析。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>needy run attach</code></p>
+      </td>
+      <td>
+        <p>交互式且无显式或继承的 run 引用时，打开当前所选 control 的 run 主终端选择器。显式目标和继承引用保留现有选择规则。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>needy run attach RUN</code></p>
+      </td>
+      <td>
+        <p>保持现有直接 attach 行为。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>非 TTY 调用</p>
+      </td>
+      <td>
+        <p><code>resume</code>返回明确的需要交互终端错误；<code>run attach</code>保留原有非交互选择规则。</p>
+      </td>
+    </tr>
+  </table>
+  <p id="tJ-7bfOg"><code>resume</code>提供现有 attach 的只读、重放、detach、clipboard 和 paste-file 选项。进入前恢复选择器的终端状态，再复用现有 attach relay。detach 后该命令退出；返回面板不是首版行为。attach 失败时恢复面板、显示原因并刷新，不能创建替代进程。可 attach 是扫描时的快照：若目标在扫描后退出，沿用普通 attach 的最终输出重放和退出状态语义，不新增严格的存活前置条件。</p>
+  <h2 id="GcFqmfEC">数据怎样到达面板</h2>
+  <mermaid id="TyXgODb2">flowchart TD
+    cli[&quot;CLI：已保存的 contexts&quot;] --&gt; control[&quot;每个 control：列出可 attach 终端&quot;]
+    control --&gt; actor[&quot;Run 主终端：actor 的 ProcessService&quot;]
+    control --&gt; executor[&quot;Executor／runner：ProcessService&quot;]
+    actor --&gt; metadata[&quot;终端所有者：title、存活状态、活动时间&quot;]
+    executor --&gt; metadata
+    control --&gt; panel[&quot;TUI：合并、搜索、显示来源问题&quot;]
+    panel --&gt; chosen[&quot;确定 context 与 run／process ID&quot;]
+    chosen --&gt; relay[&quot;现有 attach relay：连接、重放、断线恢复&quot;]
+  </mermaid>
+  <p id="Nw0nRzS9">建议在现有 ProcessService 增加独立的 <code>ListTerminals</code> 查询，由 control 汇总；避免让普通 <code>run ls</code> 因读取每个 actor 的终端而新增网络等待。不新增 session 数据库，不引入 Codex、Claude 等程序专属概念。</p>
+  <details id="UZky1fR3" summary="端到端契约和实现边界" open="false">
+    <h3>终端所有者</h3>
+    <p>现有 <code>screen::Extras</code> 已从终端序列捕获 window title。通过 <code>Proc</code> 元数据读取它，在 <code>ProcessInfo</code> 中增加可选 title 与最近终端 I/O 时间；原有 redraw 行为保持不变。标题读取不依赖当前有客户端 attach，也不通过建立 attach 探测。</p>
+    <p>title 指程序实际发出的终端 window title，不能保证等于程序内部的对话标题。程序未上报时显示回退值，并在详情标明标题来源。空标题视为未提供；中文、分块终端序列、标题更新、清空、无效 UTF-8、控制字符和超长内容要有明确处理。显示文本移除控制字符并按终端列宽截断，不能把远程标题当转义序列执行。</p>
+    <p>原生 process owner 提供真实元数据；现有 runner task 和 actor bridge 透传扩展后的 ProcessInfo。RBEP endpoint 当前没有协商 <code>exec.hold</code>，其进程不能承诺重连，因此不能仅凭 <code>running &amp;&amp; tty</code> 纳入列表。在该适配器保留明确 deferral marker：等待 owner 批准的 hold／attach 支持后再纳入，不为本面板实现它。</p>
+    <h3>Control 汇总</h3>
+    <p><code>ListTerminals</code> 仅向现有 operator 级调用者开放。结果包含终端条目及按来源记录的问题。条目携带明确的 run 或 process attach 目标、可选 title、用于回退的 run 名和 argv、所属 run、profile、runner／executor、开始和活动时间。原始终端 title 保留为独立字段，不能覆盖人工 name。具体 Protobuf 编号和 Rust 类型命名交给实现者。</p>
+    <p>run 主终端要求 run 仍 running、actor ready，并从已连接的 terminal service 证实其主进程仍在运行且具有 PTY。executor 终端要求进程仍运行、有 PTY、后端支持 attach，排除文件传输及 mount 等内部用途。主终端通过 run ID attach；executor 终端通过 process ID attach。用实际进程归属去重，不能按标题或 run 名去重，也不能把进程登记到错误 executor。</p>
+    <p>复用现有连接和实例遍历机制，以有限并发查询 actor、pool 和已连接 runner。不能直接复用当前会吞掉部分 executor 错误的全局 process 列表作为完整性证据；新查询要将未能访问的具体来源写入响应。离线 runner 列为来源问题，不能表现为成功扫描到零条。每个来源设短超时且整次查询有截止时间；扫描取消由 daemon 的 TaskTracker 管理。</p>
+    <p>此 RPC 为有界快照。客户端接到一个 context 的结果便可显示；不是所有主机都完成后才显示。建议首版 context 并发为 4，control 内来源并发为 8，整次 context 查询 5 秒截止，每 5 秒刷新一次；这些是可由实现验证后调整的局部默认值，不共享一个全局超时。</p>
+    <h3>CLI 的连接选择</h3>
+    <p>多 context 汇总是 <code>resume</code> 明确规定的发现范围，不更改其他命令的一目标选择规则。显式 context／address 始终缩小范围。显式目标完全沿用现有 connection::resolve，包括 <code>--context</code> 会压过继承配置选择：未给 <code>--config</code> 时使用本次调用的正常配置位置。仅无显式目标的多 context 发现，在未给 <code>--config</code> 时使用继承的配置文件位置，再退到正常配置位置。继承的 run 引用不会限制 <code>resume</code> 的发现范围。查询不切换 saved current context，不启动 local daemon，不写配置、不回退到另一身份。这是兼容现有命令的默认选择。</p>
+    <p>列表项绑定它查询时的具体 Resolved 连接及目标 ID。Enter 使用这个连接，避免全局 default context 改变后 attach 到别处。两个保存的 context 即使指向同一 control，也保留各自的认证来源；在尚无可靠 control 身份键时允许分别显示，不按 URL 猜测合并。</p>
+    <p>已保存的 proxy_command 沿用现有传输，必须能无人值守建立连接。允许复用或按既有生命周期启动共享 mux；共享 mux 是正常连接基础设施，不作为扫描临时进程强制清除。扫描取消和超时要关闭该次请求、释放客户端句柄，结束本次请求独占的 connector。发现模式必须将诊断送到来源状态，不能退回继承 stderr 来覆盖 TUI；无法提供该模式的来源明确失败。依赖交互认证的连接不能由面板自动完成；超时后提示先用现有 context check 准备连接。任意自定义 connector 的交互提示行为需要专门验证。</p>
+    <h3>兼容性</h3>
+    <p>新客户端查询旧 control 得到 unimplemented 时，将该 context 标明“需要升级 control”，其他 context 继续工作。不静默退回缺少标题与完整性信息的旧列表。新 control 面对旧 guest／executor 缺少新增字段时，仍可列出已证实可 attach 的目标并显示标题回退；活动时间未知时使用开始时间。旧客户端原有 attach 不受新增查询影响。</p>
+  </details>
+  <h2 id="I1NXnGWr">范围限制</h2>
+  <p id="suzwm6SP">“所有远程机”限定为已有配置能访问的 control，以及其管理的 runner／executor；不扫描 SSH config、不做局域网发现。程序之外的 tmux、screen 和程序自身历史不在本次范围内。image edit session 有额外的结束与提交所有权，本次不将其当作普通 run 恢复；实现时在汇总处留下说明与重新开放的条件。首版不增加会话改名、终止、创建或内容预览操作。</p>
+  <h2 id="mV_zqivA">验收证据</h2>
+  <p id="s7qo42kq">以下是实现后的验证要求，目前均未执行，草图只验证交互方向。</p>
+  <ul id="T7Qu-0_b">
+    <li id="LA3ABhTr">真实 PTY 程序输出、分块更新和清空 title；断开所有 viewer 后，元数据查询仍返回最新 title；查询不启动被 start gate 阻塞的程序。</li>
+    <li id="jcuwf2Bs">本地 actor、远程 actor bridge、runner 和 pooled executor 的数据经过实际 wire 转换到列表；断连来源返回明确问题；内部进程、无 PTY、已退出和不支持 attach 的后端被排除。</li>
+    <li id="Wqn6KPQx">两个 control 的同名终端都出现；搜索、最近活动排序、刷新选择保持正确；查询中的一台离线、所有失败、缺少 title、旧 control 均有可见反馈。</li>
+    <li id="8TIdZGD1">PTY 驱动的真实 CLI 测试：打开列表、输入搜索、上下选择、Enter 进入指定远程目标，验证输出和后续输入；detach 后原进程继续运行，退出后 raw mode 与 alternate screen 已恢复。</li>
+    <li id="Y3ctGMFJ">真实多机支持声明须通过现有 <code>cargo xtask e2e</code> 增加对应 cell／invariant，不手写替代 e2e 脚本；自动测试、模拟 bridge 与实机证据分别报告。</li>
+    <li id="7TWVUZbz">按变更运行 Rust 测试、typecheck、格式化、Buf lint／生成检查和 <code>git diff --check</code>；proto 改动使用仓库 use-buf 与 use-buf-plugins 技能。</li>
+  </ul>
+  <details id="pQQ9osj0" summary="当前源码证据与实现责任" open="false">
+    <p>证据等级：本地源码阅读；未访问用户远程机，也未验证当前程序会发送什么标题。</p>
+    <table>
+      <tr>
+        <th>
+          <p>现有能力／缺口</p>
+        </th>
+        <th>
+          <p>位置</p>
+        </th>
+      </tr>
+      <tr>
+        <td>
+          <p>title 已捕获并用于 redraw；尚未作为列表元数据导出</p>
+        </td>
+        <td>
+          <p><code>crates/core-executor/src/process/screen.rs</code>、<code>service.rs::info</code>、<code>proto/needy/v1/process.proto::ProcessInfo</code></p>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <p>已保存连接及身份边界</p>
+        </td>
+        <td>
+          <p><code>crates/cli/src/connection.rs::resolve</code></p>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <p>run 选择与 attach 重连</p>
+        </td>
+        <td>
+          <p><code>crates/cli/src/runs.rs</code>、<code>commands/run/mod.rs</code>、<code>commands/proc/attach.rs</code></p>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <p>process 列表已有 runner／pool 遍历，但部分来源错误仅记日志</p>
+        </td>
+        <td>
+          <p><code>crates/daemon/src/relay/mod.rs::Processes::list</code></p>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <p>远程 actor bridge 已支持 ListProcesses 透传</p>
+        </td>
+        <td>
+          <p><code>crates/daemon/src/bridge.rs::BridgeExecutor</code>、<code>actor_runner.rs</code></p>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <p>RBEP 目前没有请求 exec.hold</p>
+        </td>
+        <td>
+          <p><code>crates/api-client/src/endpoint/executor.rs::WANTED</code></p>
+        </td>
+      </tr>
+    </table>
+    <p>责任向下分配：CLI 拥有 TUI、跨 context 合并和连接选择；daemon 拥有可 attach 策略、来源枚举和部分失败语义；core-executor 拥有 PTY 的真实 title 和活动信息；api-server 拥有领域契约与授权及 wire 转换；api-proto 只通过 proto 生成。配置层不增加程序专属字段。实现者选择终端绘图库，但复用仓库现有 crossterm 及 attach relay，不在 CLI 手写终端解析器。</p>
+    <p>设计资料：<code>document/terminal-resume</code> 为完整设计；<code>html/terminal-resume-panel</code> 为交互草图。批准后的仓库记录放在 <code>docs/ai/references/cli/</code> 并更新该目录 INDEX，遵守仓库文档位置要求。当前仅有被 git 忽略的本地 artifact，未改动产品源码。</p>
+  </details>
+  <details id="x6RI0e_s" summary="本轮设计检查记录（2026-12-10）" open="false">
+    <p>独立 builder 审阅已完成，补充了扫描后退出的最终重放语义、显式 context 的配置优先级，以及共享 mux 与扫描请求的清理边界。复审结论：没有阻碍制定实现方案的重要未决问题。</p>
+    <p>浏览器实际检查草图：搜索 bash 后只剩目标 process；选择第二条并 Enter 显示对应 control 与 run ID；Esc 返回；上下键选择和 Ctrl-R 刷新保留选中 ID。空列表和全部来源失败显示不同文案；浅色模式可切换。1280 列宽与 540 列宽下，页面均无横向溢出，三条列表行内部均无横向裁切；浏览器未记录脚本异常。这里的宽度单位为浏览器 CSS 像素，不是实际终端字符列数。</p>
+    <p>自动操作曾把场景选择框的选项匹配到终端列表，改为读取当前控件树并点击对应选项后完成检查；这不作为产品失败。Artifact 文档和 HTML 检查均 clean。未执行产品 Rust 测试、实机连接或 TUI e2e，因为尚未实现产品代码。</p>
+    <p><code>git status --porcelain=v1 --untracked-files=all</code>、<code>git diff --check</code>、<code>git diff --cached --stat</code> 均无输出；工作树与 index 保持干净。设计文件保存在被忽略的本地 artifact 目录中。</p>
+  </details>
+  <h2 id="ZnQsJ9Ly">确认后实现</h2>
+  <p id="eHTr4m_a">本次确认覆盖上述发现范围、终端标题来源、两个命令入口及错误反馈：<ask id="approve"><option value="approve">按这个范围实现</option><option value="revise">先修改方案</option></ask></p>
+</doc>
