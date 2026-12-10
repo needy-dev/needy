@@ -5,7 +5,7 @@
 //! macOS/BSD, and Windows filesystem backends, path policies, and debounced
 //! host watcher.
 
-mod wire;
+pub mod wire;
 
 #[cfg(test)]
 mod mod_test;

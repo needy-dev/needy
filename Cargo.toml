@@ -40,14 +40,13 @@ docker_credential = "1.4"
 dotenvy = "0.15.7"
 etcetera = "0.11"
 bollard = { version = "0.21", features = ["buildkit", "time"] }
-boxide-exec = "0.1.6"
-boxide-fs = "0.1.6"
-boxide-proto = "0.1.6"
-boxide-rbep = "0.1.6"
+boxide-exec = "0.1.7"
+boxide-fs = "0.1.7"
+boxide-proto = "0.1.7"
+boxide-rbep = "0.1.7"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
-fuser = { version = "0.19", default-features = false }
 flate2 = "1"
 gethostname = "1"
 glob-match = "0.2"
