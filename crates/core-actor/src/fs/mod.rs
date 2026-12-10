@@ -3,6 +3,11 @@
 //! Platform-neutral components ([`client`], [`exec_epoch`], [`meta_cache`],
 //! [`neg_cache`], [`prefetch`], [`write_behind`]) build and test on every OS.
 //! The Linux FUSE3 adapter lives in `fuse` (`#[cfg(target_os = "linux")]`).
+//!
+//! TODO(boxide-fs): Phase 3B (swapping the Linux FUSE3 client to
+//! `boxide_fs::client`) is intentionally deferred until `boxide-fs` exposes
+//! configurable `HybridTmpOverlay` local prefixes (for `needy-paste` /
+//! `needy-*`) and `FsForceUnmount` reconnect cancellation.
 
 pub mod client;
 pub mod exec_epoch;
