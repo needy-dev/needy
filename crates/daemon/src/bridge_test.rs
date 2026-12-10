@@ -97,6 +97,90 @@ pub(crate) async fn connect_actor_runner(daemon: &crate::Daemon, addr: &str, nam
 }
 
 #[tokio::test]
+async fn terminal_discovery_reads_remote_actor_metadata_without_attaching() {
+  use needy_api_client::proto::v1::{BridgeTaskResult, ListProcessesResponse, ProcessInfo, bridge_task_result};
+  let started = testing::daemon().await;
+  let bound = started.daemon.server(None).bind(&[Listen::Tcp("127.0.0.1:0".into())]).await.unwrap();
+  let Listen::Tcp(addr) = &bound.addresses()[0] else {
+    unreachable!()
+  };
+  let addr = addr.clone();
+  let stop = CancellationToken::new();
+  let server = tokio::spawn(bound.serve(stop.clone()));
+  let _runner = connect_actor_runner(&started.daemon, &addr, "actor-node").await;
+  let created = started
+    .daemon
+    .create(needy_api_server::control::NewRun {
+      tty: Some(WindowSize { rows: 24, cols: 80 }),
+      ..new_run(REMOTE_PROFILE, started.dir.path())
+    })
+    .await
+    .unwrap();
+  let (tx, rx) = mpsc::channel(16);
+  tx.send(Ok(BridgeRequest {
+    payload: Some(bridge_request::Payload::Attach(BridgeAttach {
+      pid: 1001,
+      vcpus: 1,
+      mem_mib: 256,
+      driver: "linux-firecracker".into(),
+      capture: "kernel".into(),
+      local_gateway: false,
+    })),
+  }))
+  .await
+  .unwrap();
+  let mut bridge = started.daemon.bridge(&created.id, Box::pin(ReceiverStream::new(rx))).await.unwrap();
+  bridge.next().await.unwrap();
+  Guest::config(&started.daemon, &created.id).await.unwrap();
+  tx.send(Ok(BridgeRequest {
+    payload: Some(bridge_request::Payload::TerminalReady(BridgeTerminalReady {})),
+  }))
+  .await
+  .unwrap();
+  let run = started.daemon.runs.exact(&created.id).unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    while run.actor.get() != Some(ActorState::Ready) {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap();
+  let daemon = started.daemon.clone();
+  let discover = tokio::spawn(async move { daemon.terminals().await.unwrap() });
+  let task = tokio::time::timeout(Duration::from_secs(3), bridge.next()).await.unwrap().unwrap();
+  let Some(bridge_response::Payload::TerminalTask(task)) = task.payload else {
+    panic!("expected inventory request")
+  };
+  assert!(matches!(task.kind, Some(bridge_terminal_task::Kind::ListProcesses(_))), "discovery must not attach");
+  tx.send(Ok(BridgeRequest {
+    payload: Some(bridge_request::Payload::TaskResult(BridgeTaskResult {
+      task_id: task.id,
+      result: Some(bridge_task_result::Result::ListProcesses(ListProcessesResponse {
+        processes: vec![ProcessInfo {
+          process_id: "actor-main".into(),
+          tty: true,
+          running: true,
+          title: Some("remote review".into()),
+          last_activity_ms: 42,
+          ..Default::default()
+        }],
+      })),
+    })),
+  }))
+  .await
+  .unwrap();
+  let list = discover.await.unwrap();
+  assert_eq!(list.terminals.len(), 1, "{list:?}");
+  assert_eq!(list.terminals[0].process.title.as_deref(), Some("remote review"));
+  assert_eq!(list.terminals[0].runner, "actor-node");
+  assert_eq!(list.terminals[0].target, needy_api_server::control::TerminalTarget::Run(created.id));
+  drop(tx);
+  stop.cancel();
+  server.await.unwrap().unwrap();
+  started.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn remote_actor_runner_skips_local_kvm_dispatches_start_actor_and_enforces_node_authorizer() {
   let started = testing::daemon_with(|config| {
     // Control daemon has no /dev/kvm, no base image, and no guest needy.

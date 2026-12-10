@@ -946,6 +946,22 @@ pub fn proto_process_info(info: ProcessInfo) -> v1::ProcessInfo {
   info.into()
 }
 
+impl From<crate::control::TerminalInfo> for v1::TerminalInfo {
+  fn from(info: crate::control::TerminalInfo) -> Self {
+    use crate::control::TerminalTarget;
+    Self {
+      process: Some(info.process.into()),
+      target: Some(match info.target {
+        TerminalTarget::Run(id) => v1::terminal_info::Target::RunId(id),
+        TerminalTarget::Process(id) => v1::terminal_info::Target::ProcessId(id),
+      }),
+      name: info.name,
+      profile: info.profile,
+      runner: info.runner,
+    }
+  }
+}
+
 pub fn exit(exited: v1::ExecExited) -> Exit {
   Exit {
     code: exited.code,

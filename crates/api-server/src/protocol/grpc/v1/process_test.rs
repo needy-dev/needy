@@ -307,3 +307,24 @@ async fn a_public_client_cannot_supply_process_owner_capacity_policy() {
   assert_eq!(error.kind(), Kind::Invalid);
   assert!(served.fake.calls().is_empty(), "public policy must never reach execution");
 }
+
+#[tokio::test]
+async fn terminal_discovery_carries_targets_and_partial_failures_only_to_operators() {
+  use needy_api_proto::v1::{ListTerminalsRequest, terminal_info};
+  let served = serve(Caller::Operator).await;
+  let list = served.client.processes().list_terminals(ListTerminalsRequest {}).await.unwrap().into_inner();
+  assert_eq!(list.terminals[0].target, Some(terminal_info::Target::ProcessId("p1".into())));
+  assert_eq!(list.issues[0].source, "runner-b");
+  assert_eq!(list.issues[0].message, "not connected");
+  for caller in [
+    Caller::Actor { run: "s1".into() },
+    Caller::Runner {
+      name: "runner-a".into(),
+    },
+  ] {
+    let served = serve(caller).await;
+    let error = served.client.processes().list_terminals(ListTerminalsRequest {}).await.unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert!(served.fake.calls().is_empty());
+  }
+}

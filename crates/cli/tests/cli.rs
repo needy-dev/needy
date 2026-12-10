@@ -1501,6 +1501,13 @@ impl EndingDaemon {
         Ok(Response::new(tokio_stream::iter(ended.collect::<Vec<_>>())))
       }
 
+      async fn list_terminals(
+        &self,
+        _request: Request<needy_api_client::proto::v1::ListTerminalsRequest>,
+      ) -> Result<Response<needy_api_client::proto::v1::ListTerminalsResponse>, Status> {
+        Err(Status::unimplemented("terminal discovery is served by the control plane"))
+      }
+
       async fn list_processes(&self, _: Request<ListProcessesRequest>) -> Result<Response<ListProcessesResponse>, Status> {
         Err(Status::unimplemented("not part of the test"))
       }

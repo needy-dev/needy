@@ -650,7 +650,36 @@ pub trait Processes: Send + Sync + 'static {
   /// The processes of `run`, or of the runner `runner`, or of every
   /// executor and connected runner when both are empty.
   async fn list(&self, run: &str, runner: &str) -> Result<Vec<ProcessInfo>>;
+  /// Live attachable terminals, with explicit problems for incomplete sources.
+  async fn terminals(&self) -> Result<TerminalList>;
   async fn kill(&self, process: &str, signal: &str, by: Principal) -> Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalTarget {
+  Run(String),
+  Process(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalInfo {
+  pub process: ProcessInfo,
+  pub target: TerminalTarget,
+  pub name: String,
+  pub profile: String,
+  pub runner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalIssue {
+  pub source: String,
+  pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalList {
+  pub terminals: Vec<TerminalInfo>,
+  pub issues: Vec<TerminalIssue>,
 }
 
 // ---------------------------------------------------------------- guest

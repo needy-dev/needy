@@ -1041,7 +1041,7 @@ pub struct ExecAttach {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecRequest {
-    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub payload: ::core::option::Option<exec_request::Payload>,
 }
 /// Nested message and enum types in `ExecRequest`.
@@ -1289,6 +1289,48 @@ pub struct ProcessInfo {
 pub struct ListProcessesResponse {
     #[prost(message, repeated, tag="1")]
     pub processes: ::prost::alloc::vec::Vec<ProcessInfo>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListTerminalsRequest {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalInfo {
+    /// Process-owner metadata. The target below selects the attachment boundary.
+    #[prost(message, optional, tag="1")]
+    pub process: ::core::option::Option<ProcessInfo>,
+    #[prost(string, tag="4")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag="5")]
+    pub profile: ::prost::alloc::string::String,
+    #[prost(string, tag="6")]
+    pub runner: ::prost::alloc::string::String,
+    #[prost(oneof="terminal_info::Target", tags="2, 3")]
+    pub target: ::core::option::Option<terminal_info::Target>,
+}
+/// Nested message and enum types in `TerminalInfo`.
+pub mod terminal_info {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Target {
+        #[prost(string, tag="2")]
+        RunId(::prost::alloc::string::String),
+        #[prost(string, tag="3")]
+        ProcessId(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalIssue {
+    /// The actor, executor or runner whose inventory could not be checked.
+    #[prost(string, tag="1")]
+    pub source: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub message: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListTerminalsResponse {
+    #[prost(message, repeated, tag="1")]
+    pub terminals: ::prost::alloc::vec::Vec<TerminalInfo>,
+    #[prost(message, repeated, tag="2")]
+    pub issues: ::prost::alloc::vec::Vec<TerminalIssue>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KillProcessRequest {
