@@ -166,17 +166,37 @@ async fn a_missing_program_cannot_start() {
   assert!(host.list().is_empty());
 }
 
-#[test]
-fn title_metadata_follows_split_sequences_without_exposing_controls() {
-  let mut tracker = TitleTracker::new();
-  assert_eq!(tracker.title(), None);
-  tracker.advance(b"\x1b]2;review ");
-  tracker.advance("中文\x01\x07".as_bytes());
-  assert_eq!(tracker.title().as_deref(), Some("review 中文"));
-  tracker.advance(b"\x1b]2;   \x07");
-  assert_eq!(tracker.title(), None);
-  tracker.advance(b"\x1b]0;invalid \xff\x1b\\");
-  assert_eq!(tracker.title().as_deref(), Some("invalid \u{fffd}"));
+#[cfg(unix)]
+#[tokio::test]
+async fn tty_proc_delegates_title_and_osc7501_program_status_to_boxide_exec() {
+  let host = Host::default();
+  let mut command = spec(&[
+    "sh",
+    "-c",
+    r#"printf '\033]2;review 中文\007\033]7501;state=blocked:kind=permission:app=cargo\033\\'; sleep 30"#,
+  ]);
+  command.tty = Some((24, 80));
+  let proc = host.spawn(command).unwrap();
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  loop {
+    let status = proc.program_status();
+    if proc.title().as_deref() == Some("review 中文") && !status.is_empty() {
+      assert_eq!(status.len(), 1);
+      assert_eq!(status[0].state, ProgramState::Blocked);
+      assert_eq!(status[0].kind, Some(BlockedKind::Permission));
+      assert_eq!(status[0].app.as_deref(), Some("cargo"));
+      break;
+    }
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "timed out waiting for title/program_status: title={:?} status={status:?}",
+      proc.title()
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+
+  host.shutdown().await;
 }
 
 // ROOT CAUSE:

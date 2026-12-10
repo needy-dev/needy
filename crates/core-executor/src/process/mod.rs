@@ -7,14 +7,13 @@
 //! process stays listed for the host's retention period, then expires.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub use boxide_exec::{Error, FALLBACK_TERM, Input, RETENTION, Spec, Subscriber, TermFallback};
+pub use boxide_exec::{BlockedKind, Error, FALLBACK_TERM, Input, ProgramState, ProgramStatus, RETENTION, Spec, Subscriber, TermFallback};
 use bytes::Bytes;
 pub use needy_common::process::Exit;
-use needy_common::time::now_ms;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -61,74 +60,6 @@ fn convert_output(output: boxide_exec::Output) -> Output {
   }
 }
 
-// Source: xterm patch 412 OSC commands:
-// https://github.com/ThomasDickey/xterm-snapshots/blob/xterm-412/ctlseqs.txt#L2012
-// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
-// TODO(boxide-exec): move window title and last_activity_ms tracking into
-// boxide_exec::Proc so needy does not run a per-process metadata viewer.
-#[derive(Default)]
-struct TitleSink {
-  title: Option<String>,
-  changed: bool,
-}
-
-impl vte::Perform for TitleSink {
-  fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-    if matches!(params.first().copied(), Some(b"0" | b"2")) {
-      let raw = if params.len() <= 2 {
-        params.get(1).copied().unwrap_or_default().to_vec()
-      } else {
-        params[1..].join(&b';')
-      };
-      let title: String = String::from_utf8_lossy(&raw).chars().filter(|c| !c.is_control()).take(512).collect();
-      self.title = (!title.trim().is_empty()).then_some(title);
-      self.changed = true;
-    }
-  }
-}
-
-struct TitleTracker {
-  parser: vte::Parser,
-  sink: TitleSink,
-}
-
-impl TitleTracker {
-  fn new() -> Self {
-    Self {
-      parser: vte::Parser::new(),
-      sink: TitleSink::default(),
-    }
-  }
-
-  fn advance(&mut self, bytes: &[u8]) -> bool {
-    self.sink.changed = false;
-    self.parser.advance(&mut self.sink, bytes);
-    self.sink.changed
-  }
-
-  fn title(&self) -> Option<String> {
-    self.sink.title.clone()
-  }
-}
-
-struct ProcMeta {
-  last_activity_ms: AtomicI64,
-  title: Mutex<Option<String>>,
-}
-
-impl ProcMeta {
-  fn new(started_at_ms: i64) -> Self {
-    Self {
-      last_activity_ms: AtomicI64::new(started_at_ms),
-      title: Mutex::new(None),
-    }
-  }
-
-  fn touch(&self) {
-    self.last_activity_ms.fetch_max(now_ms(), Ordering::Relaxed);
-  }
-}
-
 /// A managed process owned by a [`Host`].
 pub struct Proc {
   pub id: String,
@@ -140,11 +71,10 @@ pub struct Proc {
   /// The terminal type the executor set instead of the client's.
   pub term_fallback: Option<TermFallback>,
   inner: Arc<boxide_exec::Proc>,
-  meta: Arc<ProcMeta>,
 }
 
 impl Proc {
-  fn wrap(inner: Arc<boxide_exec::Proc>, meta: Arc<ProcMeta>) -> Arc<Self> {
+  fn wrap(inner: Arc<boxide_exec::Proc>) -> Arc<Self> {
     Arc::new(Self {
       id: inner.id().to_owned(),
       argv: inner.argv().to_vec(),
@@ -154,25 +84,26 @@ impl Proc {
       run_id: inner.run_id().to_owned(),
       term_fallback: inner.term_fallback().cloned(),
       inner,
-      meta,
     })
   }
 
   /// Current program-supplied window title, available without a subscription.
   pub fn title(&self) -> Option<String> {
-    self.meta.title.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    self.inner.title()
   }
 
   pub fn last_activity_ms(&self) -> i64 {
-    self.meta.last_activity_ms.load(Ordering::Relaxed)
+    self.inner.last_activity_ms()
+  }
+
+  /// Active OSC 7501 program status records in recency order (oldest to newest).
+  pub fn program_status(&self) -> Vec<ProgramStatus> {
+    self.inner.program_status()
   }
 
   /// Sends stdin, end of input or a resize to the process without blocking,
   /// or delivers a signal to its process group immediately.
   pub fn send(&self, input: Input) {
-    if matches!(input, Input::Stdin(_)) {
-      self.meta.touch();
-    }
     self.inner.send(input);
   }
 
@@ -207,7 +138,6 @@ impl Proc {
   pub fn join(self: &Arc<Self>, window: Option<(u16, u16)>, read_only: bool) -> Client {
     Client {
       inner: self.inner.join(window, read_only),
-      meta: self.meta.clone(),
     }
   }
 }
@@ -217,14 +147,10 @@ impl Proc {
 /// clients.
 pub struct Client {
   inner: boxide_exec::Client,
-  meta: Arc<ProcMeta>,
 }
 
 impl Client {
   pub async fn send(&self, input: Input) {
-    if matches!(input, Input::Stdin(_)) {
-      self.meta.touch();
-    }
     // `ProcessEnded` means the process already exited; late client input has nowhere to go.
     let _ = self.inner.send(input).await;
   }
@@ -285,7 +211,7 @@ pub struct Host {
 struct Inner {
   host: boxide_exec::Host,
   procs: Mutex<HashMap<String, Arc<Proc>>>,
-  /// Every stream and metadata task owned by this host.
+  /// Every stream task owned by this host.
   tasks: TaskTracker,
   cancel: CancellationToken,
 }
@@ -355,51 +281,8 @@ impl Host {
   }
 
   fn register(&self, inner: Arc<boxide_exec::Proc>) -> Arc<Proc> {
-    let meta = Arc::new(ProcMeta::new(inner.started_at_ms()));
-    let proc = Proc::wrap(inner.clone(), meta.clone());
+    let proc = Proc::wrap(inner);
     self.table().insert(proc.id.clone(), proc.clone());
-
-    let mut sub = inner.subscribe(true, Subscriber::Viewer);
-    let cancel = self.inner.cancel.clone();
-    let track_title = inner.tty();
-    self.inner.tasks.spawn(async move {
-      let mut tracker = track_title.then(TitleTracker::new);
-      let mut handle = |event: &boxide_exec::Output| -> bool {
-        match event {
-          boxide_exec::Output::Stdout(bytes) | boxide_exec::Output::Stderr(bytes) => {
-            meta.touch();
-            if let Some(tracker) = tracker.as_mut()
-              && tracker.advance(bytes)
-            {
-              *meta.title.lock().unwrap_or_else(|e| e.into_inner()) = tracker.title();
-            }
-            true
-          }
-          boxide_exec::Output::Exit(_) => false,
-          _ => true,
-        }
-      };
-      for event in sub.past {
-        if !handle(&event) {
-          return;
-        }
-      }
-      loop {
-        tokio::select! {
-          biased;
-          () = cancel.cancelled() => return,
-          event = sub.live.recv() => match event {
-            Ok(event) => {
-              if !handle(&event) {
-                return;
-              }
-            }
-            Err(_) => return,
-          }
-        }
-      }
-    });
-
     proc
   }
 

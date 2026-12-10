@@ -25,7 +25,6 @@ needy-common.workspace = true
 needy-config.workspace = true
 shell-words.workspace = true
 tar.workspace = true
-vte.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

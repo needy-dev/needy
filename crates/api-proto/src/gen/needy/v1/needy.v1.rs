@@ -1255,7 +1255,33 @@ pub struct ListProcessesRequest {
     #[prost(string, tag="2")]
     pub runner: ::prost::alloc::string::String,
 }
+/// A structured program status record reported via OSC 7501 (Program Status Protocol).
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProgramStatus {
+    /// Optional hierarchical scope path (`seg("/"seg)*`).
+    #[prost(string, optional, tag="1")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Current program state.
+    #[prost(enumeration="ProgramState", tag="2")]
+    pub state: i32,
+    /// Reason the program is blocked; set only when `state` is `PROGRAM_STATE_BLOCKED`.
+    #[prost(enumeration="BlockedKind", tag="3")]
+    pub kind: i32,
+    /// Optional completion percentage (0..=100); set only for `WORKING` or `BLOCKED`.
+    #[prost(uint32, optional, tag="4")]
+    pub progress: ::core::option::Option<u32>,
+    /// Optional application identifier.
+    #[prost(string, optional, tag="5")]
+    pub app: ::core::option::Option<::prost::alloc::string::String>,
+    /// Optional short UTF-8 title (free of control characters).
+    #[prost(string, optional, tag="6")]
+    pub title: ::core::option::Option<::prost::alloc::string::String>,
+    /// Optional detailed UTF-8 status message (free of control characters).
+    #[prost(string, optional, tag="7")]
+    pub msg: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProcessInfo {
     #[prost(string, tag="1")]
     pub process_id: ::prost::alloc::string::String,
@@ -1290,6 +1316,9 @@ pub struct ProcessInfo {
     /// older native owners, whose existing attachment contract still applies.
     #[prost(bool, optional, tag="13")]
     pub attachable: ::core::option::Option<bool>,
+    /// Active OSC 7501 program status records in recency order (oldest to newest).
+    #[prost(message, repeated, tag="14")]
+    pub program_status: ::prost::alloc::vec::Vec<ProgramStatus>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProcessesResponse {
@@ -1299,7 +1328,7 @@ pub struct ListProcessesResponse {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListTerminalsRequest {
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TerminalInfo {
     /// Process-owner metadata. The target below selects the attachment boundary.
     #[prost(message, optional, tag="1")]
@@ -1461,6 +1490,80 @@ impl ClipboardStatus {
             "CLIPBOARD_STATUS_DENIED" => Some(Self::Denied),
             "CLIPBOARD_STATUS_TOO_LARGE" => Some(Self::TooLarge),
             "CLIPBOARD_STATUS_ERROR" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+/// Execution state reported by a program via OSC 7501 (Program Status Protocol).
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProgramState {
+    Unspecified = 0,
+    Idle = 1,
+    Working = 2,
+    Done = 3,
+    Blocked = 4,
+    Error = 5,
+}
+impl ProgramState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROGRAM_STATE_UNSPECIFIED",
+            Self::Idle => "PROGRAM_STATE_IDLE",
+            Self::Working => "PROGRAM_STATE_WORKING",
+            Self::Done => "PROGRAM_STATE_DONE",
+            Self::Blocked => "PROGRAM_STATE_BLOCKED",
+            Self::Error => "PROGRAM_STATE_ERROR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROGRAM_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROGRAM_STATE_IDLE" => Some(Self::Idle),
+            "PROGRAM_STATE_WORKING" => Some(Self::Working),
+            "PROGRAM_STATE_DONE" => Some(Self::Done),
+            "PROGRAM_STATE_BLOCKED" => Some(Self::Blocked),
+            "PROGRAM_STATE_ERROR" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+/// Reason a program is waiting for user input when `state` is `PROGRAM_STATE_BLOCKED`.
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BlockedKind {
+    Unspecified = 0,
+    Permission = 1,
+    Question = 2,
+    Auth = 3,
+}
+impl BlockedKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "BLOCKED_KIND_UNSPECIFIED",
+            Self::Permission => "BLOCKED_KIND_PERMISSION",
+            Self::Question => "BLOCKED_KIND_QUESTION",
+            Self::Auth => "BLOCKED_KIND_AUTH",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "BLOCKED_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "BLOCKED_KIND_PERMISSION" => Some(Self::Permission),
+            "BLOCKED_KIND_QUESTION" => Some(Self::Question),
+            "BLOCKED_KIND_AUTH" => Some(Self::Auth),
             _ => None,
         }
     }

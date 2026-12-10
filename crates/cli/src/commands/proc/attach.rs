@@ -104,7 +104,7 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
 /// reopens the attachment. Never retries `Start` or replays user input.
 pub(crate) async fn relay(selection: &Resolved, mut attach: ExecAttach, opts: RelayOptions<'_>, ctx: &Context) -> Result<i32> {
   let resume = resume_command(selection, &attach, &opts, ctx)?;
-  let result = relay_attached(selection, &mut attach, opts, &output::command(&resume), ctx).await;
+  let result = relay_attached(selection, &mut attach, opts, &resume, &output::command(&resume), ctx).await;
   match result {
     Err(error) => {
       let ended = error.downcast_ref::<relay::Error>().is_some_and(relay::Error::ended);
@@ -177,11 +177,14 @@ async fn relay_attached(
   selection: &Resolved,
   attach: &mut ExecAttach,
   opts: RelayOptions<'_>,
+  resume_argv: &[String],
   reattach_hint: &str,
   ctx: &Context,
 ) -> Result<i32> {
   let detach_keys = relay::DetachKeys::parse(opts.detach_keys)?;
   let tty = relay::interactive();
+  let mut osc7577 = super::osc7577::Reporter::from_env(tty);
+  let osc7577_cwd = std::env::current_dir().ok();
   let read_only = attach.read_only;
   let clipboard = if tty && !read_only {
     opts.clipboard
@@ -213,6 +216,7 @@ async fn relay_attached(
   let mut attempt: u32 = 0;
 
   loop {
+    osc7577.report(resume_argv, osc7577_cwd.as_deref());
     let started_flag = Arc::new(AtomicBool::new(false));
     let options = relay::Options {
       tty,
@@ -227,10 +231,14 @@ async fn relay_attached(
 
     match relay::run(stream, options).await {
       Ok(relay::Ended::Detached { .. }) => {
+        osc7577.clear();
         crate::output::after_terminal(format!("detached from {target_label}; resume: {reattach_hint}"));
         return Ok(0);
       }
-      Ok(ended) => return super::exec::status(Ok(ended), ctx),
+      Ok(ended) => {
+        osc7577.clear();
+        return super::exec::status(Ok(ended), ctx);
+      }
       Err(relay::Error::Client(ref err)) if err.is_attachment_reconnectable() => {
         tracing::debug!("attach stream to {target_label} lost transport: {err}");
         if !matches!(ctx.diagnostic_format, crate::diagnostics::Format::Json) {
@@ -261,6 +269,7 @@ async fn relay_attached(
         WaitOutcome::Proceed => {}
         WaitOutcome::Cancelled => {
           status.clear();
+          osc7577.clear();
           crate::output::after_terminal(format!("detached from {target_label}; resume: {reattach_hint}"));
           return Ok(0);
         }
@@ -272,6 +281,7 @@ async fn relay_attached(
         biased;
         () = cancel.recv() => {
           status.clear();
+          osc7577.clear();
           crate::output::after_terminal(format!("detached from {target_label}; resume: {reattach_hint}"));
           return Ok(0);
         }
@@ -300,6 +310,7 @@ async fn relay_attached(
         biased;
         () = cancel.recv() => {
           status.clear();
+          osc7577.clear();
           crate::output::after_terminal(format!("detached from {target_label}; resume: {reattach_hint}"));
           return Ok(0);
         }

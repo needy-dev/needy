@@ -303,6 +303,7 @@ impl Executor for EndpointExecutor {
       // TODO(endpoint-exec-hold): discovery excludes these terminals until
       // owner-approved exec.hold support makes them attachable.
       attachable: Some(false),
+      program_status: Vec::new(),
     };
     lock(&self.processes).insert(
       process_id.clone(),

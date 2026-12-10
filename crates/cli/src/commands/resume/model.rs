@@ -1,4 +1,4 @@
-use needy_api_client::proto::v1::{TerminalInfo, terminal_info::Target};
+use needy_api_client::proto::v1::{self, ProcessInfo, TerminalInfo, terminal_info::Target};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Key(pub usize, pub Target);
@@ -52,8 +52,9 @@ impl Model {
           Some(Target::RunId(id) | Target::ProcessId(id)) => id.as_str(),
           None => "",
         };
+        let status = status_label(process).unwrap_or_default();
         let text = format!(
-          "{} {} {} {} {} {} {} {}",
+          "{} {} {} {} {} {} {} {} {}",
           entry.context,
           terminal.runner,
           terminal.profile,
@@ -61,6 +62,7 @@ impl Model {
           process.executor,
           process.process_id,
           process.title.as_deref().unwrap_or_default(),
+          status,
           process.argv.join(" ")
         ) + " "
           + &process.run_id
@@ -122,10 +124,47 @@ pub(super) fn title(terminal: &TerminalInfo) -> String {
   }
 }
 
+/// Concise OSC 7501 status label for a process, preferring the most recent
+/// `blocked` record so an attention-needing subtask stays visible, and
+/// otherwise using the most recent active record.
+///
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+pub(super) fn status_label(process: &ProcessInfo) -> Option<String> {
+  let blocked = process.program_status.iter().rev().find(|record| v1::ProgramState::try_from(record.state) == Ok(v1::ProgramState::Blocked));
+  let record = blocked.or_else(|| {
+    process.program_status.iter().rev().find(|record| {
+      matches!(
+        v1::ProgramState::try_from(record.state),
+        Ok(
+          v1::ProgramState::Idle | v1::ProgramState::Working | v1::ProgramState::Done | v1::ProgramState::Blocked | v1::ProgramState::Error
+        )
+      )
+    })
+  })?;
+  let state = v1::ProgramState::try_from(record.state).ok()?;
+  let label = match state {
+    v1::ProgramState::Unspecified => return None,
+    v1::ProgramState::Idle => "idle".into(),
+    v1::ProgramState::Working => match record.progress.filter(|&p| p <= 100) {
+      Some(progress) => format!("working {progress}%"),
+      None => "working".into(),
+    },
+    v1::ProgramState::Blocked => match v1::BlockedKind::try_from(record.kind).ok() {
+      Some(v1::BlockedKind::Permission) => "blocked (permission)".into(),
+      Some(v1::BlockedKind::Question) => "blocked (question)".into(),
+      Some(v1::BlockedKind::Auth) => "blocked (auth)".into(),
+      Some(v1::BlockedKind::Unspecified) | None => "blocked".into(),
+    },
+    v1::ProgramState::Done => "done".into(),
+    v1::ProgramState::Error => "error".into(),
+  };
+  Some(label)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
-  use needy_api_client::proto::v1::ProcessInfo;
+  use needy_api_client::proto::v1::{BlockedKind, ProgramState, ProgramStatus};
 
   fn terminal(id: &str, title: &str, active: i64) -> TerminalInfo {
     TerminalInfo {
@@ -186,5 +225,48 @@ mod tests {
     model.replace(0, "control-a", vec![run]);
     model.set_query("run-123".into());
     assert!(model.current().is_some(), "search must use the attach ID, even with an explicit name");
+  }
+
+  #[test]
+  fn status_label_formats_states_and_prefers_blocked_records() {
+    let mut proc = ProcessInfo::default();
+    assert_eq!(status_label(&proc), None);
+
+    proc.program_status.push(ProgramStatus {
+      state: ProgramState::Working.into(),
+      progress: Some(42),
+      ..Default::default()
+    });
+    assert_eq!(status_label(&proc).as_deref(), Some("working 42%"));
+
+    proc.program_status.push(ProgramStatus {
+      id: Some("sub".into()),
+      state: ProgramState::Blocked.into(),
+      kind: BlockedKind::Permission.into(),
+      ..Default::default()
+    });
+    proc.program_status.push(ProgramStatus {
+      id: Some("other".into()),
+      state: ProgramState::Working.into(),
+      ..Default::default()
+    });
+    assert_eq!(status_label(&proc).as_deref(), Some("blocked (permission)"));
+
+    proc.program_status = vec![ProgramStatus {
+      state: ProgramState::Error.into(),
+      ..Default::default()
+    }];
+    assert_eq!(status_label(&proc).as_deref(), Some("error"));
+
+    let mut model = Model::default();
+    let mut t = terminal("p1", "Build", 10);
+    t.process.as_mut().unwrap().program_status = vec![ProgramStatus {
+      state: ProgramState::Blocked.into(),
+      kind: BlockedKind::Auth.into(),
+      ..Default::default()
+    }];
+    model.replace(0, "local", vec![t]);
+    model.set_query("blocked auth".into());
+    assert_eq!(model.filtered().len(), 1);
   }
 }

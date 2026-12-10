@@ -54,6 +54,54 @@ impl State {
   }
 }
 
+/// Structured OSC 7501 program status record serialized in `needy proc ls -o json`.
+///
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+#[derive(Serialize)]
+struct ProgramStatus {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  id: Option<String>,
+  state: &'static str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  kind: Option<&'static str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  progress: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  app: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  title: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  msg: Option<String>,
+}
+
+impl ProgramStatus {
+  fn from_proto(status: v1::ProgramStatus) -> Option<Self> {
+    let state = match v1::ProgramState::try_from(status.state).ok()? {
+      v1::ProgramState::Unspecified => return None,
+      v1::ProgramState::Idle => "idle",
+      v1::ProgramState::Working => "working",
+      v1::ProgramState::Done => "done",
+      v1::ProgramState::Blocked => "blocked",
+      v1::ProgramState::Error => "error",
+    };
+    let kind = match v1::BlockedKind::try_from(status.kind).ok() {
+      Some(v1::BlockedKind::Permission) => Some("permission"),
+      Some(v1::BlockedKind::Question) => Some("question"),
+      Some(v1::BlockedKind::Auth) => Some("auth"),
+      Some(v1::BlockedKind::Unspecified) | None => None,
+    };
+    Some(Self {
+      id: status.id,
+      state,
+      kind,
+      progress: status.progress,
+      app: status.app,
+      title: status.title,
+      msg: status.msg,
+    })
+  }
+}
+
 #[derive(Serialize)]
 struct Process {
   id: String,
@@ -70,6 +118,9 @@ struct Process {
   signal: Option<String>,
   tty: bool,
   argv: Vec<String>,
+  /// Active OSC 7501 program status records, omitted when empty.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  program_status: Vec<ProgramStatus>,
 }
 
 impl Row for Process {
@@ -134,6 +185,7 @@ impl From<ProcessInfo> for Process {
       signal,
       tty: p.tty,
       argv: p.argv,
+      program_status: p.program_status.into_iter().filter_map(ProgramStatus::from_proto).collect(),
     }
   }
 }

@@ -274,6 +274,45 @@ message ListProcessesRequest {
   string runner = 2;
 }
 
+// Execution state reported by a program via OSC 7501 (Program Status Protocol).
+// Reference: https://www.superlogical.com/rex/docs/build/program-status
+enum ProgramState {
+  PROGRAM_STATE_UNSPECIFIED = 0;
+  PROGRAM_STATE_IDLE = 1;
+  PROGRAM_STATE_WORKING = 2;
+  PROGRAM_STATE_DONE = 3;
+  PROGRAM_STATE_BLOCKED = 4;
+  PROGRAM_STATE_ERROR = 5;
+}
+
+// Reason a program is waiting for user input when `state` is `PROGRAM_STATE_BLOCKED`.
+// Reference: https://www.superlogical.com/rex/docs/build/program-status
+enum BlockedKind {
+  BLOCKED_KIND_UNSPECIFIED = 0;
+  BLOCKED_KIND_PERMISSION = 1;
+  BLOCKED_KIND_QUESTION = 2;
+  BLOCKED_KIND_AUTH = 3;
+}
+
+// A structured program status record reported via OSC 7501 (Program Status Protocol).
+// Reference: https://www.superlogical.com/rex/docs/build/program-status
+message ProgramStatus {
+  // Optional hierarchical scope path (`seg("/"seg)*`).
+  optional string id = 1;
+  // Current program state.
+  ProgramState state = 2;
+  // Reason the program is blocked; set only when `state` is `PROGRAM_STATE_BLOCKED`.
+  BlockedKind kind = 3;
+  // Optional completion percentage (0..=100); set only for `WORKING` or `BLOCKED`.
+  optional uint32 progress = 4;
+  // Optional application identifier.
+  optional string app = 5;
+  // Optional short UTF-8 title (free of control characters).
+  optional string title = 6;
+  // Optional detailed UTF-8 status message (free of control characters).
+  optional string msg = 7;
+}
+
 message ProcessInfo {
   string process_id = 1;
   repeated string argv = 2;
@@ -295,6 +334,8 @@ message ProcessInfo {
   // False for endpoints without held-process attachment support. Absent on
   // older native owners, whose existing attachment contract still applies.
   optional bool attachable = 13;
+  // Active OSC 7501 program status records in recency order (oldest to newest).
+  repeated ProgramStatus program_status = 14;
 }
 
 message ListProcessesResponse {

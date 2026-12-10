@@ -897,6 +897,57 @@ pub fn started(started: v1::ExecStarted) -> Started {
   started.into()
 }
 
+fn program_status(status: v1::ProgramStatus) -> Option<crate::control::ProgramStatus> {
+  let state = match v1::ProgramState::try_from(status.state).ok()? {
+    v1::ProgramState::Unspecified => return None,
+    v1::ProgramState::Idle => crate::control::ProgramState::Idle,
+    v1::ProgramState::Working => crate::control::ProgramState::Working,
+    v1::ProgramState::Done => crate::control::ProgramState::Done,
+    v1::ProgramState::Blocked => crate::control::ProgramState::Blocked,
+    v1::ProgramState::Error => crate::control::ProgramState::Error,
+  };
+  let kind = match v1::BlockedKind::try_from(status.kind).ok() {
+    Some(v1::BlockedKind::Permission) => Some(crate::control::BlockedKind::Permission),
+    Some(v1::BlockedKind::Question) => Some(crate::control::BlockedKind::Question),
+    Some(v1::BlockedKind::Auth) => Some(crate::control::BlockedKind::Auth),
+    Some(v1::BlockedKind::Unspecified) | None => None,
+  };
+  Some(crate::control::ProgramStatus {
+    id: status.id,
+    state,
+    kind,
+    progress: status.progress.and_then(|p| u8::try_from(p).ok().filter(|&v| v <= 100)),
+    app: status.app,
+    title: status.title,
+    msg: status.msg,
+  })
+}
+
+fn proto_program_status(status: crate::control::ProgramStatus) -> v1::ProgramStatus {
+  let state = match status.state {
+    crate::control::ProgramState::Idle => v1::ProgramState::Idle,
+    crate::control::ProgramState::Working => v1::ProgramState::Working,
+    crate::control::ProgramState::Done => v1::ProgramState::Done,
+    crate::control::ProgramState::Blocked => v1::ProgramState::Blocked,
+    crate::control::ProgramState::Error => v1::ProgramState::Error,
+  };
+  let kind = match status.kind {
+    Some(crate::control::BlockedKind::Permission) => v1::BlockedKind::Permission,
+    Some(crate::control::BlockedKind::Question) => v1::BlockedKind::Question,
+    Some(crate::control::BlockedKind::Auth) => v1::BlockedKind::Auth,
+    None => v1::BlockedKind::Unspecified,
+  };
+  v1::ProgramStatus {
+    id: status.id,
+    state: state.into(),
+    kind: kind.into(),
+    progress: status.progress.map(u32::from),
+    app: status.app,
+    title: status.title,
+    msg: status.msg,
+  }
+}
+
 impl From<v1::ProcessInfo> for ProcessInfo {
   fn from(info: v1::ProcessInfo) -> Self {
     Self {
@@ -914,6 +965,7 @@ impl From<v1::ProcessInfo> for ProcessInfo {
       title: info.title,
       last_activity_ms: info.last_activity_ms,
       attachable: info.attachable,
+      program_status: info.program_status.into_iter().filter_map(program_status).collect(),
     }
   }
 }
@@ -938,6 +990,7 @@ impl From<ProcessInfo> for v1::ProcessInfo {
       title: info.title,
       last_activity_ms: info.last_activity_ms,
       attachable: info.attachable,
+      program_status: info.program_status.into_iter().map(proto_program_status).collect(),
     }
   }
 }

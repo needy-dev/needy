@@ -203,7 +203,8 @@ fn draw(model: &Model, sources: &[Source], statuses: &[Status], scanning: bool, 
       if selected {
         queue!(out, style::SetAttribute(style::Attribute::Reverse))?;
       }
-      line(&mut out, row, cols, &format!("{} {}", if selected { "›" } else { " " }, model::title(&entry.terminal)))?;
+      let status_badge = model::status_label(process).map(|label| format!("[{label}] ")).unwrap_or_default();
+      line(&mut out, row, cols, &format!("{} {status_badge}{}", if selected { "›" } else { " " }, model::title(&entry.terminal)))?;
       queue!(out, style::SetAttribute(style::Attribute::Reset))?;
       let runner = if entry.terminal.runner.is_empty() {
         "local"
