@@ -70,7 +70,10 @@ libc.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
+h2.workspace = true
 http.workspace = true
+prost.workspace = true
 # `image build --from` tests import synthetic images from an in-process
 # registry.
 needy-core-actor = { workspace = true, features = ["test-support"] }

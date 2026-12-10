@@ -62,6 +62,22 @@ impl Error {
   }
 }
 
+/// Attachment recovery advice carried alongside the original error. Keeping
+/// it separate preserves the producer's reason, facts and completion status.
+#[derive(Debug, thiserror::Error)]
+#[error("attachment interrupted")]
+pub struct Resume {
+  argv: Vec<String>,
+  #[source]
+  cause: anyhow::Error,
+}
+
+impl Resume {
+  pub fn new(cause: anyhow::Error, argv: Vec<String>) -> Self {
+    Self { argv, cause }
+  }
+}
+
 #[derive(Serialize)]
 struct Check {
   summary: String,
@@ -246,6 +262,15 @@ pub fn render_in(error: &anyhow::Error, format: Format, context: Option<&crate::
       diagnostic.facts.entry("transport".into()).or_insert_with(|| selected.address.unwrap_or_else(|| "connector".into()));
     }
   }
+  // Add the already resolved command after generic advice and selection
+  // scoping: neither may replace it or select another connection for it.
+  if let Some(resume) = error.chain().find_map(|cause| cause.downcast_ref::<Resume>()) {
+    diagnostic.checks.push(Check {
+      summary: "Resume this attachment after addressing the error.".into(),
+      location: "client",
+      argv: resume.argv.clone(),
+    });
+  }
   let secrets: Vec<_> = secrets.iter().map(String::as_str).collect();
   diagnostic.summary = safe(&crate::configuration::safe_text(&diagnostic.summary, &secrets));
   for value in diagnostic.facts.values_mut() {
@@ -253,6 +278,9 @@ pub fn render_in(error: &anyhow::Error, format: Format, context: Option<&crate::
   }
   for check in &mut diagnostic.checks {
     check.summary = safe(&check.summary);
+    for arg in &mut check.argv {
+      *arg = safe(&crate::configuration::safe_text(arg, &secrets));
+    }
   }
   match format {
     Format::Json => match serde_json::to_string(&diagnostic) {
@@ -267,7 +295,7 @@ pub fn render_in(error: &anyhow::Error, format: Format, context: Option<&crate::
       for check in &diagnostic.checks {
         eprintln!("  Check: {}", check.summary);
         if !check.argv.is_empty() {
-          eprintln!("    {}: {}", check.location, shell_words::join(&check.argv));
+          eprintln!("    {}: {}", check.location, crate::output::command(&check.argv));
         }
       }
     }

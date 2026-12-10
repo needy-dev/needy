@@ -200,6 +200,24 @@ pub fn after_terminal(message: impl std::fmt::Display) {
   eprint!("{}", after_terminal_line(message));
 }
 
+/// A command the user can paste into bash or zsh without expanding its words.
+pub(crate) fn command(argv: &[String]) -> String {
+  // Source: https://github.com/needy-dev/needy/blob/39a87f0d0511295774248ca31c212624f5938854/crates/cli/src/commands/proc/attach.rs#L256-L268
+  // NOTICE: shell_words::join leaves zsh brace/glob characters bare. Use the
+  // conservative bash/zsh quoting also used by commands::shell::script.
+  argv
+    .iter()
+    .map(|word| {
+      if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@+,-".contains(c)) {
+        word.clone()
+      } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+      }
+    })
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 /// The bytes of [`after_terminal`]: the program's prompt may have left the
 /// cursor mid-line, and the terminal is out of raw mode by now, so `\r\n`
 /// starts the message at the first column of the next line.

@@ -155,3 +155,44 @@ fn control_restart_allows_only_attachment_recovery_and_leaves_the_outcome_unknow
   };
   assert!(!stopped.is_attachment_reconnectable(), "an explicit terminal diagnostic is final even without human-readable text");
 }
+
+// ROOT CAUSE:
+//
+// HTTP/2 ENHANCE_YOUR_CALM becomes a transport-sourced ResourceExhausted
+// status. Treating it as executor admission failure skipped attachment
+// recovery and displayed misleading capacity advice.
+#[test]
+fn http2_resource_exhaustion_recovers_attachments_but_server_capacity_refusals_do_not() {
+  let transport = Error::from(tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::ENHANCE_YOUR_CALM))));
+  assert_eq!(transport.kind(), Kind::Unavailable);
+  assert!(transport.is_attachment_reconnectable());
+  assert!(!transport.not_started(), "transport loss cannot authorize repeating Start");
+
+  let refused = Error::from(tonic::Status::resource_exhausted("executor is full"));
+  assert_eq!(refused.kind(), Kind::Exhausted);
+  assert!(!refused.is_attachment_reconnectable());
+
+  let diagnosed = Error::from(crate::diagnostic::with_status(
+    tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::ENHANCE_YOUR_CALM))),
+    needy_api_proto::v1::ErrorDiagnostic {
+      reason: "run.ended".into(),
+      facts: Default::default(),
+    },
+  ));
+  assert!(!diagnosed.is_attachment_reconnectable(), "an explicit producer diagnostic remains authoritative");
+}
+
+// The runner bridge serializes statuses and cannot carry a Rust error source.
+// Normalize transport failures before that boundary loses their provenance.
+#[test]
+fn a_transport_capacity_error_remains_recoverable_after_the_runner_bridge() {
+  let status = tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::ENHANCE_YOUR_CALM)));
+  let forwarded = Error::from(crate::diagnostic::task_status(crate::diagnostic::task_error(&status)));
+  assert_eq!(forwarded.kind(), Kind::Unavailable);
+  assert!(forwarded.is_attachment_reconnectable());
+
+  let refusal = tonic::Status::resource_exhausted("executor is full");
+  let forwarded = Error::from(crate::diagnostic::task_status(crate::diagnostic::task_error(&refusal)));
+  assert_eq!(forwarded.kind(), Kind::Exhausted);
+  assert!(!forwarded.is_attachment_reconnectable());
+}

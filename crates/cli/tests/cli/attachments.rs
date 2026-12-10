@@ -12,7 +12,152 @@ struct AttachmentDaemon {
   _runtime: tokio::runtime::Runtime,
 }
 
+#[derive(Clone, Copy)]
+enum Http2Failure {
+  Reset(h2::Reason),
+  Status(tonic::Code),
+}
+
 impl AttachmentDaemon {
+  /// A real HTTP/2 stream reset, rather than a server-returned gRPC refusal.
+  fn http2(failure: Http2Failure) -> Self {
+    use bytes::Bytes;
+    use prost::Message as _;
+
+    // Source: https://github.com/grpc/grpc/blob/3977c30/doc/PROTOCOL-HTTP2.md
+    // Reference: that specification's Length-Prefixed-Message grammar.
+    // A gRPC message has a zero compression flag and a big-endian u32 length;
+    // prost encodes the payload from the repository's canonical schema.
+    fn message(value: impl prost::Message) -> Bytes {
+      let message = value.encode_to_vec();
+      let mut frame = vec![0];
+      frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+      frame.extend_from_slice(&message);
+      Bytes::from(frame)
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = {
+      let _context = runtime.enter();
+      tokio::net::TcpListener::from_std({
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+      })
+      .unwrap()
+    };
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let attachments = Arc::new(Mutex::new(Vec::new()));
+    let recorded = attachments.clone();
+    runtime.spawn(async move {
+      loop {
+        let (socket, _) = listener.accept().await.unwrap();
+        let recorded = recorded.clone();
+        tokio::spawn(async move {
+          let mut connection = h2::server::handshake(socket).await.unwrap();
+          while let Some(Ok((request, mut response))) = connection.accept().await {
+            let recorded = recorded.clone();
+            tokio::spawn(async move {
+              let list = request.uri().path().ends_with("/ListRuns");
+              let mut body = request.into_body();
+              let mut bytes = Vec::new();
+              while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() >= 5 && bytes.len() >= 5 + u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize {
+                  break;
+                }
+              }
+              let headers = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap();
+              let mut output = response.send_response(headers, false).unwrap();
+              if list {
+                output
+                  .send_data(
+                    message(v1::ListRunsResponse {
+                      runs: vec![v1::Run {
+                        run_id: "original-run".into(),
+                        name: "example-run".into(),
+                        state: v1::RunState::Running.into(),
+                        tty: true,
+                        ..Default::default()
+                      }],
+                    }),
+                    false,
+                  )
+                  .unwrap();
+                output.send_trailers(http::HeaderMap::from_iter([("grpc-status".parse().unwrap(), "0".parse().unwrap())])).unwrap();
+                return;
+              }
+              let request = v1::ExecRequest::decode(&bytes[5..]).unwrap();
+              let Some(exec_request::Payload::Attach(attach)) = request.payload else {
+                panic!("recovery must never start a command");
+              };
+              let first = {
+                let mut requests = recorded.lock().unwrap();
+                requests.push(attach);
+                requests.len() == 1
+              };
+              for payload in [
+                exec_response::Payload::Started(v1::ExecStarted {
+                  process_id: "original-process".into(),
+                  ..Default::default()
+                }),
+                exec_response::Payload::Stdout(if first {
+                  b"before\n".to_vec()
+                } else {
+                  b"after\n".to_vec()
+                }),
+              ] {
+                output
+                  .send_data(
+                    message(v1::ExecResponse {
+                      payload: Some(payload),
+                      diagnostic: None,
+                    }),
+                    false,
+                  )
+                  .unwrap();
+              }
+              if first {
+                // Let the client receive Started before resetting its live stream.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match failure {
+                  Http2Failure::Reset(reason) => output.send_reset(reason),
+                  Http2Failure::Status(code) => output
+                    .send_trailers(http::HeaderMap::from_iter([(
+                      "grpc-status".parse().unwrap(),
+                      (code as i32).to_string().parse().unwrap(),
+                    )]))
+                    .unwrap(),
+                }
+              } else {
+                output
+                  .send_data(
+                    message(v1::ExecResponse {
+                      payload: Some(exec_response::Payload::Exited(v1::ExecExited {
+                        code: Some(7),
+                        signal: String::new(),
+                      })),
+                      diagnostic: None,
+                    }),
+                    false,
+                  )
+                  .unwrap();
+                output.send_trailers(http::HeaderMap::from_iter([("grpc-status".parse().unwrap(), "0".parse().unwrap())])).unwrap();
+              }
+            });
+          }
+        });
+      }
+    });
+    Self {
+      endpoint,
+      attachments,
+      _runtime: runtime,
+    }
+  }
+
   fn start(home: &Home, diagnostic: Option<&str>, final_error: Option<tonic::Code>) -> Self {
     use tonic::{Request, Response, Status, Streaming};
     use v1::process_service_server::{ProcessService, ProcessServiceServer};
@@ -109,6 +254,163 @@ impl AttachmentDaemon {
   }
 }
 
+// ROOT CAUSE:
+//
+// A transport ENHANCE_YOUR_CALM reset was mistaken for executor capacity
+// exhaustion, so an established attachment exited instead of reopening.
+#[test]
+fn an_http2_capacity_reset_reopens_the_same_attachment_without_starting_a_process() {
+  let home = Home::new();
+  let daemon = AttachmentDaemon::http2(Http2Failure::Reset(h2::Reason::ENHANCE_YOUR_CALM));
+  let output = home.run(&[
+    "proc",
+    "attach",
+    "original-process",
+    "--address",
+    &daemon.endpoint,
+    "--read-only",
+  ]);
+  assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+  assert_eq!(stdout(&output), "before\nafter\n");
+  let requests = daemon.attachments.lock().unwrap();
+  assert_eq!(requests.len(), 2);
+  assert!(requests.iter().all(|request| request.process_id == "original-process" && request.read_only && request.replay));
+  assert!(!stderr(&output).contains("capacity.exhausted"));
+}
+
+// An unexpected stream end must leave a runnable attachment command, including
+// the selected configuration, context and read-only mode, without its bearer.
+#[test]
+fn an_interrupted_attachment_can_resume_with_its_original_context() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let home = Home::new();
+  let daemon = AttachmentDaemon::start(&home, None, None);
+  let mut config = needy_config::global::Config::default();
+  config.contexts.insert(
+    "remote".into(),
+    needy_config::global::Context {
+      address: Some(daemon.endpoint.clone()),
+      proxy_command: None,
+      headers: Default::default(),
+      credential: "synthetic-bearer-not-for-output".into(),
+      identity: needy_config::global::Identity {
+        client_id: "example-client".into(),
+        name: "example-client".into(),
+        access: needy_config::global::Access::Runs,
+        paired_at_ms: 1,
+      },
+    },
+  );
+  let config = home.write("recovery config.yaml", &serde_yaml::to_string(&config).unwrap());
+  std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+  let output = home.run(&[
+    "--config",
+    config.to_str().unwrap(),
+    "--diagnostic-format",
+    "json",
+    "proc",
+    "attach",
+    "original-process",
+    "--context",
+    "remote",
+    "--read-only",
+    "--detach-keys",
+    "ctrl-x",
+  ]);
+  assert_eq!(output.status.code(), Some(255), "{}", stderr(&output));
+  let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+  assert_eq!(diagnostic["reason"], "process.outcome_unknown");
+  assert_eq!(diagnostic["completion"], "unknown");
+  let resume = diagnostic["checks"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|check| check["summary"].as_str().unwrap().starts_with("Resume"))
+    .expect("an interrupted attachment must provide a resume command");
+  let argv: Vec<&str> = resume["argv"].as_array().unwrap().iter().map(|value| value.as_str().unwrap()).collect();
+  assert!(argv.windows(2).any(|args| args == ["--config", config.to_str().unwrap()]));
+  assert!(argv.windows(2).any(|args| args == ["--context", "remote"]));
+  assert!(argv.contains(&"--read-only"));
+  assert!(argv.windows(2).any(|args| args == ["--detach-keys", "ctrl-x"]));
+  assert!(!stderr(&output).contains("synthetic-bearer-not-for-output"));
+  let resumed = home.run(&argv[1..]);
+  assert_eq!(resumed.status.code(), Some(7), "{}", stderr(&resumed));
+  assert_eq!(stdout(&resumed), "after\n");
+}
+
+#[test]
+fn an_unexpected_attachment_failure_prints_a_copyable_resume_command() {
+  let home = Home::new();
+  let daemon = AttachmentDaemon::start(&home, Some("connection.control_restarting"), Some(tonic::Code::Internal));
+  let output = home.run(&[
+    "proc",
+    "attach",
+    "original-process",
+    "--address",
+    &daemon.endpoint,
+  ]);
+  assert_eq!(output.status.code(), Some(1));
+  assert!(stderr(&output).contains("attachment refused"));
+  assert!(stderr(&output).contains("[protocol.invalid_response]"));
+  let error = stderr(&output);
+  let command = error.lines().find_map(|line| line.strip_prefix("    client: ")).expect("failed attachment must print a copyable command");
+  let argv = shell_words::split(command).unwrap();
+  assert!(argv.windows(3).any(|args| args == ["proc", "attach", "original-process"]));
+  assert!(argv.windows(2).any(|args| args == ["--address", &daemon.endpoint]));
+}
+
+#[test]
+fn a_failed_run_attachment_resumes_the_resolved_run_with_its_terminal_options() {
+  let home = Home::new();
+  let daemon = AttachmentDaemon::http2(Http2Failure::Status(tonic::Code::Internal));
+  let output = home.run(&[
+    "run",
+    "attach",
+    "latest",
+    "--address",
+    &daemon.endpoint,
+    "--read-only",
+    "--clipboard",
+    "off",
+    "--no-paste-files",
+  ]);
+  assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+  let error = stderr(&output);
+  let command = error.lines().find_map(|line| line.strip_prefix("    client: ")).expect("failed run attachment must print a resume command");
+  let argv = shell_words::split(command).unwrap();
+  assert!(argv.windows(3).any(|args| args == ["run", "attach", "original-run"]));
+  assert!(argv.contains(&"--read-only".into()));
+  assert!(argv.windows(2).any(|args| args == ["--clipboard", "off"]));
+  assert!(argv.contains(&"--no-paste-files".into()));
+  let resumed = home.needy().args(&argv[1..]).output().unwrap();
+  assert_eq!(resumed.status.code(), Some(7), "{}", stderr(&resumed));
+  assert_eq!(stdout(&resumed), "after\n");
+  let requests = daemon.attachments.lock().unwrap();
+  assert_eq!(requests.len(), 2);
+  assert!(requests.iter().all(|request| request.run_id == "original-run" && request.read_only));
+}
+
+#[test]
+fn attachment_failure_after_reconnecting_keeps_the_resume_diagnostic_valid_json() {
+  let home = Home::new();
+  let daemon = AttachmentDaemon::start(&home, Some("connection.control_restarting"), Some(tonic::Code::Internal));
+  let output = home.run(&[
+    "--diagnostic-format",
+    "json",
+    "proc",
+    "attach",
+    "original-process",
+    "--address",
+    &daemon.endpoint,
+  ]);
+  assert_eq!(output.status.code(), Some(1));
+  let diagnostic: serde_json::Value =
+    serde_json::from_slice(&output.stderr).expect("reconnect progress must not corrupt the JSON diagnostic");
+  assert_eq!(diagnostic["reason"], "protocol.invalid_response");
+  assert!(diagnostic["checks"].as_array().unwrap().iter().any(|check| check["summary"].as_str().unwrap().starts_with("Resume")));
+}
+
 // A restart notification ends the stream, not the underlying run. The next
 // request must attach to that same process and request its current screen.
 #[test]
@@ -124,9 +426,42 @@ fn process_attachment_recovers_from_a_structured_control_restart() {
   ]);
   assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
   assert_eq!(stdout(&output), "before\nafter\n");
+  assert!(!stderr(&output).contains("Resume this attachment"), "a real process exit is not an interrupted attachment");
   let attachments = daemon.attachments.lock().unwrap();
   assert_eq!(attachments.len(), 2);
   assert!(attachments.iter().all(|attach| attach.run_id.is_empty() && attach.process_id == "original-process" && attach.replay));
+}
+
+#[test]
+fn a_resume_command_preserves_a_direct_credential_file_without_printing_its_contents() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let home = Home::new();
+  let daemon = AttachmentDaemon::start(&home, None, None);
+  let credential = home.write("credential file", "synthetic-direct-bearer");
+  std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+  let output = home.run(&[
+    "--diagnostic-format",
+    "json",
+    "proc",
+    "attach",
+    "original-process",
+    "--address",
+    &daemon.endpoint,
+    "--credential-file",
+    credential.to_str().unwrap(),
+  ]);
+  assert_eq!(output.status.code(), Some(255));
+  let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+  let resume =
+    diagnostic["checks"].as_array().unwrap().iter().find(|check| check["summary"].as_str().unwrap().starts_with("Resume")).unwrap();
+  let argv: Vec<&str> = resume["argv"].as_array().unwrap().iter().map(|value| value.as_str().unwrap()).collect();
+  assert!(argv.windows(2).any(|args| args == ["--address", &daemon.endpoint]));
+  assert!(argv.windows(2).any(|args| args == ["--credential-file", credential.to_str().unwrap()]));
+  assert!(!stderr(&output).contains("synthetic-direct-bearer"));
+  let resumed = home.run(&argv[1..]);
+  assert_eq!(resumed.status.code(), Some(7), "{}", stderr(&resumed));
+  assert_eq!(stdout(&resumed), "after\n");
 }
 
 #[test]

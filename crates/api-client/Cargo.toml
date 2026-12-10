@@ -27,6 +27,7 @@ tracing.workspace = true
 tokio-vsock.workspace = true
 
 [dev-dependencies]
+h2.workspace = true
 libc.workspace = true
 needy-core-executor.workspace = true
 tempfile.workspace = true
