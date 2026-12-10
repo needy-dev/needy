@@ -1,0 +1,85 @@
+//! Plain startup phases for launchers whose connector owns terminal progress.
+//! A timer lives only as long as its pending operation, never as a detached task.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub(crate) struct Startup {
+  enabled: bool,
+  interval: Duration,
+}
+
+impl Startup {
+  pub(crate) fn new(human: bool) -> Self {
+    let seconds = std::env::var("NEEDY_STARTUP_TICK_SECONDS")
+      .ok()
+      .and_then(|value| value.parse::<f64>().ok())
+      .filter(|value| value.is_finite() && *value > 0.0)
+      .unwrap_or(5.0);
+    Self {
+      enabled: human && !super::is_quiet() && std::env::var_os("NEEDY_STARTUP_PROGRESS").is_some_and(|value| value == "1"),
+      interval: Duration::from_secs_f64(seconds.max(0.01)),
+    }
+  }
+
+  pub(crate) fn enabled(&self) -> bool {
+    self.enabled
+  }
+
+  pub(crate) async fn wait<T, E>(&self, phase: &str, operation: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+    let since = Instant::now();
+    tracing::debug!(phase, "exec startup: beginning phase");
+    if self.enabled {
+      super::message(phase);
+    }
+    tokio::pin!(operation);
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + self.interval, self.interval);
+    let result = loop {
+      tokio::select! {
+        biased;
+        result = &mut operation => break result,
+        _ = timer.tick(), if self.enabled => {
+          super::message(format_args!("{phase}: still waiting ({:.1}s)", since.elapsed().as_secs_f64()));
+        }
+      }
+    };
+    tracing::debug!(phase, elapsed_ms = since.elapsed().as_millis(), failed = result.is_err(), "exec startup: phase finished");
+    if self.enabled && result.is_err() {
+      super::message(format_args!("{phase}: failed after {:.1}s", since.elapsed().as_secs_f64()));
+    }
+    result
+  }
+
+  pub(crate) async fn started(&self, flag: &AtomicBool) {
+    self.wait_flag("Waiting for remote process start confirmation", flag).await;
+  }
+
+  pub(crate) async fn first_output(&self, flag: &AtomicBool) {
+    self.wait_flag("Waiting for first process output", flag).await;
+  }
+
+  async fn wait_flag(&self, phase: &str, flag: &AtomicBool) {
+    if flag.load(Ordering::Acquire) {
+      return;
+    }
+    let result: Result<(), std::convert::Infallible> = self
+      .wait(phase, async {
+        while !flag.load(Ordering::Acquire) {
+          tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+      })
+      .await;
+    let Ok(()) = result;
+  }
+
+  pub(crate) fn ready(&self, tty: bool) {
+    if self.enabled {
+      // The relay has entered raw mode. CRLF leaves the next frame at column 0.
+      let carriage = if tty { "\r" } else { "" };
+      super::stderr_ln(format_args!("{carriage}needy: Remote process created; waiting for initial output.{carriage}"));
+    }
+    tracing::debug!("exec startup: remote process start confirmed");
+  }
+}

@@ -33,6 +33,8 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+  /// Hash the resolved profile, recipe, and effective image lock for runtime reuse.
+  Fingerprint { profile: PathBuf },
   /// List local named profiles and built-in profiles.
   Ls {
     /// Output format.
@@ -117,6 +119,10 @@ impl Row for Decision {
 
 pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
   match args.command {
+    Command::Fingerprint { profile } => {
+      outln!("{}", fingerprint(&ctx.profile_source(&profile)?)?)?;
+      Ok(0)
+    }
     Command::Ls { output } => {
       #[derive(Serialize)]
       struct ProfileRow {
@@ -199,6 +205,28 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
       }
     }
   }
+}
+
+fn fingerprint(source: &Source) -> Result<String> {
+  use sha2::{Digest, Sha256};
+  let resolved = needy_config::profile::resolve(source)?;
+  let mut hash = Sha256::new();
+  hash.update(resolved.yaml.as_bytes());
+  hash.update([0]);
+  hash.update(resolved.recipe_yaml.unwrap_or_default().as_bytes());
+  let image = resolved.image_file.as_deref().or(match source {
+    Source::File(path) => Some(path.as_path()),
+    _ => None,
+  });
+  if let Some(image) = image {
+    let lock = super::image::lockfile::path_for(image);
+    match std::fs::read(&lock) {
+      Ok(bytes) => hash.update(bytes),
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+      Err(error) => return Err(error).with_context(|| format!("cannot read image lock {}", lock.display())),
+    }
+  }
+  Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(super) fn entries(ctx: &Context) -> Result<Vec<(String, PathBuf, String)>> {
@@ -544,4 +572,25 @@ fn describe(fault: &Fault) -> String {
   ];
   parts.extend(triggers.into_iter().flatten());
   parts.join(", ")
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+  use super::*;
+
+  #[test]
+  fn inherited_environment_and_image_pins_change_the_runtime_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("parent.yaml");
+    let child = dir.path().join("child.yaml");
+    std::fs::write(&parent, "actor: {driver: macos-vz, env: {SHARED: one}}\n").unwrap();
+    std::fs::write(&child, "extends: parent.yaml\n").unwrap();
+    let source = Source::file(&child);
+    let first = fingerprint(&source).unwrap();
+    std::fs::write(&parent, "actor: {driver: macos-vz, env: {SHARED: two}}\n").unwrap();
+    let second = fingerprint(&source).unwrap();
+    assert_ne!(first, second);
+    std::fs::write(super::super::image::lockfile::path_for(&child), "version: 1\n").unwrap();
+    assert_ne!(second, fingerprint(&source).unwrap());
+  }
 }

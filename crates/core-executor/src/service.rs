@@ -116,6 +116,7 @@ fn stream_process(
         // terminal, has no meaning here.
         Some(
           exec_request::Payload::Start(_)
+          | exec_request::Payload::ActorStart(_)
           | exec_request::Payload::LimitedStart(_)
           | exec_request::Payload::Attach(_)
           | exec_request::Payload::ClipboardResponse(_),

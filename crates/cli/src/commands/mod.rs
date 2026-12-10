@@ -5,6 +5,7 @@
 pub mod client;
 pub mod config;
 pub mod daemon;
+mod environment;
 pub mod fs;
 pub mod image;
 pub mod proc;

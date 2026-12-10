@@ -122,6 +122,7 @@ pub(crate) struct Known {
 /// What the relay asks the instance for.
 enum Upstream {
   Start(needy_api_server::control::ExecSpec),
+  ActorStart(needy_api_server::control::ExecSpec),
   Attach {
     process: String,
     replay: bool,
@@ -323,9 +324,13 @@ impl Daemon {
 impl Processes for Daemon {
   async fn exec(&self, open: ExecOpen, input: Inputs) -> Result<Outputs, ControlError> {
     let requested = Instant::now();
+    let actor_start = matches!(&open, ExecOpen::ActorStart(_));
     let (run, relay, decided, upstream) = match open {
-      ExecOpen::Start(mut spec) => {
+      ExecOpen::Start(mut spec) | ExecOpen::ActorStart(mut spec) => {
         self.admit_work()?;
+        if actor_start && (spec.run.is_empty() || !spec.executor.is_empty() || !spec.runner.is_empty() || spec.origin != Origin::Cli) {
+          return Err(ControlError::Invalid("an actor program requires a run, CLI origin, and no executor or runner".into()));
+        }
         let origin = spec.origin;
         // The run comes from the start request, never from a lookup by
         // an empty ID.
@@ -339,6 +344,13 @@ impl Processes for Daemon {
         let mount = run.as_ref().and_then(|run| crate::sync::mount_instance(self, run, &spec));
         let synced = mount.is_some();
         let (instance, decided) = match &run {
+          Some(run) if actor_start => {
+            if run.tty.is_none() {
+              return Err(ControlError::Failed("actor programs require a run created with -t".into()));
+            }
+            let instance = run.terminal.get_or_try_init(|| actor::terminal(self, run)).await?.clone();
+            (instance, Vec::new())
+          }
           // A mount of a per-run copy runs on this machine, not on one of
           // the run's executors.
           Some(_) if let Some(instance) = mount => (instance?, Vec::new()),
@@ -360,7 +372,9 @@ impl Processes for Daemon {
           by: spec.by.clone(),
           argv: spec.argv.clone(),
           detach: Arc::new(AtomicBool::new(spec.detach)),
-          filter: if synced {
+          filter: if actor_start {
+            None
+          } else if synced {
             // The control host's `sftp-server` serves every path this
             // daemon's account can reach; the jail keeps the mount in its
             // per-run copy.
@@ -378,7 +392,12 @@ impl Processes for Daemon {
         if let Some(run) = &run {
           run.touch_activity();
         }
-        (run, relay, decided, Upstream::Start(spec))
+        let upstream = if actor_start {
+          Upstream::ActorStart(spec)
+        } else {
+          Upstream::Start(spec)
+        };
+        (run, relay, decided, upstream)
       }
       ExecOpen::Attach {
         process,
@@ -464,6 +483,7 @@ impl Processes for Daemon {
     );
     let open = async {
       match upstream {
+        Upstream::ActorStart(spec) => ExecStream::start_actor(executor, domain::proto_exec_start(spec)).await,
         Upstream::Start(spec) => {
           let start = domain::proto_exec_start(spec);
           match relay.instance.capacity() {
@@ -566,7 +586,7 @@ impl Processes for Daemon {
   async fn list(&self, run: &str, runner: &str) -> Result<Vec<ProcessInfo>, ControlError> {
     // An empty or unknown run lists every executor and connected runner;
     // the executors keep only the run's processes.
-    let instances: Vec<Arc<Instance>> = if !runner.is_empty() {
+    let mut instances: Vec<Arc<Instance>> = if !runner.is_empty() {
       if !run.is_empty() {
         return Err(ControlError::Invalid("name a run or a runner, not both".into()));
       }
@@ -586,6 +606,13 @@ impl Processes for Daemon {
         }
       }
     };
+    if runner.is_empty() {
+      for active in self.runs.live().into_iter().filter(|active| run.is_empty() || active.id == run) {
+        if let Some(terminal) = active.terminal.get() {
+          instances.push(terminal.clone());
+        }
+      }
+    }
     let request = ListProcessesRequest {
       run_id: run.to_string(),
       ..Default::default()
@@ -781,7 +808,11 @@ impl Relay {
     let record = store::ProcessRecord {
       id: process.to_string(),
       run: run.clone(),
-      instance: store::executor_instance(run, &self.instance.name),
+      instance: if self.instance.handle.driver == "actor" {
+        store::actor_instance(run)
+      } else {
+        store::executor_instance(run, &self.instance.name)
+      },
       origin: self.origin,
       state: store::ProcessState::Running,
       exit: None,

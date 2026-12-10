@@ -1041,7 +1041,7 @@ pub struct ExecAttach {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecRequest {
-    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof="exec_request::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub payload: ::core::option::Option<exec_request::Payload>,
 }
 /// Nested message and enum types in `ExecRequest`.
@@ -1076,6 +1076,12 @@ pub mod exec_request {
         /// to be staged in the actor's temporary directory.
         #[prost(message, tag="10")]
         StageFile(super::StageFileRequest),
+        /// Start an independent program inside an existing run's actor. A distinct
+        /// variant makes older control/guest services reject it before execution.
+        /// Only operator clients may request this; run_id is required and executor
+        /// and runner must be empty. The guest applies the actor's user and env.
+        #[prost(message, tag="11")]
+        ActorStart(super::ExecStart),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -4,7 +4,7 @@
 //! the faults chaos injected and the placement decision. Those formats live
 //! here, not in the executor relay.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 use base64::Engine;
@@ -56,6 +56,9 @@ pub struct Options {
   /// Start from an empty environment.
   #[arg(long)]
   clear_env: bool,
+  /// Read environment entries from a file; repeat to merge in order.
+  #[arg(long, value_name = "PATH")]
+  env_file: Vec<std::path::PathBuf>,
   /// Output format (`human`, `json`, or `ndjson`).
   #[arg(short = 'o', long, value_enum, default_value = "human")]
   output: Output,
@@ -87,6 +90,9 @@ pub struct RunArgs {
   /// Override the run's routing with this bound executor.
   #[arg(long)]
   executor: Option<String>,
+  /// Start an independent program inside this run's actor, using its user and environment.
+  #[arg(long, conflicts_with = "executor")]
+  actor: bool,
   #[command(flatten)]
   options: Options,
 }
@@ -95,6 +101,7 @@ enum Target {
   Run {
     run: Option<String>,
     executor: String,
+    actor: bool,
   },
   Outside {
     runner: String,
@@ -120,6 +127,7 @@ pub async fn run_in_run(args: RunArgs, ctx: &Context) -> Result<i32> {
     Target::Run {
       run: args.run,
       executor: args.executor.unwrap_or_default(),
+      actor: args.actor,
     },
     ctx,
   )
@@ -127,11 +135,14 @@ pub async fn run_in_run(args: RunArgs, ctx: &Context) -> Result<i32> {
 }
 
 async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
+  let startup =
+    output::startup::Startup::new(args.output == Output::Human && !matches!(ctx.diagnostic_format, crate::diagnostics::Format::Json));
   let detach_keys = relay::DetachKeys::parse(&args.detach_keys)?;
   let interactive = relay::interactive();
   let tty = (args.tty || (interactive && !args.no_tty)) && args.output == Output::Human;
   let window = tty.then(relay::window);
-  let mut env: HashMap<String, String> = args.env.into_iter().collect();
+  let mut env = startup.wait("Reading command environment", async { crate::commands::environment::read(&args.env_file) }).await?;
+  env.extend(args.env);
   // The terminal's type and color support go with it; the executor replaces
   // a `TERM` it has no terminfo entry for.
   if tty {
@@ -143,13 +154,22 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   }
   let forward_stdin = !(args.no_stdin || args.detach);
   let progress = output::Progress::new(args.output == Output::Human && ctx.connection_feedback(), "Connecting for command execution");
-  let selected = crate::connection::resolve(ctx)?;
-  let connection = selected.connect().await?;
-  let (run, runner, executor) = match target {
-    Target::Run { run, executor } => (crate::runs::select(&connection, run, ctx).await?, String::new(), executor),
-    Target::Outside { runner, executor } => (String::new(), runner, executor),
+  let selected = startup.wait("Resolving control connection configuration", async { crate::connection::resolve(ctx) }).await?;
+  let connection = startup.wait("Connecting to control service", selected.connect()).await?;
+  let (run, runner, executor, actor) = match target {
+    Target::Run {
+      run,
+      executor,
+      actor,
+    } => (
+      startup.wait("Resolving target shared environment", crate::runs::select(&connection, run, ctx)).await?,
+      String::new(),
+      executor,
+      actor,
+    ),
+    Target::Outside { runner, executor } => (String::new(), runner, executor, false),
   };
-  if let Some(execution) = selected.execution((!run.is_empty()).then(|| run.clone()))? {
+  if !actor && let Some(execution) = selected.execution((!run.is_empty()).then(|| run.clone()))? {
     env.entry(crate::connection::EXECUTION_CONTEXT.into()).or_insert(execution);
   }
   let start = ExecStart {
@@ -168,7 +188,22 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
     search_path_if_missing: false,
   };
   progress.message("Opening command stream");
-  let opened = ExecStream::start(&connection, start).await;
+  let opened = startup
+    .wait(
+      if actor {
+        "Requesting independent actor process"
+      } else {
+        "Requesting command execution"
+      },
+      async {
+        if actor {
+          ExecStream::start_actor(&connection, start).await
+        } else {
+          ExecStream::start(&connection, start).await
+        }
+      },
+    )
+    .await;
   // Refusals can render JSON/events themselves, and a successful stream may
   // already contain child output. Neither shares the terminal with progress.
   progress.finish();
@@ -181,14 +216,42 @@ async fn execute(args: Options, target: Target, ctx: &Context) -> Result<i32> {
   }
   match args.output {
     Output::Human => {
+      let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let output_received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
       let options = relay::Options {
         tty,
         stdin: forward_stdin,
         // Detach keys are read from a terminal only; piped input is data.
         detach_keys: detach_keys.filter(|_| tty),
+        clipboard: if actor && tty {
+          relay::ClipboardMode::Images
+        } else {
+          relay::ClipboardMode::Off
+        },
+        paste_files: actor && tty,
+        started: Some(started.clone()),
+        output_received: Some(output_received.clone()),
         ..relay::Options::default()
       };
-      status(relay::run(stream, options).await, ctx)
+      let running = relay::run(stream, options);
+      tokio::pin!(running);
+      let relayed = if startup.enabled() {
+        tokio::select! {
+          result = &mut running => result,
+          () = startup.started(&started) => {
+            if !output_received.load(std::sync::atomic::Ordering::Acquire) {
+              startup.ready(tty);
+            }
+            tokio::select! {
+              result = &mut running => result,
+              () = startup.first_output(&output_received) => running.await,
+            }
+          }
+        }
+      } else {
+        running.await
+      };
+      status(relayed, ctx)
     }
     Output::Json | Output::Ndjson => {
       let _forward = relay::Forward::start(stream.input(), forward_stdin, false);

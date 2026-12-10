@@ -63,7 +63,8 @@ pub fn clipboard_main(tool: crate::terminal::ClipboardTool) -> ! {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let mut stdout = std::io::stdout().lock();
   let mut stderr = std::io::stderr().lock();
-  let code = crate::terminal::shim::run(tool, &args, Path::new(crate::terminal::CLIPBOARD_SOCKET), &mut stdout, &mut stderr);
+  let socket = std::env::var_os(crate::terminal::sessions::SOCKET_ENV).unwrap_or_else(|| crate::terminal::CLIPBOARD_SOCKET.into());
+  let code = crate::terminal::shim::run(tool, &args, Path::new(&socket), &mut stdout, &mut stderr);
   std::process::exit(code)
 }
 

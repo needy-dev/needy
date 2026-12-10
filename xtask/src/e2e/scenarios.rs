@@ -50,6 +50,7 @@ pub fn run(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
     Scenario::Network(net) => network(env, cell, net, checks),
     Scenario::Identity => identity(env, cell, checks),
     Scenario::Terminal => terminal(env, cell, checks),
+    Scenario::ActorPrograms => actor_programs(env, cell, checks),
     Scenario::FakeAgent => fake_agent(env, cell, checks),
     Scenario::Runner(at) => runner(env, cell, at, checks),
     Scenario::ClientExecution(at) => super::client::run(env, cell, at, checks),
@@ -1028,6 +1029,92 @@ if [ -t 0 ]; then echo "E2E tty=yes"; else echo "E2E tty=no"; fi
 echo "E2E size=$(stty size)"
 printf 'E2E-PROMPT2> '; read line2; echo "E2E got2=$line2"
 exit 6"#;
+
+fn actor_programs(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
+  let mut actor = actor(&env.ctx.host.image_names, cell, "echo E2E-READY; while :; do sleep 3600; done");
+  actor["env"] = json!({"SHARED_BASE": "actor"});
+  let profile = env.profile(&json!({"user": user(cell), "actor": actor}))?;
+  let id = runs::create(env, &profile, &["-t"])?;
+  let script =
+    "echo E2E-$PROJECT-READY; read value; printf 'E2E value=%s:%s:%s:%s\\n' \"$PROJECT\" \"$value\" \"$SHARED_BASE\" \"$(id -u)\"; exit 7";
+  let mut first = env.term(&[
+    "run",
+    "exec",
+    &id,
+    "--actor",
+    "-t",
+    "-e",
+    "PROJECT=one",
+    "--",
+    "sh",
+    "-c",
+    script,
+  ])?;
+  first.expect("E2E-one-READY", STEP)?;
+  let mut second = env.term(&[
+    "run",
+    "exec",
+    &id,
+    "--actor",
+    "-t",
+    "-e",
+    "PROJECT=two",
+    "--",
+    "sh",
+    "-c",
+    script,
+  ])?;
+  second.expect("E2E-two-READY", STEP)?;
+  second.send("second-input\n")?;
+  second.expect("E2E value=two:second-input:actor:1000", STEP)?;
+  checks.eq("second actor program has its own exit", 7, second.wait(STEP)?);
+  first.send("first-input\n")?;
+  first.expect("E2E value=one:first-input:actor:1000", STEP)?;
+  checks.eq("first actor program survived second exit", 7, first.wait(STEP)?);
+  checks.eq("the shared actor is still running", "running", runs::state(&runs::row(env, &id)?));
+
+  // ssh-agent and ssh-add (openssh-client, required by sshfs in actor-userland)
+  // exercise a real Unix socket without installing a test-only guest runtime.
+  let server = env.needy(
+    &[
+      "run",
+      "exec",
+      &id,
+      "--actor",
+      "-d",
+      "--",
+      "ssh-agent",
+      "-D",
+      "-a",
+      "/tmp/needy-shared-agent.sock",
+    ],
+    STEP,
+  )?;
+  checks.check("an independent actor socket server starts", server.ok(), server.brief());
+  let listed = env.needy(&["proc", "ls", "--run", &id, "-o", "json"], STEP)?;
+  checks.check("detached actor programs are discoverable", listed.ok() && listed.stdout.contains(server.stdout.trim()), listed.brief());
+  let forbidden = env.needy(
+    &[
+      "run", "exec", &id, "--actor", "-T", "--cwd", "/root", "--", "pwd",
+    ],
+    STEP,
+  )?;
+  checks.check("actor cwd is entered after dropping root", forbidden.code.is_some_and(|code| code != 0), forbidden.brief());
+  let socket = env.needy(&["run", "exec", &id, "--actor", "-T", "--", "sh", "-c",
+    "for i in $(seq 1 50); do [ -S /tmp/needy-shared-agent.sock ] && break; sleep .1; done; SSH_AUTH_SOCK=/tmp/needy-shared-agent.sock ssh-add -l"], STEP)?;
+  checks.check(
+    "another actor process completes Unix socket IPC",
+    socket.code == Some(1) && socket.stdout.contains("The agent has no identities"),
+    socket.brief(),
+  );
+  if server.ok() {
+    let stopped = env.needy(&["proc", "kill", server.stdout.trim()], STEP)?;
+    checks.check("the socket server can be stopped independently", stopped.ok(), stopped.brief());
+  }
+  let (row, _) = end_run(env, &id, End::Stop, checks, env.ctx.timeout)?;
+  check_ended(checks, End::Stop, &row, 0);
+  Ok(())
+}
 
 const STEP: Duration = Duration::from_secs(60);
 /// The detach key `ctrl-]`.

@@ -354,6 +354,8 @@ pub enum Scenario {
   Identity,
   /// The terminal modes with a program that reads a line.
   Terminal,
+  /// Independent programs and Unix socket IPC inside one long-lived actor.
+  ActorPrograms,
   /// What agents do without an account: nested config under the home,
   /// routed shells, input on a terminal, waiting to be stopped, and its
   /// login kept across two runs.
@@ -396,6 +398,7 @@ impl Cell {
       | Scenario::Image
       | Scenario::ImageFeature
       | Scenario::Terminal
+      | Scenario::ActorPrograms
       | Scenario::Tui(_)
       | Scenario::Network(_)
       | Scenario::Workspace(Workspace::Host) => None,
@@ -430,6 +433,7 @@ impl Cell {
       Scenario::Network(net) => format!("{driver}/network/{}", net.name()),
       Scenario::Identity => format!("{driver}/identity/user={},executor={executor}", self.user.name()),
       Scenario::Terminal => format!("{driver}/terminal/mode={}", self.terminal.name()),
+      Scenario::ActorPrograms => format!("{driver}/actor-programs"),
       Scenario::FakeAgent => format!("{driver}/fake-agent"),
       Scenario::Runner(RunnerAt::Local(transport)) => format!("{driver}/runner/at=local,transport={}", transport.name()),
       Scenario::Runner(at) => format!("{driver}/runner/at={}", at.name()),
@@ -611,6 +615,7 @@ pub fn cells() -> Vec<Cell> {
         ..cell(Scenario::Terminal)
       });
     }
+    cells.push(cell(Scenario::ActorPrograms));
     cells.push(Cell {
       terminal: Terminal::Later,
       end: End::Stop,

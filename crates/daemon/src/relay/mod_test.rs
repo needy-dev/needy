@@ -796,6 +796,12 @@ async fn daemon_relay_forwards_stage_file_and_clipboard_bridge_to_actor_terminal
     Ok::<_, std::io::Error>(stream)
   });
   let service = TerminalService {
+    sessions: needy_core_actor::terminal::sessions::Sessions::new(
+      started.dir.path().join("sessions"),
+      started.dir.path().join("paste-sessions"),
+      None,
+    ),
+    programs: None,
     processes: ExecutorService {
       host: host.clone(),
       name: "actor".into(),

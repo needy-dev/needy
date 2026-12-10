@@ -66,6 +66,12 @@ impl ExecStream {
     Self::open(executor, exec_request::Payload::Start(start)).await
   }
 
+  /// Starts an independent program in a running actor. Older services reject
+  /// this request instead of routing it to an executor.
+  pub async fn start_actor(executor: &dyn Executor, start: ExecStart) -> Result<Self> {
+    Self::open(executor, exec_request::Payload::ActorStart(start)).await
+  }
+
   /// Starts a capacity-limited command on its process owner. A separate
   /// request variant makes services without admission support fail before spawn.
   pub async fn start_limited(executor: &dyn Executor, start: needy_api_proto::v1::LimitedExecStart) -> Result<Self> {

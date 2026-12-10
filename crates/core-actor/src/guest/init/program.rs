@@ -260,16 +260,8 @@ pub(super) async fn run_on_terminal(
   // Init, started again as a plain process, switches to the user and runs
   // the program (see `as_user`): the process host starts programs as
   // itself, and the terminal must be the program's controlling terminal.
-  let mut argv = vec![
-    init.display().to_string(),
-    crate::contract::INIT_ARG.into(),
-    AS_USER.into(),
-    user.uid.to_string(),
-    user.gid.to_string(),
-    user_groups(&user).iter().map(|g| g.to_string()).collect::<Vec<_>>().join(","),
-    gate_path,
-    "--".into(),
-  ];
+  let mut argv = spec_wrapper(&init, &user);
+  argv.extend([gate_path, "--".into()]);
   argv.extend(config.command.iter().cloned());
   let spec = Spec {
     argv,
@@ -329,6 +321,21 @@ pub(super) async fn run_on_terminal(
     }
   }
   let service = TerminalService {
+    sessions: crate::terminal::sessions::Sessions::new("/run/needy/sessions".into(), PASTE_DIR.into(), Some((user.uid, user.gid))),
+    programs: Some(crate::terminal::programs::Programs {
+      wrapper: {
+        let mut wrapper = spec_wrapper(&init, &user);
+        wrapper.push(String::new());
+        wrapper.push("--".into());
+        wrapper
+      },
+      env: environment(config, home).into_iter().collect(),
+      cwd: if config.cwd.is_empty() {
+        home.into()
+      } else {
+        config.cwd.clone()
+      },
+    }),
     processes: ExecutorService {
       host: host.clone(),
       name: "actor".into(),
@@ -427,6 +434,17 @@ fn bind_for_daemon(path: &std::path::Path, uid: u32, gid: u32) -> Result<tokio::
 /// ARGS…`, `GROUPS` the supplementary group IDs, comma-separated.
 pub(super) const AS_USER: &str = "--as-user";
 
+fn spec_wrapper(init: &std::path::Path, user: &needy_api_proto::v1::GuestUser) -> Vec<String> {
+  vec![
+    init.display().to_string(),
+    crate::contract::INIT_ARG.into(),
+    AS_USER.into(),
+    user.uid.to_string(),
+    user.gid.to_string(),
+    user_groups(user).iter().map(|g| g.to_string()).collect::<Vec<_>>().join(","),
+  ]
+}
+
 /// The supplementary groups of the run's user, from the group file init
 /// already wrote for it (`account::apply`); none when it cannot be read.
 fn user_groups(user: &needy_api_proto::v1::GuestUser) -> Vec<nix::unistd::Gid> {
@@ -501,6 +519,9 @@ pub(super) fn as_user(args: &[String]) -> anyhow::Error {
       gate.read_exact(&mut ready).context("the start gate ended before an attach subscribed")?;
     }
     switch_user(parsed.uid, parsed.gid, &parsed.groups).context("cannot switch to the user")?;
+    if let Some(cwd) = std::env::var_os(crate::terminal::programs::CWD_ENV) {
+      std::env::set_current_dir(cwd).context("cannot enter the actor program's directory as its user")?;
+    }
     let argv: Vec<std::ffi::CString> = parsed.argv.iter().map(|a| std::ffi::CString::new(a.as_str())).collect::<Result<_, _>>()?;
     // In a container the program's file may be a shim; its real file
     // starts it, so the driving program itself is never routed.

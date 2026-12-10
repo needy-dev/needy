@@ -18,6 +18,39 @@ fn start(argv: &[&str]) -> ExecStart {
 }
 
 #[tokio::test]
+async fn an_actor_program_requires_operator_access_and_an_explicit_run() {
+  for caller in [Caller::Operator, Caller::Actor { run: "s1".into() }] {
+    let served = serve(caller.clone()).await;
+    let result = ExecStream::start_actor(&served.client, start(&["cat"])).await;
+    if caller.is_operator() {
+      assert_eq!(result.unwrap().run(Some(b"actor".to_vec())).await.unwrap().stdout, b"actor");
+    } else {
+      assert_eq!(result.err().unwrap().kind(), Kind::Denied);
+      assert!(served.fake.calls().is_empty());
+    }
+  }
+  let served = serve(Caller::Operator).await;
+  for request in [
+    ExecStart {
+      run_id: String::new(),
+      ..start(&["true"])
+    },
+    ExecStart {
+      executor: "local".into(),
+      ..start(&["true"])
+    },
+    ExecStart {
+      runner: "remote".into(),
+      ..start(&["true"])
+    },
+  ] {
+    let result = ExecStream::start_actor(&served.client, request).await;
+    assert_eq!(result.err().unwrap().kind(), Kind::Invalid);
+  }
+  assert!(served.fake.calls().is_empty());
+}
+
+#[tokio::test]
 async fn an_exec_carries_input_to_the_daemon_and_output_back() {
   let served = serve(Caller::Operator).await;
 

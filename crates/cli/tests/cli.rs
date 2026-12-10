@@ -15,6 +15,9 @@ mod env_files;
 #[path = "cli/attachments.rs"]
 mod attachments;
 
+#[path = "cli/startup.rs"]
+mod startup;
+
 #[path = "cli/resume.rs"]
 mod resume;
 

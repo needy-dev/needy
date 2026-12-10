@@ -9,6 +9,8 @@
 
 pub mod attachments;
 pub mod clipboard;
+pub mod programs;
+pub mod sessions;
 pub mod shim;
 
 use std::sync::Arc;
@@ -44,6 +46,9 @@ pub const PASTE_DIR: &str = "/tmp/needy-paste";
 /// - route `ClipboardRequest` / `ClipboardResponse` through [`ClipboardHub`]
 ///   for writable clipboard-capable clients.
 pub struct TerminalService {
+  pub sessions: sessions::Sessions,
+  /// Present only in guest init; test terminals may omit it.
+  pub programs: Option<programs::Programs>,
   pub processes: ExecutorService,
   pub start: Arc<Notify>,
   pub clipboard: Arc<ClipboardHub>,
@@ -56,21 +61,41 @@ impl ProcessService for TerminalService {
 
   async fn exec(&self, request: Request<Streaming<ExecRequest>>) -> Result<Response<Self::ExecStream>, Status> {
     let mut inbound = request.into_inner();
-    let first = inbound.message().await?.ok_or_else(|| Status::invalid_argument("empty request stream"))?;
+    let mut first = inbound.message().await?.ok_or_else(|| Status::invalid_argument("empty request stream"))?;
+    let actor_start = matches!(&first.payload, Some(exec_request::Payload::ActorStart(_)));
+    let session = match &first.payload {
+      Some(exec_request::Payload::ActorStart(_)) => Some(self.sessions.create()?),
+      Some(exec_request::Payload::Attach(attach)) => self.sessions.get(&attach.process_id),
+      _ => None,
+    };
+    let notify_start =
+      matches!(&first.payload, Some(exec_request::Payload::Attach(attach)) if self.sessions.get(&attach.process_id).is_none());
+    first.payload = match first.payload.take() {
+      Some(exec_request::Payload::ActorStart(start)) => {
+        let programs = self.programs.as_ref().ok_or_else(|| Status::failed_precondition("this terminal does not support actor programs"))?;
+        let mut start = programs.prepare(start)?;
+        start.env.insert(sessions::SOCKET_ENV.into(), session.as_ref().unwrap().socket.display().to_string());
+        Some(exec_request::Payload::Start(start))
+      }
+      other => other,
+    };
     let (read_only, clipboard_enabled) = match &first.payload {
       Some(exec_request::Payload::Attach(attach)) => (attach.read_only, attach.clipboard && !attach.read_only),
+      Some(exec_request::Payload::Start(start)) if actor_start => (false, start.tty.is_some() && !start.detach),
       _ => (false, false),
     };
 
     let (sideband_tx, mut sideband_rx) = mpsc::channel::<ExecResponse>(32);
+    let selected_clipboard = session.as_ref().map_or_else(|| self.clipboard.clone(), |session| session.clipboard.clone());
+    let selected_attachments = session.as_ref().map_or_else(|| self.attachments.clone(), |session| session.attachments.clone());
     let seat = if clipboard_enabled {
-      Some(self.clipboard.register(sideband_tx.clone()))
+      Some(selected_clipboard.register(sideband_tx.clone()))
     } else {
       None
     };
     let seat_id = seat.as_ref().map(ClipboardSeat::id);
-    let clipboard = self.clipboard.clone();
-    let attachments = self.attachments.clone();
+    let clipboard = selected_clipboard;
+    let attachments = selected_attachments;
     let sideband_for_in = sideband_tx.clone();
     let rest = stream::unfold(
       (inbound, seat_id, clipboard, attachments, sideband_for_in, read_only),
@@ -148,7 +173,11 @@ impl ProcessService for TerminalService {
 
     let chained = stream::once(async move { Ok(first) }).chain(rest);
     let mut base = self.processes.open(Box::pin(chained)).await?;
-    self.start.notify_one();
+    if notify_start {
+      self.start.notify_one();
+    }
+    let sessions = self.sessions.clone();
+    let host = self.processes.host.clone();
 
     // Merge the process's output stream with this client's private sideband
     // (`ClipboardRequest` and `StageFileResponse`). Holding `seat` solely in
@@ -170,6 +199,14 @@ impl ProcessService for TerminalService {
             }) = item
             {
               started.supports_stage_file = true;
+              if actor_start && let Some(session) = &session {
+                sessions.insert(started.process_id.clone(), session.clone());
+                if let Some(process) = host.get(&started.process_id) {
+                  let sessions = sessions.clone();
+                  let id = started.process_id.clone();
+                  tokio::spawn(async move { process.wait().await; sessions.remove(&id); });
+                }
+              }
             }
             if out_tx.send(item).await.is_err() {
               break;
