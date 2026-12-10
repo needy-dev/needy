@@ -3,6 +3,7 @@
 pub(crate) mod attach;
 pub(crate) mod exec;
 mod kill;
+mod osc7577;
 mod ps;
 
 use crate::cli::{ConnectionArgs, Context};

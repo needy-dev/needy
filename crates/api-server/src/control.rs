@@ -623,6 +623,42 @@ pub struct Started {
   pub supports_stage_file: bool,
 }
 
+/// Execution state reported by a program via OSC 7501 (Program Status Protocol).
+///
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramState {
+  Idle,
+  Working,
+  Done,
+  Blocked,
+  Error,
+}
+
+/// Reason a program is waiting for user input when [`ProgramState::Blocked`].
+///
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedKind {
+  Permission,
+  Question,
+  Auth,
+}
+
+/// A structured program status record reported via OSC 7501.
+///
+/// Reference: <https://www.superlogical.com/rex/docs/build/program-status>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatus {
+  pub id: Option<String>,
+  pub state: ProgramState,
+  pub kind: Option<BlockedKind>,
+  pub progress: Option<u8>,
+  pub app: Option<String>,
+  pub title: Option<String>,
+  pub msg: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
   pub process: String,
@@ -642,6 +678,8 @@ pub struct ProcessInfo {
   pub last_activity_ms: i64,
   /// Older native owners omit this; endpoints without held processes set false.
   pub attachable: Option<bool>,
+  /// Active OSC 7501 program status records in recency order (oldest to newest).
+  pub program_status: Vec<ProgramStatus>,
 }
 
 #[async_trait::async_trait]

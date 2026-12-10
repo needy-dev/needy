@@ -7,8 +7,8 @@ use std::time::Duration;
 use futures_util::{Stream, StreamExt as _};
 use needy_api_proto::v1::process_service_server::ProcessService;
 use needy_api_proto::v1::{
-  ExecExited, ExecRequest, ExecResponse, ExecStarted, KillProcessRequest, KillProcessResponse, ListProcessesRequest, ListProcessesResponse,
-  ProcessInfo, TermFallback, exec_request, exec_response,
+  BlockedKind, ExecExited, ExecRequest, ExecResponse, ExecStarted, KillProcessRequest, KillProcessResponse, ListProcessesRequest,
+  ListProcessesResponse, ProcessInfo, ProgramState, ProgramStatus, TermFallback, exec_request, exec_response,
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -353,6 +353,31 @@ fn to_response(event: &Output) -> ExecResponse {
   }
 }
 
+fn proto_program_status(status: crate::process::ProgramStatus) -> ProgramStatus {
+  let state = match status.state {
+    crate::process::ProgramState::Idle => ProgramState::Idle,
+    crate::process::ProgramState::Working => ProgramState::Working,
+    crate::process::ProgramState::Done => ProgramState::Done,
+    crate::process::ProgramState::Blocked => ProgramState::Blocked,
+    crate::process::ProgramState::Error => ProgramState::Error,
+  };
+  let kind = match status.kind {
+    Some(crate::process::BlockedKind::Permission) => BlockedKind::Permission,
+    Some(crate::process::BlockedKind::Question) => BlockedKind::Question,
+    Some(crate::process::BlockedKind::Auth) => BlockedKind::Auth,
+    None => BlockedKind::Unspecified,
+  };
+  ProgramStatus {
+    id: status.id,
+    state: state.into(),
+    kind: kind.into(),
+    progress: status.progress.map(u32::from),
+    app: status.app,
+    title: status.title,
+    msg: status.msg,
+  }
+}
+
 fn info(proc: &Proc, executor: &str) -> ProcessInfo {
   let exit = proc.exit();
   ProcessInfo {
@@ -375,6 +400,7 @@ fn info(proc: &Proc, executor: &str) -> ProcessInfo {
     title: proc.title(),
     last_activity_ms: proc.last_activity_ms(),
     attachable: Some(true),
+    program_status: proc.program_status().into_iter().map(proto_program_status).collect(),
   }
 }
 

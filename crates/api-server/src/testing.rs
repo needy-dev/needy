@@ -300,6 +300,7 @@ impl Processes for Fake {
       title: None,
       last_activity_ms: 0,
       attachable: Some(true),
+      program_status: Vec::new(),
     }])
   }
 
