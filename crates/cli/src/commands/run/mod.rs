@@ -90,6 +90,18 @@ enum Command {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<String>,
   },
+  /// Inspect one run directly by ID, name or unique prefix.
+  Get {
+    run: String,
+    /// Return JSON null (or an empty table) when the run does not exist.
+    #[arg(long)]
+    missing_ok: bool,
+    /// Consider only creating or running instances.
+    #[arg(long)]
+    live_only: bool,
+    #[arg(short = 'o', long, value_enum, default_value_t)]
+    output: OutputFormat,
+  },
   /// List runs, including stopped and failed ones.
   ///
   /// Includes runs preserved across control-plane restarts. An executor that no
@@ -422,6 +434,48 @@ pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
         return attach(&selection, run.run_id, true, false, &detach_keys, clipboard.into(), !no_paste_files, ctx).await;
       }
       outln!("{}", run.run_id)?;
+    }
+    Command::Get {
+      run,
+      missing_ok,
+      live_only,
+      output: format,
+    } => {
+      let connection = ctx.connect().await?;
+      let found = match connection
+        .runs()
+        .get_run(v1::GetRunRequest {
+          run_id: run.clone(),
+        })
+        .await
+        .map_err(fail)
+      {
+        Ok(reply) => Some(reply.into_inner().run.context("GetRun returned no run")?),
+        Err(error) if missing_ok && error.kind() == needy_api_client::Kind::NotFound => None,
+        Err(error) if live_only && error.diagnostic().is_some_and(|d| d.reason == "run.ambiguous") => {
+          // GetRun prefers live names. With none live, several ended runs
+          // can share a name. Only this ambiguous cold path needs history.
+          let listed = connection.runs().list_runs(ListRunsRequest {}).await.map_err(fail)?.into_inner();
+          let mut matches = listed.runs.into_iter().filter(|r| {
+            matches!(v1::RunState::try_from(r.state), Ok(v1::RunState::Creating | v1::RunState::Running))
+              && (r.run_id.starts_with(&run) || r.name == run)
+          });
+          let first = matches.next();
+          if matches.next().is_some() {
+            return Err(error.into());
+          }
+          first
+        }
+        Err(error) => return Err(error.into()),
+      };
+      let row = found.map(RunRow::try_from).transpose()?.filter(|r| !live_only || matches!(r.state.as_str(), "creating" | "running"));
+      if row.is_none() && !missing_ok {
+        return Err(crate::diagnostics::Error::new("run.not_found", format!("No live run {run}")).into());
+      }
+      match format {
+        OutputFormat::Json => outln!("{}", serde_json::to_string_pretty(&row)?)?,
+        OutputFormat::Table => output::print(format, &row.into_iter().collect::<Vec<_>>())?,
+      }
     }
     Command::Ls { output: format } => {
       let progress = output::Progress::new(matches!(format, OutputFormat::Table) && ctx.connection_feedback(), "Fetching runs...");
