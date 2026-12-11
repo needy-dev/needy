@@ -123,8 +123,18 @@ pub(crate) fn launch() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn worker(path: &Path, metadata_only: bool) -> anyhow::Result<()> {
+  use std::os::unix::fs::MetadataExt;
   use std::os::unix::process::CommandExt;
   use std::time::{Duration, Instant};
+  // Only init's private namespace may be cleaned up. Reject arbitrary argv
+  // paths before reading their configuration or deleting anything.
+  anyhow::ensure!(
+    path.parent() == Some(Path::new("/run/needy/tmp"))
+      && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("query-cache-") && name.len() > 12),
+    "invalid startup namespace"
+  );
+  let metadata = std::fs::symlink_metadata(path)?;
+  anyhow::ensure!(metadata.is_dir() && metadata.uid() == nix::unistd::Uid::effective().as_raw(), "invalid startup namespace owner");
   let options: Options = serde_json::from_slice(&std::fs::read(path.join("options.json"))?)?;
   anyhow::ensure!(options.valid(), "invalid startup warmup configuration");
   let started = Instant::now();
