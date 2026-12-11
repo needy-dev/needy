@@ -276,12 +276,11 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
   } else {
     relaying.await
   };
-  if matches!(&result, Ok(relay::Ended::Exited(exit)) if exit.signal.is_empty()) {
-    if let Some(lease) = &lease
-      && let Some(record) = capture.lock().unwrap().finish()
-    {
-      let _ = lease.store(&record);
-    }
+  if matches!(&result, Ok(relay::Ended::Exited(exit)) if exit.signal.is_empty())
+    && let Some(lease) = &lease
+    && let Some(record) = capture.lock().unwrap().finish()
+  {
+    let _ = lease.store(&record);
   }
   if !eligible && let Some(cache) = &cache {
     let _ = cache.invalidate();
