@@ -37,3 +37,13 @@ Behavior tests and compiler checks are supporting evidence; live guest measureme
 Initial nonterminal profile entries do not yet use this wrapper. NOTICE: extending their separate user/environment boundary is deferred until requested; a profile-wide environment variable must not be read as support for every entry path.
 
 Cancellation uses the executor stream's canonical `SIGKILL` name and waits briefly for its exit. A disconnected transport can leave the remote outcome unknown; diagnostics report that condition, and there is no automatic retry. The namespace has an absolute expiry checked on every acquisition, independent of worker cleanup.
+
+## Verification record
+
+The final implementation passed macOS `make check` and `make test` with the file limit raised to 4096. The Linux ARM64 musl guest built with the available Rust 1.100.1 Docker toolchain; the pinned toolchain download stalled, so it is not reported as a successful pinned-toolchain guest build. Linux cache/startup/proxy regression tests also passed on a compatible backport of these modules.
+
+A live macOS-vz actor with a macOS executor confirmed preexecution followed by a cache hit, concurrent-miss sharing, exit-code-1/stderr replay, write invalidation, TTL refresh and stdin bypass. One Git-version query sample took roughly 140 ms without a warm result and 40 ms on a hit; this is a single-query observation, not an overall startup speed claim. Whole interactive-program startup remained variable, so defaults stay disabled. The timeout probe observed the routed test process disappear and the entry program exit normally; exit acknowledgement timed out in that sample and was correctly reported as unknown rather than cached or retried.
+
+A fresh read-only review found operational setup failure, recursive-capture bypass, and remote cancellation defects. Regression probes reproduced the failures before the fixes. The final worker explicitly enters the existing proxy; temporary setup failures allow entry; cancellation uses the executor stream's canonical signal name. Absolute namespace expiry also prevents a dead cleanup worker from extending result reuse. A read-only `/tmp` fixture verified that diagnostics still work on actor-private tmpfs.
+
+These are compilation, automated-test and isolated live-probe evidence levels. The feature has not replaced guests in existing daily VMs, and no broad cross-platform support or overall startup improvement is claimed.
