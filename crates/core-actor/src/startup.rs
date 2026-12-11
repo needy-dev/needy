@@ -102,7 +102,7 @@ pub(crate) fn launch() -> anyhow::Result<()> {
       std::env::set_var("NEEDY_QUERY_CACHE", serde_json::to_string(settings)?);
     }
     if options.diagnostics {
-      let log = Path::new("/tmp").join(format!("needy-startup-{}.jsonl", path.file_name().unwrap().to_string_lossy()));
+      let log = Path::new("/run/needy/tmp").join(format!("needy-startup-{}.jsonl", path.file_name().unwrap().to_string_lossy()));
       std::env::set_var("NEEDY_QUERY_CACHE_LOG", log);
     }
   }
