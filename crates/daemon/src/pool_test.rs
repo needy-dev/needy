@@ -203,3 +203,93 @@ async fn a_linux_container_executor_is_never_created_on_a_runner_site() {
 
   assert_eq!(error, "runner mac cannot create linux-container executors yet");
 }
+
+// ROOT CAUSE:
+//
+// If an executor used `endpoint:` (RBEP), `Pool::create` previously hardcoded
+// `home` to `String::new()` because RBEP `Welcome` carries no home directory.
+// As a result, `~` stayed unexpanded in `workspace`, `path_map`, and
+// `host_fs` `DEFAULT_EXCLUDES` (silently failing to exclude `~/.claude`,
+// `~/.claude.json`, `~/.ssh`, etc.).
+//
+// The fix probes `$HOME` over RBEP `exec` when the session opens and expands
+// `workspace`, `path_map`, and `host_fs` excludes against the resolved home.
+#[tokio::test]
+async fn an_endpoint_executor_probes_home_and_expands_workspace_path_map_and_default_excludes() {
+  use boxide_rbep::{ServerConfig, Session};
+  use needy_api_client::proto::rbep::v1::{self as rbep, frame};
+  use needy_config::profile::HostFs;
+
+  let dir = tempfile::tempdir().unwrap();
+  let sock = dir.path().join("rbep.sock");
+  let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+  let server_task = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.unwrap();
+    let cfg = ServerConfig::new().with_capabilities(vec!["exec".into(), "fs".into()]);
+    let session = Session::accept(stream, cfg).await.unwrap();
+    let incoming = session.accept_stream().await.unwrap();
+    let rbep::stream_open::Kind::Exec(exec_start) = incoming.open else {
+      panic!("expected exec stream for home probe");
+    };
+    assert_eq!(exec_start.argv, ["/bin/sh", "-c", "printf %s \"$HOME\""]);
+    incoming
+      .stream
+      .sender
+      .send(frame::Body::ExecOutput(rbep::ExecOutput {
+        offset: 0,
+        body: Some(rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 42,
+          process: String::new(),
+        })),
+      }))
+      .await
+      .unwrap();
+    incoming
+      .stream
+      .sender
+      .send(frame::Body::ExecOutput(rbep::ExecOutput {
+        offset: 0,
+        body: Some(rbep::exec_output::Body::Stdout(b"/Users/alice".to_vec())),
+      }))
+      .await
+      .unwrap();
+    incoming
+      .stream
+      .sender
+      .send(frame::Body::ExecOutput(rbep::ExecOutput {
+        offset: 0,
+        body: Some(rbep::exec_output::Body::Exited(rbep::ExecExited {
+          status: Some(rbep::exec_exited::Status::Code(0)),
+        })),
+      }))
+      .await
+      .unwrap();
+    incoming.stream.sender.close(rbep::StatusCode::Ok, "");
+    // Keep session alive until the client finishes acquiring.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    session.close(rbep::StatusCode::Ok, "done");
+  });
+
+  let executor = testing::Executor::start().await;
+  let pool = Pool::new(executor.native.clone(), None, Arc::default());
+  let mut ep = spec("mac-endpoint", "k-ep", None, OnFull::Wait);
+  ep.config.endpoint = Some(format!("unix:{}", sock.display()));
+  ep.config.workspace = Some("~/project".into());
+  ep.config.path_map = [("/home/agent/project".to_string(), "~/project".to_string())].into();
+
+  let instance = pool.acquire(ep, &Site::ControlHost).await.unwrap();
+
+  assert_eq!(instance.home, "/Users/alice");
+  assert_eq!(instance.handle.workspace, "/Users/alice/project");
+  assert_eq!(instance.path_map["/home/agent/project"], "/Users/alice/project");
+
+  let host_fs: HostFs = serde_yaml::from_str("from: executor:mac-endpoint\n").unwrap();
+  let excludes = crate::host_fs::expand_excludes_for_home(&host_fs, &instance.home);
+  assert!(excludes.contains(&"/Users/alice/.claude".to_string()));
+  assert!(excludes.contains(&"/Users/alice/.claude.json".to_string()));
+  assert!(excludes.contains(&"/Users/alice/.ssh".to_string()));
+  assert!(excludes.contains(&"/Users/alice/Library/Keychains".to_string()));
+
+  server_task.await.unwrap();
+}
