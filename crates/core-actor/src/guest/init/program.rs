@@ -522,6 +522,7 @@ pub(super) fn as_user(args: &[String]) -> anyhow::Error {
     if let Some(cwd) = std::env::var_os(crate::terminal::programs::CWD_ENV) {
       std::env::set_current_dir(cwd).context("cannot enter the actor program's directory as its user")?;
     }
+    crate::startup::launch().context("cannot configure startup warmup")?;
     let argv: Vec<std::ffi::CString> = parsed.argv.iter().map(|a| std::ffi::CString::new(a.as_str())).collect::<Result<_, _>>()?;
     // In a container the program's file may be a shim; its real file
     // starts it, so the driving program itself is never routed.

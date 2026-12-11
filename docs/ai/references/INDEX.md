@@ -30,6 +30,7 @@ folder names, filenames or navigation labels.
 
 | Folder | Status | Responsibility |
 | --- | --- | --- |
+| [`actor/`](actor/INDEX.md) | Active | Actor startup work and query-result reuse |
 | [`architecture/`](architecture/INDEX.md) | Active | Cross-cutting design decisions, vocabulary and scope |
 | [`api/`](api/INDEX.md) | Active | Daemon API schemas, generated types and the client |
 | [`cli/`](cli/INDEX.md) | Active | Command surface, exec streams, traces and reports |

@@ -165,7 +165,7 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
       .map(|s| crate::query_cache::Cache::new(Path::new(&dir), s))
   });
   let settings = std::env::var("NEEDY_QUERY_CACHE").ok().and_then(|raw| serde_json::from_str::<crate::query_cache::Settings>(&raw).ok());
-  let eligible = settings.as_ref().is_some_and(|s| s.matches(&argv)) && stdin_is_eof() && !std::io::stdout().is_terminal();
+  let eligible = settings.as_ref().is_some_and(|s| s.matches(&argv)) && input_is_eof(0) && !std::io::stdout().is_terminal();
   let started = std::time::Instant::now();
   let cache_key = crate::query_cache::key(&start);
   let lease = if eligible {
@@ -372,22 +372,18 @@ fn exec_local(path: &str, args: &[String]) -> ! {
   std::process::exit(127)
 }
 
-#[cfg(test)]
-#[path = "proxy_test.rs"]
-mod tests;
-
 /// Only proven EOF can skip a real execution. A pipe with buffered data,
 /// a terminal, sockets and ordinary files conservatively bypass the cache.
-fn stdin_is_eof() -> bool {
+fn input_is_eof(input: i32) -> bool {
   use std::os::unix::fs::{FileTypeExt, MetadataExt};
-  let Ok(meta) = std::fs::metadata("/proc/self/fd/0") else {
+  let Ok(meta) = std::fs::metadata(format!("/proc/self/fd/{input}")) else {
     return false;
   };
   if meta.file_type().is_char_device() && meta.rdev() == libc::makedev(1, 3) {
     return true;
   }
   let mut fd = libc::pollfd {
-    fd: 0,
+    fd: input,
     events: libc::POLLIN,
     revents: 0,
   };
@@ -395,3 +391,7 @@ fn stdin_is_eof() -> bool {
   let ready = unsafe { libc::poll(&mut fd, 1, 0) };
   ready == 1 && fd.revents & libc::POLLHUP != 0 && fd.revents & libc::POLLIN == 0
 }
+
+#[cfg(test)]
+#[path = "proxy_test.rs"]
+mod tests;

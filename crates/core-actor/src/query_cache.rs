@@ -201,6 +201,17 @@ impl Capture {
   }
 }
 
+/// Optional append-only diagnostics; never emit into a routed command's output.
+pub fn diagnostic(outcome: &str, elapsed: Duration) {
+  let Some(path) = std::env::var_os("NEEDY_QUERY_CACHE_LOG") else {
+    return;
+  };
+  use std::os::unix::fs::OpenOptionsExt;
+  if let Ok(mut log) = OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
+    let _ = writeln!(log, "{}", serde_json::json!({"at_ms": now_ms(), "outcome": outcome, "elapsed_ms": elapsed.as_secs_f64() * 1000.0}));
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -303,16 +314,5 @@ mod tests {
     assert_ne!(base, key(&other));
     assert!(settings().matches(&start.argv));
     assert!(!settings().matches(&other.argv));
-  }
-}
-
-/// Optional append-only diagnostics; never emit into a routed command's output.
-pub fn diagnostic(outcome: &str, elapsed: Duration) {
-  let Some(path) = std::env::var_os("NEEDY_QUERY_CACHE_LOG") else {
-    return;
-  };
-  use std::os::unix::fs::OpenOptionsExt;
-  if let Ok(mut log) = OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
-    let _ = writeln!(log, "{}", serde_json::json!({"at_ms": now_ms(), "outcome": outcome, "elapsed_ms": elapsed.as_secs_f64() * 1000.0}));
   }
 }

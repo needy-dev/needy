@@ -17,12 +17,14 @@ use crate::{Error, Executor, Responses, Result};
 const QUEUE: usize = 64;
 const CHUNK: usize = 1 << 20;
 
+type Observer = Box<dyn FnMut(&Event) + Send>;
+
 /// One process's stream: its [`Input`] and its events. Dropping it closes
 /// the input; a process that was not detached then ends.
 pub struct ExecStream {
   input: Input,
   responses: Responses,
-  observer: Option<Box<dyn FnMut(&Event) + Send>>,
+  observer: Option<Observer>,
 }
 
 /// Sends a process input, signals and window changes. Clones share the

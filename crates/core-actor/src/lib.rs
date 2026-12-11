@@ -34,3 +34,6 @@ pub mod terminal;
 
 #[cfg(unix)]
 pub mod query_cache;
+
+#[cfg(unix)]
+pub mod startup;
