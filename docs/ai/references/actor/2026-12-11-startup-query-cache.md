@@ -16,7 +16,7 @@ Behavior tests cover exact key boundaries, nonzero exit/stderr replay, TTL expir
 
 ## Configuration and behavior
 
-Set `NEEDY_STARTUP_WARMUP` in an actor program's environment to a JSON object:
+For independent actor programs (`run exec --actor`, with or without a terminal), set `NEEDY_STARTUP_WARMUP` in the program's environment to a JSON object:
 
 ```json
 {"metadata_paths":[".git/HEAD"],"max_entries":32,"query_cache":{"ttl_ms":1500,"max_output_bytes":65536,"queries":[["tool","--read-config"]]},"preexecute":true,"budget_ms":1500,"window_ms":10000,"diagnostics":false}
@@ -33,3 +33,7 @@ NOTICE: unobserved executor edits and actor-local mutations may remain stale unt
 ## Evidence level
 
 Behavior tests and compiler checks are supporting evidence; live guest measurements and deployment status are recorded separately. No speedup is claimed from compilation or warm-only measurements.
+
+Initial nonterminal profile entries do not yet use this wrapper. NOTICE: extending their separate user/environment boundary is deferred until requested; a profile-wide environment variable must not be read as support for every entry path.
+
+Cancellation uses the executor stream's canonical `SIGKILL` name and waits briefly for its exit. A disconnected transport can leave the remote outcome unknown; diagnostics report that condition, and there is no automatic retry. The namespace has an absolute expiry checked on every acquisition, independent of worker cleanup.

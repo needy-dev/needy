@@ -73,7 +73,7 @@ impl Record {
   }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
   SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
@@ -92,6 +92,10 @@ impl Cache {
 
   /// One nonblocking attempt. The async caller may briefly wait and try again.
   pub fn acquire(&self, key: &str) -> std::io::Result<Lease<'_>> {
+    let expires = std::fs::read_to_string(self.directory.join("expires-at")).ok().and_then(|v| v.parse::<u64>().ok());
+    if expires.is_none_or(|expires| expires <= now_ms()) {
+      return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "startup cache window ended"));
+    }
     if !self.settings.valid() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
       return Err(std::io::Error::other("invalid query cache settings/key"));
     }
@@ -201,6 +205,23 @@ impl Capture {
   }
 }
 
+/// Let a bounded query finish normally, or kill its executor process and keep
+/// reading briefly for the exit acknowledgement before dropping the stream.
+pub async fn with_deadline<F: std::future::Future, K: std::future::Future<Output = ()>>(
+  run: F,
+  delay: Duration,
+  kill: K,
+) -> Option<F::Output> {
+  tokio::pin!(run);
+  match tokio::time::timeout(delay, &mut run).await {
+    Ok(output) => Some(output),
+    Err(_) => {
+      let _ = tokio::time::timeout(Duration::from_millis(100), kill).await;
+      tokio::time::timeout(Duration::from_millis(100), &mut run).await.ok()
+    }
+  }
+}
+
 /// Optional append-only diagnostics; never emit into a routed command's output.
 pub fn diagnostic(outcome: &str, elapsed: Duration) {
   let Some(path) = std::env::var_os("NEEDY_QUERY_CACHE_LOG") else {
@@ -228,6 +249,7 @@ mod tests {
   #[test]
   fn preserves_error_output_and_nonzero_status_until_expiration() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("expires-at"), (now_ms() + 60000).to_string()).unwrap();
     let cache = Cache::new(dir.path(), settings());
     let lease = cache.acquire("key").unwrap();
     assert!(lease.hit().is_none());
@@ -241,6 +263,7 @@ mod tests {
   #[test]
   fn writes_invalidate_hits_and_inflight_results() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("expires-at"), (now_ms() + 60000).to_string()).unwrap();
     let cache = Cache::new(dir.path(), settings());
     let lease = cache.acquire("key").unwrap();
     cache.invalidate().unwrap();
@@ -257,6 +280,7 @@ mod tests {
   #[test]
   fn simultaneous_queries_share_one_producer_and_output_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("expires-at"), (now_ms() + 60000).to_string()).unwrap();
     let cache = Cache::new(dir.path(), settings());
     let lease = cache.acquire("key").unwrap();
     assert!(cache.acquire("key").is_err());
@@ -289,6 +313,35 @@ mod tests {
       32,
     );
     assert!(capture.finish().is_none());
+  }
+
+  #[test]
+  fn a_dead_worker_cannot_extend_the_launch_cache_window() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("expires-at"), (now_ms() + 60000).to_string()).unwrap();
+    std::fs::write(dir.path().join("expires-at"), (now_ms() + 10).to_string()).unwrap();
+    let cache = Cache::new(
+      dir.path(),
+      Settings {
+        ttl_ms: 5000,
+        ..settings()
+      },
+    );
+    let lease = cache.acquire("key").unwrap();
+    lease.store(&Record::new(vec![], 0)).unwrap();
+    drop(lease);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(cache.acquire("key").is_err());
+  }
+
+  #[tokio::test]
+  async fn timeout_kills_then_waits_for_exit_instead_of_only_dropping_a_stream() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let outcome = with_deadline(async { rx.await.unwrap() }, Duration::from_millis(1), async move {
+      let _ = tx.send("killed");
+    })
+    .await;
+    assert_eq!(outcome, Some("killed"));
   }
 
   #[test]

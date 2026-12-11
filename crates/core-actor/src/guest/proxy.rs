@@ -72,6 +72,18 @@ pub(super) fn main(path: String) -> ! {
   run(Invocation { path, args, local })
 }
 
+/// Startup workers must enter routing explicitly: the kernel deliberately
+/// bypasses captures for execs issued by the guest needy itself. Actor-local
+/// decisions need no preexecution because this cache covers executor queries.
+pub(super) fn preexecute(args: Vec<String>) -> ! {
+  let path = args.first().cloned().unwrap_or_default();
+  run(Invocation {
+    path,
+    args,
+    local: Local::Missing,
+  })
+}
+
 /// Decides `invocation` with the daemon and runs it; exits with its status.
 pub(super) fn run(invocation: Invocation) -> ! {
   let code = super::proxy_runtime().block_on(proxy(invocation)).unwrap_or_else(|e| {
@@ -165,7 +177,11 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
       .map(|s| crate::query_cache::Cache::new(Path::new(&dir), s))
   });
   let settings = std::env::var("NEEDY_QUERY_CACHE").ok().and_then(|raw| serde_json::from_str::<crate::query_cache::Settings>(&raw).ok());
-  let eligible = settings.as_ref().is_some_and(|s| s.matches(&argv)) && input_is_eof(0) && !std::io::stdout().is_terminal();
+  let matches_query = settings.as_ref().is_some_and(|s| s.matches(&argv));
+  let eligible = matches_query && input_is_eof(0) && !std::io::stdout().is_terminal();
+  if matches_query && !eligible {
+    crate::query_cache::diagnostic("bypass_input_or_tty", std::time::Duration::ZERO);
+  }
   let started = std::time::Instant::now();
   let cache_key = crate::query_cache::key(&start);
   let lease = if eligible {
@@ -207,6 +223,10 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
   if eligible {
     crate::query_cache::diagnostic(if lease.is_some() { "miss" } else { "bypass" }, started.elapsed());
   }
+  let deadline = std::env::var("NEEDY_QUERY_PREEXEC_DEADLINE_MS").ok().and_then(|raw| raw.parse::<u64>().ok());
+  if deadline.is_some_and(|deadline| deadline <= crate::query_cache::now_ms()) {
+    return Ok(124);
+  }
   let stream = match ExecStream::start(&client, start).await {
     Ok(stream) => stream,
     Err(error) => match refused(&error) {
@@ -238,7 +258,24 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
   } else {
     stream
   };
-  let result = relay::run(stream, options).await;
+  let input = stream.input();
+  let relaying = relay::run(stream, options);
+  let result = if let Some(deadline) = deadline {
+    let delay = std::time::Duration::from_millis(deadline.saturating_sub(crate::query_cache::now_ms()));
+    match crate::query_cache::with_deadline(relaying, delay, async move {
+      let _ = input.signal("SIGKILL").await;
+    })
+    .await
+    {
+      Some(result) => result,
+      None => {
+        crate::query_cache::diagnostic("preexecute_exit_unknown", started.elapsed());
+        return Ok(124);
+      }
+    }
+  } else {
+    relaying.await
+  };
   if matches!(&result, Ok(relay::Ended::Exited(exit)) if exit.signal.is_empty()) {
     if let Some(lease) = &lease
       && let Some(record) = capture.lock().unwrap().finish()

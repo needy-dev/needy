@@ -93,6 +93,7 @@ pub(crate) fn launch() -> anyhow::Result<()> {
   let directory = tempfile::Builder::new().prefix("query-cache-").tempdir_in("/run/needy/tmp")?;
   let path = directory.path();
   std::fs::write(path.join("options.json"), &raw)?;
+  std::fs::write(path.join("expires-at"), (crate::query_cache::now_ms() + options.window_ms).to_string())?;
   // SAFETY: init --as-user has not created threads, and immediately execs.
   unsafe {
     std::env::remove_var(ENV);
@@ -134,25 +135,43 @@ pub(crate) fn worker(path: &Path, metadata_only: bool) -> anyhow::Result<()> {
   }
   let mut queue = std::collections::VecDeque::new();
   if !options.metadata_paths.is_empty() {
-    queue.push_back(vec![
-      crate::contract::GUEST.into(),
-      "init".into(),
-      "--metadata-worker".into(),
-      path.to_string_lossy().into_owned(),
-    ]);
+    queue.push_back((
+      false,
+      vec![
+        crate::contract::GUEST.into(),
+        "init".into(),
+        "--metadata-worker".into(),
+        path.to_string_lossy().into_owned(),
+      ],
+    ));
   }
   if options.preexecute
     && let Some(settings) = &options.query_cache
   {
-    queue.extend(settings.queries.clone());
+    queue.extend(settings.queries.iter().cloned().map(|argv| (true, argv)));
   }
   let mut children: Vec<std::process::Child> = Vec::new();
   while started.elapsed() < Duration::from_millis(options.budget_ms) {
     while children.len() < 4
-      && let Some(argv) = queue.pop_front()
+      && let Some((query, argv)) = queue.pop_front()
     {
-      if let Ok(child) = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
+      let mut command = if query {
+        let remaining = Duration::from_millis(options.budget_ms).saturating_sub(started.elapsed()).as_millis() as u64;
+        if remaining <= 250 {
+          continue;
+        }
+        // A needy caller bypasses binfmt capture to prevent recursive routing.
+        // Enter the existing proxy explicitly, so policy/placement/cache all run.
+        let mut command = std::process::Command::new(crate::contract::GUEST);
+        command.args(["init", "--preexecute-query"]).args(&argv);
+        command.env("NEEDY_QUERY_PREEXEC_DEADLINE_MS", (crate::query_cache::now_ms() + remaining - 250).to_string());
+        command
+      } else {
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        command
+      };
+      if let Ok(child) = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
