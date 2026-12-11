@@ -52,6 +52,7 @@ uuid.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+boxide-rbep.workspace = true
 oci-registry = { workspace = true, features = ["test-support"] }
 # Synthetic images `FROM` a stand-in `actor-base` for `actor.image` imports.
 needy-core-actor = { workspace = true, features = ["test-support"] }

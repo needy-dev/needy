@@ -882,3 +882,49 @@ mod credit {
 fn repro_f1_rbep_advertises_fs_watch_capability() {
   assert!(super::WANTED.contains(&"fs.watch"), "RBEP client Hello must request fs.watch capability so remote endpoints stream FsEventBatch");
 }
+
+#[tokio::test]
+async fn probe_home_resolves_remote_home_and_trims_trailing_slash() {
+  let (executor, mut server) = pair();
+  let script = tokio::spawn(async move {
+    server.welcome(&["exec"]).await;
+    let (id, start) = server.open_exec().await;
+    assert_eq!(start.argv, ["/bin/sh", "-c", "printf %s \"$HOME\""]);
+    assert!(start.no_stdin);
+    server
+      .output(
+        id,
+        rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 10,
+          process: String::new(),
+        }),
+      )
+      .await;
+    server.output(id, rbep::exec_output::Body::Stdout(b"/Users/alice/\n".to_vec())).await;
+    server
+      .output(
+        id,
+        rbep::exec_output::Body::Exited(rbep::ExecExited {
+          status: Some(rbep::exec_exited::Status::Code(0)),
+        }),
+      )
+      .await;
+    server.close(id, rbep::StatusCode::Ok, "").await;
+  });
+
+  let home = executor.probe_home().await;
+  assert_eq!(home.as_deref(), Some("/Users/alice"));
+  script.await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_home_returns_none_when_exec_capability_is_absent() {
+  let (executor, mut server) = pair();
+  let script = tokio::spawn(async move {
+    server.welcome(&["fs"]).await;
+  });
+
+  let home = executor.probe_home().await;
+  assert_eq!(home, None);
+  script.await.unwrap();
+}

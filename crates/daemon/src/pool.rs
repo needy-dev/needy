@@ -190,20 +190,36 @@ fn runner_handle(
 const ENDPOINT: &str = "endpoint";
 
 /// An executor endpoint's machine: the session is made here, so an endpoint
-/// that cannot be reached fails the run's start.
-async fn endpoint_handle(spec: &Spec) -> Result<driver::Instance> {
+/// that cannot be reached fails the run's start. Probes the endpoint's `$HOME`
+/// over RBEP `exec` so `~` expands in workspace, `path_map`, and `host_fs`
+/// `DEFAULT_EXCLUDES`.
+async fn endpoint_handle(spec: &Spec) -> Result<(driver::Instance, String)> {
   use needy_api_client::endpoint::EndpointExecutor;
   let address = spec.config.endpoint.as_deref().context("the executor names no endpoint")?;
   let executor = EndpointExecutor::from_address(spec.name.clone(), address)?;
   executor.session().await.map_err(|status| anyhow::anyhow!("cannot reach the endpoint of executor {}: {}", spec.name, status.message()))?;
-  Ok(driver::Instance {
-    driver: ENDPOINT,
-    id: spec.key.clone(),
-    executor: Arc::new(executor),
-    // Files reach the actor through the endpoint's file streams, never SFTP.
-    sftp: Vec::new(),
-    workspace: spec.config.workspace.clone().unwrap_or_default(),
-  })
+  let home = match executor.probe_home().await {
+    Some(home) => home,
+    None => {
+      tracing::warn!(
+        executor = %spec.name,
+        "endpoint did not report a home directory; ~ in executor paths and host_fs excludes will not expand"
+      );
+      String::new()
+    }
+  };
+  let workspace = driver::expand_home(&spec.config.workspace.clone().unwrap_or_default(), &home);
+  Ok((
+    driver::Instance {
+      driver: ENDPOINT,
+      id: spec.key.clone(),
+      executor: Arc::new(executor),
+      // Files reach the actor through the endpoint's file streams, never SFTP.
+      sftp: Vec::new(),
+      workspace,
+    },
+    home,
+  ))
 }
 
 /// Where the pool creates an instance, as the scheduler placed it.
@@ -281,11 +297,12 @@ impl Pool {
   /// Creates the instance of `spec` at `site` through its driver.
   async fn create(&self, spec: &Spec, site: &Site) -> Result<Arc<Instance>> {
     let (handle, driver, home): (driver::Instance, Option<Arc<dyn Driver>>, String) = match (spec.config.driver, site) {
-      // An endpoint's machine outlives its runs, as a runner's does.
-      // REVIEW: an endpoint reports no home directory (RBEP spec §13 Q8), so a `~` in the
-      // executor's paths is not expanded.
+      // An endpoint's machine outlives its runs, as a runner's does. Its home
+      // is probed over RBEP `exec` when the session opens so `~` expands in
+      // workspace, `path_map`, and `host_fs` `DEFAULT_EXCLUDES`.
       (profile::ExecutorDriver::Native, Site::ControlHost) if spec.config.endpoint.is_some() => {
-        (endpoint_handle(spec).await?, None, String::new())
+        let (handle, home) = endpoint_handle(spec).await?;
+        (handle, None, home)
       }
       (profile::ExecutorDriver::Native, Site::ControlHost) => (self.native.create(spec).await?, Some(self.native.clone()), driver::home()),
       // The container's user is the profile's.

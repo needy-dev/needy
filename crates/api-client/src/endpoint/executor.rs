@@ -209,6 +209,46 @@ impl EndpointExecutor {
     Ok(session)
   }
 
+  /// Probes the remote endpoint's `$HOME` directory over RBEP `exec` when the
+  /// endpoint grants the `exec` capability.
+  ///
+  /// RBEP `Welcome` does not report a home directory (RBEP spec §13 Q8), so
+  /// without this probe `~` in executor paths, `path_map`, and `host_fs`
+  /// `DEFAULT_EXCLUDES` (such as `~/.ssh` and `~/.claude`) would stay
+  /// unexpanded. Returns `None` if `exec` is not granted, the probe fails or
+  /// times out, or the returned value is not an absolute path.
+  pub async fn probe_home(&self) -> Option<String> {
+    let session = self.session().await.ok()?;
+    if !session.welcome().capabilities.iter().any(|c| c == "exec") {
+      return None;
+    }
+    let start = ExecStart {
+      argv: vec!["/bin/sh".into(), "-c".into(), "printf %s \"$HOME\"".into()],
+      no_stdin: true,
+      ..Default::default()
+    };
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+      let stream = crate::exec::ExecStream::start(self, start).await?;
+      stream.run(None).await
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if output.exit.code != Some(0) {
+      return None;
+    }
+    let home = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if !home.starts_with('/') {
+      return None;
+    }
+    let trimmed = home.trim_end_matches('/');
+    Some(if trimmed.is_empty() {
+      "/".to_string()
+    } else {
+      trimmed.to_string()
+    })
+  }
+
   /// Opens an exec stream and waits until the server started the command.
   async fn open(&self, session: &Session, start: &ExecStart, argv: Vec<String>) -> Result<(Stream, i64), Status> {
     let mut extensions = HashMap::new();
