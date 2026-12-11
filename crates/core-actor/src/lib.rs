@@ -31,3 +31,6 @@ pub mod sidecar;
 mod sshfs;
 #[cfg(unix)]
 pub mod terminal;
+
+#[cfg(unix)]
+pub mod query_cache;

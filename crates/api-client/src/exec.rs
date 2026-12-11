@@ -22,6 +22,7 @@ const CHUNK: usize = 1 << 20;
 pub struct ExecStream {
   input: Input,
   responses: Responses,
+  observer: Option<Box<dyn FnMut(&Event) + Send>>,
 }
 
 /// Sends a process input, signals and window changes. Clones share the
@@ -92,7 +93,17 @@ impl ExecStream {
     // The receiver is alive and the channel empty, so this cannot fail.
     input.send(first).await?;
     let responses = executor.exec(rx).await?;
-    Ok(Self { input, responses })
+    Ok(Self {
+      input,
+      responses,
+      observer: None,
+    })
+  }
+
+  /// Observes delivered events without consuming or changing relay behavior.
+  pub fn observe(mut self, observer: impl FnMut(&Event) + Send + 'static) -> Self {
+    self.observer = Some(Box::new(observer));
+    self
   }
 
   pub fn input(&self) -> Input {
@@ -137,6 +148,9 @@ impl ExecStream {
         // know carries nothing for it.
         None => continue,
       };
+      if let Some(observer) = &mut self.observer {
+        observer(&event);
+      }
       return Ok(Some(event));
     }
   }
