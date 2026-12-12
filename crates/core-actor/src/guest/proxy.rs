@@ -72,6 +72,18 @@ pub(super) fn main(path: String) -> ! {
   run(Invocation { path, args, local })
 }
 
+/// Startup workers must enter routing explicitly: the kernel deliberately
+/// bypasses captures for execs issued by the guest needy itself. Actor-local
+/// decisions need no preexecution because this cache covers executor queries.
+pub(super) fn preexecute(args: Vec<String>) -> ! {
+  let path = args.first().cloned().unwrap_or_default();
+  run(Invocation {
+    path,
+    args,
+    local: Local::Missing,
+  })
+}
+
 /// Decides `invocation` with the daemon and runs it; exits with its status.
 pub(super) fn run(invocation: Invocation) -> ! {
   let code = super::proxy_runtime().block_on(proxy(invocation)).unwrap_or_else(|e| {
@@ -156,6 +168,65 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
     origin: Origin::ActorProxy.into(),
     search_path_if_missing: decision.search_path_if_missing,
   };
+  // Policy is evaluated on every invocation, including hits. The configuration
+  // is an explicit user declaration of read-only exact argv, never a heuristic.
+  let cache = std::env::var("NEEDY_QUERY_CACHE_DIR").ok().zip(std::env::var("NEEDY_QUERY_CACHE").ok()).and_then(|(dir, raw)| {
+    serde_json::from_str::<crate::query_cache::Settings>(&raw)
+      .ok()
+      .filter(|s| s.valid())
+      .map(|s| crate::query_cache::Cache::new(Path::new(&dir), s))
+  });
+  let settings = std::env::var("NEEDY_QUERY_CACHE").ok().and_then(|raw| serde_json::from_str::<crate::query_cache::Settings>(&raw).ok());
+  let matches_query = settings.as_ref().is_some_and(|s| s.matches(&argv));
+  let eligible = matches_query && input_is_eof(0) && !std::io::stdout().is_terminal();
+  if matches_query && !eligible {
+    crate::query_cache::diagnostic("bypass_input_or_tty", std::time::Duration::ZERO);
+  }
+  let started = std::time::Instant::now();
+  let cache_key = crate::query_cache::key(&start);
+  let lease = if eligible {
+    if let Some(cache) = &cache {
+      let mut lease = cache.acquire(&cache_key);
+      while lease.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        && started.elapsed() < std::time::Duration::from_millis(500)
+      {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        lease = cache.acquire(&cache_key);
+      }
+      lease.ok()
+    } else {
+      None
+    }
+  } else {
+    if let Some(cache) = &cache {
+      let _ = cache.invalidate();
+    }
+    None
+  };
+  if let Some(record) = lease.as_ref().and_then(|lease| lease.hit()) {
+    use std::io::Write;
+    for chunk in &record.chunks {
+      match chunk {
+        crate::query_cache::Chunk::Stdout(bytes) => {
+          std::io::stdout().write_all(bytes)?;
+          std::io::stdout().flush()?;
+        }
+        crate::query_cache::Chunk::Stderr(bytes) => {
+          std::io::stderr().write_all(bytes)?;
+          std::io::stderr().flush()?;
+        }
+      }
+    }
+    crate::query_cache::diagnostic("hit", started.elapsed());
+    return Ok(record.code);
+  }
+  if eligible {
+    crate::query_cache::diagnostic(if lease.is_some() { "miss" } else { "bypass" }, started.elapsed());
+  }
+  let deadline = std::env::var("NEEDY_QUERY_PREEXEC_DEADLINE_MS").ok().and_then(|raw| raw.parse::<u64>().ok());
+  if deadline.is_some_and(|deadline| deadline <= crate::query_cache::now_ms()) {
+    return Ok(124);
+  }
   let stream = match ExecStream::start(&client, start).await {
     Ok(stream) => stream,
     Err(error) => match refused(&error) {
@@ -179,7 +250,44 @@ async fn proxy(invocation: Invocation) -> Result<i32> {
     stdin: true,
     ..Default::default()
   };
-  let result = relay::run(stream, options).await;
+  let capture = std::sync::Arc::new(std::sync::Mutex::new(crate::query_cache::Capture::default()));
+  let stream = if lease.is_some() {
+    let observer = capture.clone();
+    let limit = settings.as_ref().unwrap().max_output_bytes;
+    stream.observe(move |event| observer.lock().unwrap().observe(event, limit))
+  } else {
+    stream
+  };
+  let input = stream.input();
+  let relaying = relay::run(stream, options);
+  let result = if let Some(deadline) = deadline {
+    let delay = std::time::Duration::from_millis(deadline.saturating_sub(crate::query_cache::now_ms()));
+    match crate::query_cache::with_deadline(relaying, delay, async move {
+      let _ = input.signal("SIGKILL").await;
+    })
+    .await
+    {
+      Some(result) => result,
+      None => {
+        crate::query_cache::diagnostic("preexecute_exit_unknown", started.elapsed());
+        return Ok(124);
+      }
+    }
+  } else {
+    relaying.await
+  };
+  if matches!(&result, Ok(relay::Ended::Exited(exit)) if exit.signal.is_empty())
+    && let Some(lease) = &lease
+    && let Some(record) = capture.lock().unwrap().finish()
+  {
+    let _ = lease.store(&record);
+  }
+  if !eligible && let Some(cache) = &cache {
+    let _ = cache.invalidate();
+  }
+  if eligible {
+    crate::query_cache::diagnostic("executed", started.elapsed());
+  }
   // A routed command may have modified files on the executor (e.g. `git`,
   // formatters, build tools); record `(executor, cwd)` so only overlapping
   // writable FUSE3 mounts invalidate their read-through caches, leaving
@@ -298,6 +406,26 @@ fn exec_local(path: &str, args: &[String]) -> ! {
   let Err(errno) = nix::unistd::execv(&program, &argv);
   message(format_args!("cannot run {path}: {}", std::io::Error::from(errno)));
   std::process::exit(127)
+}
+
+/// Only proven EOF can skip a real execution. A pipe with buffered data,
+/// a terminal, sockets and ordinary files conservatively bypass the cache.
+fn input_is_eof(input: i32) -> bool {
+  use std::os::unix::fs::{FileTypeExt, MetadataExt};
+  let Ok(meta) = std::fs::metadata(format!("/proc/self/fd/{input}")) else {
+    return false;
+  };
+  if meta.file_type().is_char_device() && meta.rdev() == libc::makedev(1, 3) {
+    return true;
+  }
+  let mut fd = libc::pollfd {
+    fd: input,
+    events: libc::POLLIN,
+    revents: 0,
+  };
+  // SAFETY: fd points to one initialized pollfd and poll never reads stdin.
+  let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+  ready == 1 && fd.revents & libc::POLLHUP != 0 && fd.revents & libc::POLLIN == 0
 }
 
 #[cfg(test)]

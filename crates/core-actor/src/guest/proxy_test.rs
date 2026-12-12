@@ -80,3 +80,18 @@ fn a_protocol_failure_after_dispatch_is_an_unknown_outcome() {
   let error = needy_api_client::Error::from(tonic::Status::internal("invalid first task response"));
   assert_eq!(refused(&error), Some(255));
 }
+
+#[test]
+fn query_cache_only_accepts_proven_empty_input() {
+  use std::os::fd::AsRawFd;
+  let null = std::fs::File::open("/dev/null").unwrap();
+  assert!(input_is_eof(null.as_raw_fd()));
+  let (read, write) = nix::unistd::pipe().unwrap();
+  assert!(!input_is_eof(read.as_raw_fd()));
+  nix::unistd::write(&write, b"input").unwrap();
+  drop(write);
+  assert!(!input_is_eof(read.as_raw_fd()));
+  let mut bytes = [0; 5];
+  nix::unistd::read(&read, &mut bytes).unwrap();
+  assert!(input_is_eof(read.as_raw_fd()));
+}
