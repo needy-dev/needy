@@ -65,7 +65,7 @@ can run any agent in an actor.
 | `/.needy/real/<path>` | a container image's real programs, by their original paths (unchanged) |
 | `/.needy/channels/` | a container actor's channel sockets (unchanged) |
 | `/.needy/base-abi` | the version, as text (`1`), in the root file system |
-| The guest disk | `/dev/vdb`, the second virtio-blk device: SquashFS (zlib) with one regular file at its root, `needy`, mode 0755, owned by root |
+| The guest disk | `/dev/vdb`, the second virtio-blk device: SquashFS with one regular file at its root, `needy`, mode 0755, owned by root. Its superblock names zlib (`ZLIB_COMPRESSION`, 1), and every block is stored uncompressed |
 | Boot stub hand-off | When `/.needy/needy` is empty, mount `/dev/vdb` read-only at `/.needy/disk` and bind `/.needy/disk/needy` over `/.needy/needy`. Then `execve("/.needy/needy", ["/.needy/needy", "init"], <the stub's environment>)` |
 | Shim stub hand-off | `execve("/.needy/needy", <the caller's argv, unchanged>, <the caller's environment> + NEEDY_STUB_EXE=<readlink /proc/self/exe> + NEEDY_STUB_EXECFN=<getauxval(AT_EXECFN)>)`. The guest needy removes both variables before it does anything else, so no program it runs sees them |
 | Stub failure | When `/.needy/needy` is the empty placeholder (`ENOEXEC`: no guest injected, as in an image build), a shim runs its real program `/.needy/real/<its path>` unrouted, with the caller's argv and environment (since step 2; the guest needy and the daemon see no difference, so the version stays 1). Otherwise the stub prints `needy: ...` with the path and the error on stderr and exits 127. The boot stub as a VM's PID 1 first ends the VM (as init does: a reboot on x86_64, a power-off on arm64), so a broken injection fails the run instead of hanging it |
@@ -143,9 +143,10 @@ commands that fix it. A given `--guest-needy` is checked when the daemon
 starts, so a wrong one fails there; without it, a daemon that finds no guest
 logs a warning and still starts, since a daemon may serve executors only.
 
-The VM drivers build the guest disk from the binary: a SquashFS image (zlib,
-through the `backhand` crate) named by the first 16 hex digits of the
-binary's SHA-256 in `<data>/guest/`, written to a temporary file and renamed,
+The VM drivers build the guest disk from the binary: a SquashFS image
+(through the `backhand` crate, blocks stored uncompressed under the zlib
+compressor ID) named by the first 16 hex digits of the binary's SHA-256 and
+`-raw.squashfs` in `<data>/guest/`, written to a temporary file and renamed,
 so concurrent starts share it. A new guest binary gets a new disk; nothing
 removes old ones yet (`TODO(guest-disk)`).
 
@@ -535,9 +536,16 @@ build the base with 'needy image build --linux-container' and set
 - **The guest disk is SquashFS** through `backhand` (zlib only, no default
   features). Both kernels have `CONFIG_SQUASHFS_ZLIB`, it needs no `mke2fs`
   on macOS, and its times are zero, so one binary always makes the same
-  disk. A 36 MB x86_64 guest makes a 15 MB disk. Disks are named by the
-  first 16 hex digits of the binary's SHA-256 in `<data>/guest/`; old ones
-  stay (`TODO(guest-disk)`). The daemon makes one on a blocking thread
+  disk. The superblock names zlib, but every data block, fragment and
+  metadata block is stored uncompressed (`oci_layer::disk::uncompressed_writer`):
+  Linux refuses compressor ID 0, and both kernels decompress SquashFS on one
+  thread (`CONFIG_SQUASHFS_DECOMP_SINGLE=y`). Layer disks are written the
+  same way. The 53,396,272-byte aarch64 guest of v0.0.31 makes a
+  53,399,552-byte disk; with zlib at level 9 it made a 21,647,360-byte one
+  (measured 2026-12-13 on an Apple silicon Mac). Disks are named by the
+  first 16 hex digits of the binary's SHA-256 and `-raw.squashfs` in
+  `<data>/guest/`; old ones stay (`TODO(guest-disk)`), and the zlib disks of
+  an older needy, named without `-raw`, count as old. The daemon makes one on a blocking thread
   (`driver::guest_disk`) at the first start of a binary.
 - **Where the base ABI is recorded.** In three places, all from the
   Dockerfile's `ARG BASE_ABI`, which a test keeps equal to

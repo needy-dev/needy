@@ -8,14 +8,93 @@
 //! an opaque directory cannot be marked as one; its disk whites out instead
 //! every entry the layers below still show in it.
 // NOTICE: `backhand` writes SquashFS in Rust on Linux and macOS alike, where
-// no `mksquashfs` is required; Linux kernels read zlib SquashFS
-// (`CONFIG_SQUASHFS_ZLIB`).
+// no `mksquashfs` is required. Local derived disks are stored uncompressed
+// under the zlib superblock ID (`ZLIB_COMPRESSION = 1`) so actor kernels skip
+// single-threaded zlib decompression (`CONFIG_SQUASHFS_DECOMP_SINGLE=y`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{Entry, Index, Kind};
 use crate::{Digest, Error, Result, io};
+
+/// Writes SquashFS data blocks, fragments, and metadata blocks uncompressed
+/// while keeping `SuperBlock.compressor = Compressor::Gzip` (`1`) and emitting
+/// no compression options.
+// NOTICE: this is a workaround. `backhand`'s v4 writer has no option to store
+// blocks uncompressed, and Linux refuses to mount a superblock with
+// compressor ID 0. So the superblock keeps zlib, and each block carries its
+// uncompressed bit instead. `compress` returns one byte more than its input,
+// and `backhand` stores a block uncompressed whenever the compressed bytes are
+// longer than the input, at each place it compresses:
+// Source: https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/data.rs#L291-L302 (data blocks)
+// Source: https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/data.rs#L330-L342 (fragments)
+// Source: https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/data.rs#L212-L226 (fragments copied from a reader)
+// Source: https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/metadata.rs#L78-L88 (metadata blocks)
+// The writer emits compression options only when the compressor has some
+// (https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/filesystem/writer.rs#L747).
+// The tests `disk_write_stores_compressible_data_blocks_uncompressed` and
+// `disk_write_stores_fragments_and_metadata_uncompressed` fail if a newer
+// `backhand` stores these blocks another way. Remove the workaround when
+// `backhand` can write uncompressed blocks itself.
+// Source: https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/squashfs_fs.h#L106-L118
+// (`SQUASHFS_COMPRESSED_BIT` marks an uncompressed metadata block,
+// `SQUASHFS_COMPRESSED_BIT_BLOCK` an uncompressed data block or fragment) and
+// https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/squashfs_fs.h#L234
+// (`ZLIB_COMPRESSION`).
+// Source: https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/decompressor.c#L60-L84
+// and https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/super.c#L169-L174
+// (ID 0 finds the unsupported "unknown" decompressor, and the mount fails).
+// Source: https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/block.c#L364-L372
+// (`squashfs_read_data` decompresses only a block without the uncompressed
+// bit, and copies the others).
+// NOTICE: the disks stay on this machine, so the time to write and read them
+// matters more than their size. `backhand` compresses `Gzip` without options
+// at level 9 on one thread
+// (https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/compressor.rs#L352-L354),
+// and both actor kernels decompress SquashFS on one thread
+// (`CONFIG_SQUASHFS_DECOMP_SINGLE=y` in `images/kernel/firecracker-6.18.config`
+// and `images/kernel/containerization-arm64.config`).
+struct UncompressedAsGzip;
+
+impl backhand::compression::CompressionAction for UncompressedAsGzip {
+  type Error = backhand::BackhandError;
+  type Compressor = backhand::compression::Compressor;
+  type FilesystemCompressor = backhand::FilesystemCompressor;
+  type SuperBlock = backhand::SuperBlock;
+
+  fn decompress(&self, bytes: &[u8], out: &mut Vec<u8>, compressor: Self::Compressor) -> std::result::Result<(), Self::Error> {
+    backhand::compression::DefaultCompressor.decompress(bytes, out, compressor)
+  }
+
+  fn compress(&self, bytes: &[u8], _fc: Self::FilesystemCompressor, _block_size: u32) -> std::result::Result<Vec<u8>, Self::Error> {
+    // Returning more bytes than the input triggers `backhand`'s uncompressed
+    // block, fragment, and metadata storage path.
+    Ok(vec![0u8; bytes.len() + 1])
+  }
+}
+
+static UNCOMPRESSED_AS_GZIP: UncompressedAsGzip = UncompressedAsGzip;
+
+/// The file name suffix of a disk that [`uncompressed_writer`] writes. The
+/// zlib-compressed disks of an older needy end in `.squashfs` alone, so a
+/// cache can tell them apart and remove them.
+pub const RAW_DISK_SUFFIX: &str = "-raw.squashfs";
+
+/// Returns a SquashFS writer that stores blocks uncompressed under
+/// `ZLIB_COMPRESSION` (`1`), shared by layer disks and VM guest disks.
+pub fn uncompressed_writer<'a, 'b, 'c>() -> backhand::FilesystemWriter<'a, 'b, 'c> {
+  let mut fs = backhand::FilesystemWriter::default();
+  fs.set_kind(backhand::kind::Kind::new_v4(&UNCOMPRESSED_AS_GZIP));
+  // NOTICE: `FilesystemCompressor::new` refuses only LZ4 without options
+  // (https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/filesystem/writer.rs#L1031-L1039),
+  // so this cannot fail.
+  let gzip =
+    backhand::FilesystemCompressor::new(backhand::compression::Compressor::Gzip, None).expect("gzip compressor without options is valid");
+  fs.set_compressor(gzip);
+  fs.set_root_mode(0o755);
+  fs
+}
 
 /// Paths inside the generated SquashFS image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +189,7 @@ pub fn write(layer: &Index, digest: &Digest, below: &Below, layout: &DiskLayout<
   }
 
   let failed = |message: String| Error::Invalid(format!("cannot write the layer disk {}: {message}", path.display()));
-  let mut fs = backhand::FilesystemWriter::default();
-  let gzip = backhand::FilesystemCompressor::new(backhand::compression::Compressor::Gzip, None).map_err(|e| failed(e.to_string()))?;
-  fs.set_compressor(gzip);
-  fs.set_root_mode(0o755);
+  let mut fs = uncompressed_writer();
   let root_owned = |mode| backhand::NodeHeader::new(mode, 0, 0, 0);
   let marker = format!("{digest}\n").into_bytes();
   fs.push_file(std::io::Cursor::new(marker), layout.marker, root_owned(0o644)).map_err(|e| failed(e.to_string()))?;

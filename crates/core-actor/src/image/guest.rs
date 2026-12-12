@@ -155,19 +155,20 @@ pub fn check(path: &Path, arch: &str) -> Result<(), Error> {
 }
 
 /// The guest disk of the guest needy `binary`, which the VM drivers attach
-/// as the actor's second virtio-blk device (`/dev/vdb`): a SquashFS image,
-/// zlib-compressed, with `binary` as `needy` at its root, mode 0755, owned
-/// by root, as the boot stub expects (`images/stub/boot.c`).
+/// as the actor's second virtio-blk device (`/dev/vdb`): an uncompressed
+/// SquashFS image (under zlib superblock ID 1), with `binary` as `needy` at
+/// its root, mode 0755, owned by root, as the boot stub expects
+/// (`images/stub/boot.c`).
 ///
 /// It is built once per binary, named by its SHA-256, in `cache`, and
 /// written beside and renamed, so actors starting together share it. It
-/// reads and compresses the whole binary: call it off the async runtime.
+/// reads the whole binary: call it off the async runtime.
 // NOTICE: SquashFS rather than ext4: it is read-only by design, both actor
 // kernels read it (`CONFIG_SQUASHFS`, `CONFIG_SQUASHFS_ZLIB` in
 // `images/kernel/firecracker-6.18.config` and `containerization-arm64.config`),
-// and `backhand` writes it in Rust on Linux and macOS alike, where no
-// `mke2fs` is at hand. The times are zero, so one binary always makes the
-// same disk.
+// and `oci_layer::disk::uncompressed_writer` writes it in Rust on Linux and
+// macOS alike, where no `mke2fs` is at hand. The times are zero, so one
+// binary always makes the same disk.
 // NOTICE: the daemon never removes the disks of guest binaries no longer in
 // use; `needy image rm --guest-disks` removes every one but the current
 // guest's ([`disk_name`]).
@@ -210,10 +211,7 @@ pub fn disk(binary: &Path, cache: &Path) -> Result<PathBuf, Error> {
     })?;
     std::fs::create_dir_all(cache).map_err(|e| failed(format!("cannot create {}: {e}", cache.display())))?;
     let mut staged = tempfile::NamedTempFile::new_in(cache).map_err(|e| failed(e.to_string()))?;
-    let mut fs = backhand::FilesystemWriter::default();
-    let gzip = backhand::FilesystemCompressor::new(backhand::compression::Compressor::Gzip, None).map_err(|e| failed(e.to_string()))?;
-    fs.set_compressor(gzip);
-    fs.set_root_mode(0o755);
+    let mut fs = oci_layer::disk::uncompressed_writer();
     fs.push_file(file, "needy", backhand::NodeHeader::new(0o755, 0, 0, 0)).map_err(|e| failed(e.to_string()))?;
     fs.write(staged.as_file_mut()).map_err(|e| failed(e.to_string()))?;
     staged.persist(&path).map_err(|e| failed(e.to_string()))?;
@@ -231,14 +229,14 @@ pub fn disk(binary: &Path, cache: &Path) -> Result<PathBuf, Error> {
 }
 
 /// The file name of the guest disk [`disk`] makes of a binary whose SHA-256
-/// is `digest`: its first 16 hex digits, with `.squashfs`.
+/// is `digest`: its first 16 hex digits, with `-raw.squashfs`.
 pub fn disk_name(digest: &[u8]) -> String {
   use std::fmt::Write as _;
   digest[..8].iter().fold(String::new(), |mut hex, byte| {
     // NOTICE: writing to a `String` cannot fail.
     let _ = write!(hex, "{byte:02x}");
     hex
-  }) + ".squashfs"
+  }) + oci_layer::disk::RAW_DISK_SUFFIX
 }
 
 #[cfg(test)]

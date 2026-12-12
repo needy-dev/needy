@@ -42,4 +42,13 @@ fn every_guest_disk_but_the_current_ones_is_old() {
 
   assert_eq!(old, [disks.path().join("fedcba9876543210.squashfs")]);
   assert_eq!(old_guest_disks(&disks.path().join("none"), None).unwrap(), Vec::<PathBuf>::new());
+
+  let legacy = old_guest_disks(disks.path(), Some("0123456789abcdef-raw.squashfs")).unwrap();
+  assert_eq!(
+    legacy,
+    [
+      disks.path().join("0123456789abcdef.squashfs"),
+      disks.path().join("fedcba9876543210.squashfs"),
+    ]
+  );
 }
