@@ -32,7 +32,16 @@ pub const VFKIT: &str = "vfkit";
 // the VM; Virtualization.framework has none, and vfkit cannot add one.
 const BOOT_ARGS: &str = "console=hvc0 root=/dev/vda ro init=/.needy/init quiet loglevel=4";
 
-/// Fails unless `vfkit` runs.
+/// The first vfkit release with `--pidfile`, the newest option [`Launch`]
+/// passes.
+// Source: https://github.com/crc-org/vfkit/blob/v0.6.2/pkg/cmdline/cmdline.go#L64
+// (the `pidfile` flag; `pkg/cmdline/cmdline.go` at v0.6.1 has none). The other
+// options `Launch` passes are in v0.6.1 already.
+const MINIMUM_VFKIT: (u32, u32, u32) = (0, 6, 2);
+
+/// Fails unless `vfkit` runs and is not older than [`MINIMUM_VFKIT`]. A
+/// vfkit whose version is not a release number, such as a development
+/// build's `unknown`, passes: only the launch can tell.
 pub async fn check_vfkit(vfkit: &Path) -> Result<(), Error> {
   let output = tokio::process::Command::new(vfkit).arg("--version").stdin(Stdio::null()).output().await.map_err(|e| {
     Error::Unsupported(format!(
@@ -48,7 +57,33 @@ pub async fn check_vfkit(vfkit: &Path) -> Result<(), Error> {
       String::from_utf8_lossy(&output.stderr).trim()
     )));
   }
+  if let Some(found) = vfkit_version(&String::from_utf8_lossy(&output.stdout))
+    && found < MINIMUM_VFKIT
+  {
+    let (major, minor, patch) = found;
+    let (min_major, min_minor, min_patch) = MINIMUM_VFKIT;
+    return Err(Error::Unsupported(format!(
+      "{} is vfkit {major}.{minor}.{patch}; a macos-vz actor needs vfkit {min_major}.{min_minor}.{min_patch} or later, which has \
+       `--pidfile`. Install it (`brew install vfkit`) and make it the first vfkit on the daemon's PATH: another vfkit, such as the \
+       one Podman's installer bundles, may come first",
+      vfkit.display()
+    )));
+  }
   Ok(())
+}
+
+/// The release number in `vfkit --version`'s output (`vfkit version:
+/// v0.6.4`, or `v0.6.2-3-g1234abc` for a build after a tag); `None` when it
+/// prints none, as a development build's `vfkit version: unknown` does.
+// Source: https://github.com/crc-org/vfkit/blob/v0.6.2/cmd/vfkit/root.go#L42-L46
+// (the `version: %s` template) and
+// https://github.com/crc-org/vfkit/blob/v0.6.2/pkg/cmdline/version.go (the
+// version: `git describe`, `unknown`, or the module's build information).
+fn vfkit_version(output: &str) -> Option<(u32, u32, u32)> {
+  let text = output.split_once("version:")?.1.trim();
+  let mut numbers = text.strip_prefix('v').unwrap_or(text).split(|c: char| !c.is_ascii_digit());
+  let mut next = || numbers.next()?.parse::<u32>().ok();
+  Some((next()?, next()?, next()?))
 }
 
 /// How one VM starts: vfkit's arguments.

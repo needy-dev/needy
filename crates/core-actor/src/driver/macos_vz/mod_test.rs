@@ -154,6 +154,43 @@ async fn a_missing_vfkit_fails_its_check_naming_how_to_install_it() {
   assert!(error.contains("cannot run /nonexistent/vfkit") && error.contains("brew install vfkit"), "{error}");
 }
 
+/// A stand-in vfkit in `dir` whose `--version` prints `version`, as vfkit
+/// prints its own.
+#[cfg(unix)]
+fn stand_in_vfkit(dir: &Path, version: &str) -> std::path::PathBuf {
+  use std::os::unix::fs::PermissionsExt;
+  let path = dir.join(format!("vfkit-{}", version.replace(['.', ' '], "_")));
+  std::fs::write(&path, format!("#!/bin/sh\necho 'vfkit version: {version}'\n")).unwrap();
+  std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+  path
+}
+
+// ROOT CAUSE:
+//
+// If the daemon's PATH found an older vfkit first, such as v0.6.1 from
+// Podman's installer, every macos-vz run failed when vfkit rejected
+// `--pidfile` and printed its whole usage text, because the check only ran
+// `vfkit --version` and looked at its exit status.
+//
+// Before the fix, the check passed and the launch failed.
+// The fix compares the version with the first release that has `--pidfile`
+// and names the vfkit it found and how to get a newer one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_vfkit_older_than_the_options_it_gets_fails_its_check() {
+  let dir = tempfile::tempdir().unwrap();
+
+  let old = stand_in_vfkit(dir.path(), "v0.6.1");
+  let error = check_vfkit(&old).await.unwrap_err().to_string();
+  assert!(error.contains(&format!("{} is vfkit 0.6.1", old.display())), "{error}");
+  assert!(error.contains("needs vfkit 0.6.2 or later") && error.contains("brew install vfkit"), "{error}");
+
+  for version in ["v0.6.2", "v0.6.4", "v0.6.2-3-g1234abc", "unknown"] {
+    let vfkit = stand_in_vfkit(dir.path(), version);
+    assert!(check_vfkit(&vfkit).await.is_ok(), "vfkit {version} was refused");
+  }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 async fn an_apple_silicon_mac_without_vfkit_fails_the_host_check() {
