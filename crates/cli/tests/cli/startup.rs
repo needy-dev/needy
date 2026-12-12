@@ -4,6 +4,7 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc;
+use std::time::SystemTime;
 
 #[test]
 fn startup_feedback_remains_visible_while_the_control_connection_is_stalled() {
@@ -73,6 +74,7 @@ fn feedback_waits_for_initial_output_and_preserves_process_output_and_exit() {
     .needy()
     .env("NEEDY_STARTUP_PROGRESS", "1")
     .env("NEEDY_STARTUP_TICK_SECONDS", "0.03")
+    .env("NEEDY_STARTUP_ORIGIN_MS", (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() - 3_000).to_string())
     .args([
       "proc",
       "exec",
@@ -81,13 +83,28 @@ fn feedback_waits_for_initial_output_and_preserves_process_output_and_exit() {
       "--",
       "/bin/sh",
       "-c",
-      "sleep .2; printf READY; exit 7",
+      "sleep .2; printf READY; sleep .2; exit 7",
     ])
     .output()
     .unwrap();
   assert_eq!(result.status.code(), Some(7), "{}", stderr(&result));
   assert_eq!(result.stdout, b"READY");
   assert!(stderr(&result).contains("Waiting for first process output: still waiting"), "{}", stderr(&result));
+  let feedback = stderr(&result);
+  let timestamps: Vec<f64> = feedback
+    .lines()
+    .filter(|line| line.starts_with("needy:"))
+    .map(|line| {
+      line
+        .strip_prefix("needy: [+")
+        .and_then(|line| line.split_once("s] "))
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .unwrap_or_else(|| panic!("startup line has no relative timestamp: {line}"))
+    })
+    .collect();
+  assert!(!timestamps.is_empty(), "{feedback}");
+  assert!(timestamps[0] >= 3.0, "the child reset its launcher's clock: {feedback}");
+  assert!(timestamps.windows(2).all(|pair| pair[0] <= pair[1]), "{feedback}");
   assert!(!result.stderr.contains(&b'\x1b'), "piped feedback contains terminal escapes: {}", stderr(&result));
   assert!(!result.stderr.contains(&b'\r'), "piped feedback contains carriage returns: {}", stderr(&result));
 }
