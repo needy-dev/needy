@@ -51,7 +51,8 @@ const DEFAULT_FS_NAME: &str = "fuse-remote";
 
 /// Actor-private top-level entry patterns under `/tmp` that stay on the local
 /// backing directory in hybrid `/tmp` mode:
-/// - `.attachments`: client-staged terminal attachments (`crate::terminal::PASTE_DIR`).
+/// - `.attachments`: legacy client-staged attachment paths. Current internal
+///   staging uses native /run tmpfs (`crate::terminal::PASTE_DIR`).
 /// - `.merge-*`: daemon three-way merge driver staging trees.
 const HYBRID_TMP_LOCAL_PREFIXES: &[&str] = &[".attachments", ".merge-*"];
 
