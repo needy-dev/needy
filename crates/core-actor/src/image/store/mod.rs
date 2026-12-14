@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use oci_layer::archive;
 use oci_layer::collapse;
-use oci_layer::disk::{self, DiskLayout};
+use oci_layer::disk::{self, DiskLayout, RAW_DISK_SUFFIX};
 use sha2::Digest as _;
 
 use crate::contract::{LAYER_MARKER, LAYER_ROOT};
@@ -124,6 +124,22 @@ fn stem(digest: &Digest) -> String {
 
 fn from_stem(stem: &str) -> Option<Digest> {
   stem.strip_prefix("sha256-").and_then(|hex| Digest::parse(&format!("sha256:{hex}")).ok())
+}
+
+/// Removes the zlib-compressed disk that an older needy wrote under the name
+/// the just-written disk `raw` replaces: `<name>.squashfs` for
+/// `<name>-raw.squashfs`. A failure only leaves that disk to
+/// [`Store::collect`], so it is logged and not returned.
+fn remove_legacy_disk(raw: &Path) {
+  let Some(name) = raw.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(RAW_DISK_SUFFIX)) else {
+    return;
+  };
+  let legacy = raw.with_file_name(format!("{name}.squashfs"));
+  match std::fs::remove_file(&legacy) {
+    Ok(()) => tracing::debug!("removed {}, a compressed layer disk of an older needy", legacy.display()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => tracing::warn!("cannot remove {}, a compressed layer disk of an older needy: {e}", legacy.display()),
+  }
 }
 
 /// A stack of layers, lowest first, named by the digest of the stack: what
@@ -290,7 +306,7 @@ impl Store {
     let (start_at, flat_spec) = if snapshot.layers.len() > MAX_UNFLATTENED_LAYERS {
       let prefix_len = snapshot.layers.len() - (MAX_UNFLATTENED_LAYERS - 1);
       let prefix_digest = stack_digest(&snapshot.layers[..prefix_len]);
-      let path = dir.join(format!("{}-flat.squashfs", stem(&prefix_digest)));
+      let path = dir.join(format!("{}-flat{RAW_DISK_SUFFIX}", stem(&prefix_digest)));
       (prefix_len, Some((prefix_digest, path)))
     } else {
       (0, None)
@@ -298,17 +314,17 @@ impl Store {
 
     // Probe cached disks before parsing any layer tar archives: a layer's
     // `hides_below` property is a pure function of its content, so a layer
-    // produces either `<stem>.squashfs` or `<stem>-on-<stack>.squashfs`, never
-    // both.
+    // produces either `<stem>-raw.squashfs` or `<stem>-on-<stack>-raw.squashfs`,
+    // never both.
     let flat_hit = flat_spec.as_ref().is_none_or(|(_, path)| path.exists());
     let mut cached_upper: Vec<Option<PathBuf>> = Vec::with_capacity(snapshot.layers.len() - start_at);
     let mut all_upper_hit = true;
     for (at, digest) in snapshot.layers.iter().enumerate().skip(start_at) {
-      let plain = dir.join(format!("{}.squashfs", stem(digest)));
+      let plain = dir.join(format!("{}{RAW_DISK_SUFFIX}", stem(digest)));
       let found = if plain.exists() {
         Some(plain)
       } else {
-        let on_stack = dir.join(format!("{}-on-{}.squashfs", stem(digest), &stack_digest(&snapshot.layers[..at]).hex()[..16]));
+        let on_stack = dir.join(format!("{}-on-{}{RAW_DISK_SUFFIX}", stem(digest), &stack_digest(&snapshot.layers[..at]).hex()[..16]));
         on_stack.exists().then_some(on_stack)
       };
       if found.is_none() {
@@ -354,6 +370,7 @@ impl Store {
         }
         std::fs::create_dir_all(&dir).map_err(io(dir.display()))?;
         disk::write(&merged, &to_oci_digest(prefix_digest), &disk::Below::default(), &NEEDY_DISK_LAYOUT, &path)?;
+        remove_legacy_disk(&path);
       }
       disks.push(LayerDisk {
         digest: prefix_digest,
@@ -390,14 +407,15 @@ impl Store {
         None => {
           let index = indexes[at].as_ref().expect("missing upper layer loaded above");
           let name = if disk::hides_below(index) {
-            format!("{}-on-{}.squashfs", stem(digest), &stack_digest(&snapshot.layers[..at]).hex()[..16])
+            format!("{}-on-{}{RAW_DISK_SUFFIX}", stem(digest), &stack_digest(&snapshot.layers[..at]).hex()[..16])
           } else {
-            format!("{}.squashfs", stem(digest))
+            format!("{}{RAW_DISK_SUFFIX}", stem(digest))
           };
           let path = dir.join(name);
           if !path.exists() {
             std::fs::create_dir_all(&dir).map_err(io(dir.display()))?;
             disk::write(index, &to_oci_digest(*digest), &below, &NEEDY_DISK_LAYOUT, &path)?;
+            remove_legacy_disk(&path);
           }
           path
         }
@@ -564,13 +582,20 @@ impl Store {
         remove_file(path)
       }
     };
-    for (dir, is_layer) in [
-      (self.cache.join("layers"), true),
-      (self.data.join("layers"), true),
-      (self.cache.join("disks"), false),
+    for (dir, is_layer, is_disks) in [
+      (self.cache.join("layers"), true, false),
+      (self.data.join("layers"), true, false),
+      (self.cache.join("disks"), false, true),
     ] {
       for (path, digest) in stored(&dir)? {
-        if !kept.contains(&digest) && !committed.contains(&digest) {
+        // A zlib-compressed disk of an older needy goes even when a kept
+        // snapshot names its layer: `materialize` never returns it again, it
+        // writes the `-raw.squashfs` disk instead. Removing it is safe while a
+        // run uses it, since only the VM drivers attach layer disks, and a
+        // running VM holds the file open; the container drivers refuse layer
+        // disks.
+        let legacy_disk = is_disks && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.ends_with(RAW_DISK_SUFFIX));
+        if legacy_disk || (!kept.contains(&digest) && !committed.contains(&digest)) {
           collected.bytes += measure_or_remove(&path)?;
           collected.layers += usize::from(is_layer);
         }
@@ -730,8 +755,8 @@ fn stored(dir: &Path) -> Result<Vec<(PathBuf, Digest)>> {
   let mut files = Vec::new();
   for entry in entries {
     let path = entry.map_err(io(dir.display()))?.path();
-    // `sha256-<hex>.tar`, `.json`, `.squashfs`, `-flat.squashfs`, or a disk's
-    // `sha256-<hex>-on-<stack>.squashfs`.
+    // `sha256-<hex>.tar`, `.json`, `-raw.squashfs`, `-flat-raw.squashfs`, or a
+    // disk's `sha256-<hex>-on-<stack>-raw.squashfs` (and legacy `.squashfs`).
     let digest = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.get(..7 + 64)).and_then(from_stem);
     if let Some(digest) = digest {
       files.push((path, digest));

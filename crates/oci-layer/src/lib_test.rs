@@ -296,6 +296,127 @@ fn squashfs_disk_round_trip_with_custom_layout_and_opaque_expansion() {
   assert_eq!(t2["/tree/opt/hard"], "whiteout");
 }
 
+#[cfg(feature = "squashfs")]
+#[test]
+fn disk_write_stores_compressible_data_blocks_uncompressed() {
+  use std::io::Read as _;
+
+  use crate::disk::{Below, DiskLayout, write};
+
+  let dir = tempfile::tempdir().unwrap();
+  let payload = vec![b'a'; 256 * 1024];
+  let (digest, layer_path) = write_canonical_layer(dir.path(), "compressible.tar", &TarBuilder::new().file("big.bin", &payload).bytes());
+  let idx = Index::read(&layer_path).unwrap();
+  let disk_path = dir.path().join("big-raw.squashfs");
+  let layout = DiskLayout {
+    marker: "layer-id",
+    root: "tree",
+  };
+  write(&idx, &digest, &Below::default(), &layout, &disk_path).unwrap();
+
+  let bytes = std::fs::read(&disk_path).unwrap();
+  assert_eq!(&bytes[..4], b"hsqs");
+  assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1, "ZLIB_COMPRESSION");
+  assert_eq!(u16::from_le_bytes([bytes[24], bytes[25]]) & 0x0400, 0, "no CompressorOptionsArePresent");
+
+  let fs = backhand::FilesystemReader::from_reader(std::io::Cursor::new(bytes)).unwrap();
+  let node = fs.files().find(|n| n.fullpath == Path::new("/tree/big.bin")).unwrap();
+  let backhand::InnerNode::File(file) = &node.inner else {
+    unreachable!()
+  };
+  assert!(file.block_sizes().len() >= 2);
+  assert!(file.block_sizes().iter().all(|block| block.uncompressed()), "every data block must be stored uncompressed");
+
+  let mut roundtrip = Vec::new();
+  fs.file(file).reader().read_to_end(&mut roundtrip).unwrap();
+  assert_eq!(roundtrip, payload);
+}
+
+/// The little-endian integer at `at` in a SquashFS image.
+#[cfg(feature = "squashfs")]
+fn le_u16(bytes: &[u8], at: u64) -> u16 {
+  let at = usize::try_from(at).unwrap();
+  u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+#[cfg(feature = "squashfs")]
+fn le_u64(bytes: &[u8], at: u64) -> u64 {
+  let at = usize::try_from(at).unwrap();
+  u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+/// Asserts that every metadata block from `start` to `end` has the
+/// uncompressed bit (`SQUASHFS_COMPRESSED_BIT`, `1 << 15`) in its 16-bit
+/// length header, and returns how many blocks there are.
+// Source: https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/squashfs_fs.h#L106-L111
+#[cfg(feature = "squashfs")]
+fn uncompressed_metadata_blocks(bytes: &[u8], start: u64, end: u64, table: &str) -> usize {
+  let mut at = start;
+  let mut blocks = 0;
+  while at < end {
+    let header = le_u16(bytes, at);
+    assert_ne!(header & 0x8000, 0, "the {table} metadata block at {at:#x} is compressed");
+    at += 2 + u64::from(header & 0x7fff);
+    blocks += 1;
+  }
+  assert_eq!(at, end, "the {table} metadata blocks end at its next table");
+  blocks
+}
+
+#[cfg(feature = "squashfs")]
+#[test]
+fn disk_write_stores_fragments_and_metadata_uncompressed() {
+  use crate::disk::{Below, DiskLayout, write};
+
+  // Files smaller than the block size go into fragments. 400 distinct files
+  // give the inode table more than one 8 KiB metadata block
+  // (`SQUASHFS_METADATA_SIZE`).
+  let dir = tempfile::tempdir().unwrap();
+  let mut tar = TarBuilder::new().dir("small");
+  let contents: Vec<Vec<u8>> = (0..400).map(|i| format!("small file {i}\n").repeat(8).into_bytes()).collect();
+  for (i, content) in contents.iter().enumerate() {
+    tar = tar.file(&format!("small/file-{i:03}"), content);
+  }
+  let (digest, layer_path) = write_canonical_layer(dir.path(), "small.tar", &tar.bytes());
+  let idx = Index::read(&layer_path).unwrap();
+  let disk_path = dir.path().join("small-raw.squashfs");
+  let layout = DiskLayout {
+    marker: "layer-id",
+    root: "tree",
+  };
+  write(&idx, &digest, &Below::default(), &layout, &disk_path).unwrap();
+  let bytes = std::fs::read(&disk_path).unwrap();
+
+  // `struct squashfs_super_block`: `inode_table_start` at byte 64,
+  // `directory_table_start` at 72, `fragment_table_start` at 80. The
+  // directory table follows the inode table, and the first metadata block of
+  // the fragment table, which the first pointer at `fragment_table_start`
+  // names, follows the directory table.
+  // Source: https://github.com/torvalds/linux/blob/v6.18/fs/squashfs/squashfs_fs.h#L241-L261
+  // Source: https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/filesystem/writer.rs#L810-L822
+  // NOTICE: the fragment and id tables are not checked here: `backhand`
+  // writes these lookup tables uncompressed with any compressor
+  // (https://github.com/wcampbell0x2a/backhand/blob/v0.25.5/backhand/src/v4/filesystem/writer.rs#L944-L951).
+  let inode_table = le_u64(&bytes, 64);
+  let directory_table = le_u64(&bytes, 72);
+  let fragment_entries = le_u64(&bytes, le_u64(&bytes, 80));
+  assert!(uncompressed_metadata_blocks(&bytes, inode_table, directory_table, "inode table") >= 2);
+  assert!(uncompressed_metadata_blocks(&bytes, directory_table, fragment_entries, "directory table") >= 1);
+
+  let fs = backhand::FilesystemReader::from_reader(std::io::Cursor::new(bytes)).unwrap();
+  let fragments = fs.fragments.as_ref().expect("small files are stored in fragments");
+  assert!(!fragments.is_empty());
+  assert!(fragments.iter().all(|fragment| fragment.size.uncompressed()), "every fragment must be stored uncompressed");
+
+  let node = fs.files().find(|n| n.fullpath == Path::new("/tree/small/file-399")).unwrap();
+  let backhand::InnerNode::File(file) = &node.inner else {
+    unreachable!()
+  };
+  let mut roundtrip = Vec::new();
+  fs.file(file).reader().read_to_end(&mut roundtrip).unwrap();
+  assert_eq!(roundtrip, contents[399]);
+}
+
 #[test]
 fn oci_export_and_assemble_on_base_produce_valid_hybrid_archives() {
   let dir = tempfile::tempdir().unwrap();

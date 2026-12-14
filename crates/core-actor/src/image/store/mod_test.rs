@@ -534,7 +534,7 @@ fn materialize_reuses_cached_disks_without_rereading_layer_tars() {
   let store = store(dir.path());
 
   // Build > MAX_UNFLATTENED_LAYERS layers including an opaque upper layer so
-  // all three disk naming forms (`-flat.squashfs`, `.squashfs`, `-on-*.squashfs`)
+  // all three disk naming forms (`-flat-raw.squashfs`, `-raw.squashfs`, `-on-*-raw.squashfs`)
   // are exercised on the cache-hit fast path.
   let mut layers = Vec::new();
   layers.push(put(&store, Archive::new().dir("var").file("var/old", "0")));
@@ -577,4 +577,42 @@ fn materialize_partial_miss_reads_only_missing_non_opaque_layer_tar() {
   let second = store.materialize(&snapshot).unwrap();
   assert_eq!(second, first);
   assert_eq!(layer_tree(&second[1]), tree(&[("/upper", "file:b")]));
+}
+
+#[test]
+fn materialize_ignores_and_removes_the_legacy_compressed_disk_it_replaces() {
+  let dir = tempfile::tempdir().unwrap();
+  let store = store(dir.path());
+  let layer = put(&store, Archive::new().file("hello", "world"));
+  let snapshot = store.snapshot(&[layer]).unwrap();
+
+  let legacy = dir.path().join("cache/disks").join(format!("sha256-{}.squashfs", layer.hex()));
+  std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+  std::fs::write(&legacy, b"legacy-compressed-disk").unwrap();
+
+  let disks = store.materialize(&snapshot).unwrap();
+  assert_eq!(disks.len(), 1);
+  assert!(disks[0].path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-raw.squashfs")));
+  assert_eq!(layer_tree(&disks[0]), tree(&[("/hello", "file:world")]));
+  assert!(!legacy.exists(), "writing the -raw.squashfs disk removes the legacy disk it replaces");
+}
+
+#[test]
+fn collect_reclaims_a_legacy_compressed_disk_even_when_its_snapshot_is_kept() {
+  let dir = tempfile::tempdir().unwrap();
+  let store = store(dir.path());
+  let layer = put(&store, Archive::new().file("hello", "world"));
+  let snapshot = store.snapshot(&[layer]).unwrap();
+  let disks = store.materialize(&snapshot).unwrap();
+
+  // `materialize` removes a legacy disk only when it writes the disk that
+  // replaces it, so one beside a cached -raw.squashfs disk stays for collect.
+  let legacy = dir.path().join("cache/disks").join(format!("sha256-{}.squashfs", layer.hex()));
+  std::fs::write(&legacy, b"legacy-compressed-disk").unwrap();
+  assert_eq!(store.materialize(&snapshot).unwrap(), disks);
+  assert!(legacy.exists());
+
+  store.collect(&[snapshot.digest]).unwrap();
+  assert!(!legacy.exists(), "legacy compressed disk must be reclaimed even when snapshot is kept");
+  assert!(disks[0].path.exists(), "current -raw.squashfs disk must be kept");
 }

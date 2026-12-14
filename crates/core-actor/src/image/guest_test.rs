@@ -177,6 +177,7 @@ fn the_guest_disk_is_squashfs_with_needy_at_its_root_and_is_made_once_per_binary
   let cache = dir.path().join("guest");
 
   let made = disk(&binary, &cache).unwrap();
+  assert!(made.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with("-raw.squashfs")), "{}", made.display());
 
   let bytes = std::fs::read(&made).unwrap();
   assert_eq!(&bytes[..4], b"hsqs", "SquashFS's magic, little-endian");
@@ -185,6 +186,7 @@ fn the_guest_disk_is_squashfs_with_needy_at_its_root_and_is_made_once_per_binary
   // (`struct squashfs_super_block`: `compression` follows five 32-bit
   // fields; `ZLIB_COMPRESSION` is 1), which both actor kernels read.
   assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1, "zlib");
+  assert_eq!(u16::from_le_bytes([bytes[24], bytes[25]]) & 0x0400, 0, "no CompressorOptionsArePresent");
   let fs = backhand::FilesystemReader::from_reader(std::io::Cursor::new(bytes)).unwrap();
   let files: Vec<_> = fs.files().filter(|node| matches!(node.inner, backhand::InnerNode::File(_))).collect();
   assert_eq!(files.len(), 1);
@@ -236,4 +238,33 @@ fn guest_disk_caches_by_metadata_and_invalidates_on_change_or_missing_disk() {
   let mut content = Vec::new();
   fs.file(file).reader().read_to_end(&mut content).unwrap();
   assert_eq!(content, updated);
+}
+
+#[test]
+fn guest_disk_stores_compressible_payload_uncompressed_with_raw_suffix() {
+  use std::io::Read as _;
+  let dir = tempfile::tempdir().unwrap();
+  let mut payload = elf(elf::EM_AARCH64, None, 0);
+  payload.resize(256 * 1024, b'Z');
+  let binary = write(dir.path(), "needy-linux-aarch64", &payload);
+  let cache = dir.path().join("guest");
+
+  let made = disk(&binary, &cache).unwrap();
+  assert!(made.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with("-raw.squashfs")), "{}", made.display());
+
+  let bytes = std::fs::read(&made).unwrap();
+  assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1, "zlib");
+  assert_eq!(u16::from_le_bytes([bytes[24], bytes[25]]) & 0x0400, 0, "no CompressorOptionsArePresent");
+
+  let fs = backhand::FilesystemReader::from_reader(std::io::Cursor::new(bytes)).unwrap();
+  let node = fs.files().find(|n| n.fullpath == Path::new("/needy")).unwrap();
+  let backhand::InnerNode::File(file) = &node.inner else {
+    unreachable!()
+  };
+  assert!(file.block_sizes().len() >= 2);
+  assert!(file.block_sizes().iter().all(|block| block.uncompressed()), "every data block must be stored uncompressed");
+
+  let mut content = Vec::new();
+  fs.file(file).reader().read_to_end(&mut content).unwrap();
+  assert_eq!(content, payload);
 }
