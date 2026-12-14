@@ -21,6 +21,9 @@ mod startup;
 #[path = "cli/resume.rs"]
 mod resume;
 
+#[path = "cli/run_lookup.rs"]
+mod run_lookup;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};

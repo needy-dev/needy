@@ -1,5 +1,5 @@
 //! Resolve run references through the selected control plane. Run operations
-//! may inherit a fixed execution reference; process creation never calls this.
+//! may inherit a fixed execution reference; exact IDs avoid a full inventory.
 
 use anyhow::Result;
 use needy_api_client::Client;
@@ -7,8 +7,22 @@ use needy_api_client::proto::v1::{self, ListRunsRequest, Run};
 
 /// Resolve an explicit/inherited reference, otherwise require one live run.
 pub async fn select(connection: &Client, given: Option<String>, ctx: &crate::cli::Context) -> Result<String> {
+  let wanted = wanted(given, ctx)?;
+  // The daemon issues 12 lowercase hexadecimal digits for a run ID:
+  // https://github.com/needy-dev/needy/blob/43039aaba734e2caa310b7f57b229817af8df397/crates/daemon/src/run/mod.rs#L650-L655
+  if let Some(id) = wanted.as_ref().filter(|id| id.len() == 12 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))) {
+    // Launchers already hold the canonical run ID. Enumerating all history
+    // here made every independent process depend on unrelated ended runs.
+    // GetRun may also resolve a live name or prefix before an ended exact ID,
+    // so only an identical canonical ID can bypass the inventory semantics.
+    if let Ok(reply) = connection.runs().get_run(v1::GetRunRequest { run_id: id.clone() }).await
+      && reply.into_inner().run.is_some_and(|run| run.run_id == *id)
+    {
+      return Ok(id.clone());
+    }
+  }
   let runs = list(connection).await?;
-  match wanted(given, ctx)? {
+  match wanted {
     Some(wanted) => find(&runs, &wanted),
     None => only_live(&runs),
   }
