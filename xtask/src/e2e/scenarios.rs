@@ -51,6 +51,7 @@ pub fn run(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
     Scenario::Identity => identity(env, cell, checks),
     Scenario::Terminal => terminal(env, cell, checks),
     Scenario::ActorPrograms => actor_programs(env, cell, checks),
+    Scenario::ActorProgramsHybridTmp => actor_programs_hybrid_tmp(env, cell, checks),
     Scenario::FakeAgent => fake_agent(env, cell, checks),
     Scenario::Runner(at) => runner(env, cell, at, checks),
     Scenario::ClientExecution(at) => super::client::run(env, cell, at, checks),
@@ -1029,6 +1030,69 @@ if [ -t 0 ]; then echo "E2E tty=yes"; else echo "E2E tty=no"; fi
 echo "E2E size=$(stty size)"
 printf 'E2E-PROMPT2> '; read line2; echo "E2E got2=$line2"
 exit 6"#;
+
+// ROOT CAUSE:
+//
+// With hybrid /tmp, session creation synchronously waited for FUSE replies
+// scheduled on the same runtime. A one-worker guest exposes this circular
+// wait without a scheduling race; concurrent starts also cover two workers.
+// Internal session staging must not depend on that runtime's FUSE service.
+fn actor_programs_hybrid_tmp(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
+  for vcpus in [1, 2] {
+    actor_programs_hybrid_tmp_cpus(env, cell, checks, vcpus)?;
+  }
+  Ok(())
+}
+
+fn actor_programs_hybrid_tmp_cpus(env: &mut CellEnv, cell: &Cell, checks: &mut Checks, vcpus: u8) -> Result<()> {
+  let recipe = env.file(&format!("hybrid-tmp-{vcpus}.yaml"), &format!("vcpus: {vcpus}\nmemory: 512MiB\n"), 0o644)?;
+  let mut actor = actor(&env.ctx.host.image_names, cell, "echo E2E-READY; while :; do sleep 3600; done");
+  actor["recipe"] = json!(recipe);
+  let profile = env.profile(&json!({
+    "user": user(cell),
+    "actor": actor,
+    "executors": { X: { "driver": "native" } },
+    "host_fs": { "from": X, "roots": ["/tmp"], "tmp": "hybrid", "cwd": "workspace" },
+  }))?;
+  let id = runs::create(env, &profile, &["-t"])?;
+  runs::wait_actor(env, &id, &["ready"], STEP)?;
+  let first = env.needy_command(&[
+    "run",
+    "exec",
+    &id,
+    "--actor",
+    "-T",
+    "--",
+    "/bin/sh",
+    "-c",
+    "printf E2E-FIRST; exit 7",
+  ]);
+  let second = env.needy_command(&[
+    "run",
+    "exec",
+    &id,
+    "--actor",
+    "-T",
+    "--",
+    "/bin/sh",
+    "-c",
+    "printf E2E-SECOND; exit 9",
+  ]);
+  let first = std::thread::spawn(move || super::proc::run(first, Duration::from_secs(15)));
+  let second = std::thread::spawn(move || super::proc::run(second, Duration::from_secs(15)));
+  let a = first.join();
+  let b = second.join();
+  let a = a.map_err(|_| anyhow::anyhow!("first actor launch panicked"))??;
+  let b = b.map_err(|_| anyhow::anyhow!("second actor launch panicked"))??;
+  checks.check(format!("{vcpus} vCPU: first hybrid-tmp actor program completes"), a.code == Some(7) && a.stdout == "E2E-FIRST", a.brief());
+  checks.check(format!("{vcpus} vCPU: second hybrid-tmp actor program completes"), b.code == Some(9) && b.stdout == "E2E-SECOND", b.brief());
+  let listed = env.needy(&["proc", "ls", "--run", &id, "-o", "json"], Duration::from_secs(5))?;
+  checks.check(format!("{vcpus} vCPU: process control remains responsive after session cleanup"), listed.ok(), listed.brief());
+  checks.eq(format!("{vcpus} vCPU: the shared actor survives session cleanup"), "running", runs::state(&runs::row(env, &id)?));
+  let (row, _) = end_run(env, &id, End::Stop, checks, env.ctx.timeout)?;
+  check_ended(checks, End::Stop, &row, 0);
+  Ok(())
+}
 
 fn actor_programs(env: &mut CellEnv, cell: &Cell, checks: &mut Checks) -> Result<()> {
   let mut actor = actor(&env.ctx.host.image_names, cell, "echo E2E-READY; while :; do sleep 3600; done");

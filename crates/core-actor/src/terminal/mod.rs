@@ -37,7 +37,10 @@ pub const TOOLS_DIR: &str = "/run/needy/tools";
 /// Local Unix socket served by guest init for `wl-paste` / `xclip` shims.
 pub const CLIPBOARD_SOCKET: &str = "/run/needy/clipboard.sock";
 /// Ephemeral directory where client-staged attachments land inside the actor.
-pub const PASTE_DIR: &str = "/tmp/.attachments";
+// NOTICE: session creation and TempDir cleanup run on the guest runtime.
+// Hybrid /tmp needs FUSE replies from that same runtime, so even actor-local
+// overlay entries can deadlock it. Keep internal staging on native /run tmpfs.
+pub const PASTE_DIR: &str = "/run/needy/attachments";
 
 /// Wraps an actor driving program's [`ExecutorService`] to:
 /// - release the interactive start gate on the first attach,

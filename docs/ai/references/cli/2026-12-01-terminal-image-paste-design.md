@@ -4,6 +4,11 @@
 live Ghostty + Claude Code actor probe pending), 2026-12-01.
 Slice 3 (audit trace events) remains an optional follow-up.
 
+**Staging path update (2026-12-11):** current guests keep internal attachments
+under `/run/needy/attachments`, outside hybrid `/tmp`. The original paths below
+describe the initial design; clients use the path returned by `StageFileResponse`.
+See [the session deadlock fix and regression evidence](2026-12-11-actor-session-native-staging.md).
+
 Related notes:
 
 - [Terminals, attach and the interactive actor](2026-11-10-terminal-attach-design.md)
