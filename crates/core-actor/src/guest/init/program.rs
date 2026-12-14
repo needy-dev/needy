@@ -30,6 +30,9 @@ use super::identity;
 use super::network::GATEWAY_LISTEN;
 
 /// Runs the driving program until it exits, or a graceful stop ends it.
+// NOTICE: startup prewarming currently belongs to independent actor programs
+// and terminal entries through as_user. Initial nonterminal entries are outside
+// this slice; integrate their user/environment boundary when that is requested.
 pub(super) async fn run(stops: &super::stop::Stops, config: &GetConfigResponse, home: &str) -> Result<ExitStatus> {
   if config.command.is_empty() {
     bail!("no driving program configured");
@@ -521,6 +524,11 @@ pub(super) fn as_user(args: &[String]) -> anyhow::Error {
     switch_user(parsed.uid, parsed.gid, &parsed.groups).context("cannot switch to the user")?;
     if let Some(cwd) = std::env::var_os(crate::terminal::programs::CWD_ENV) {
       std::env::set_current_dir(cwd).context("cannot enter the actor program's directory as its user")?;
+    }
+    if crate::startup::launch().is_err() {
+      // Optional work must not prevent entry when its private tmpfs is full or
+      // unavailable. The launcher validates user settings before opening a VM.
+      eprintln!("needy: startup warmup unavailable; continuing");
     }
     let argv: Vec<std::ffi::CString> = parsed.argv.iter().map(|a| std::ffi::CString::new(a.as_str())).collect::<Result<_, _>>()?;
     // In a container the program's file may be a shim; its real file

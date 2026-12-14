@@ -28,6 +28,9 @@ impl Args {
 }
 #[derive(Subcommand)]
 enum Command {
+  /// Report this binary's startup cache implementation version (no connection).
+  #[command(hide = true)]
+  StartupCache,
   /// List global settings, saved connections, and local profiles.
   Ls {
     /// Output format.
@@ -355,6 +358,7 @@ fn context_rows(config: &Config) -> Vec<ContextRow> {
 pub async fn run(args: Args, ctx: &Context) -> Result<i32> {
   let path = ctx.configuration_file()?;
   match args.command {
+    Command::StartupCache => outln!("{}", serde_json::json!({"startup_cache": 1}))?,
     Command::Profile(args) => return super::profile::run(args, ctx).await,
     Command::Set { key, value } => {
       let mut locked = Locked::open(&path)?;

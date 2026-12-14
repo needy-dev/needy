@@ -71,6 +71,16 @@ pub(super) fn main() -> ! {
     eprintln!("needy init: cannot run the driving program: {error:#}");
     std::process::exit(127);
   }
+  if std::process::id() != 1 && matches!(args.first().map(String::as_str), Some("--startup-worker" | "--metadata-worker")) {
+    let result = args
+      .get(1)
+      .ok_or_else(|| anyhow::anyhow!("missing startup workspace"))
+      .and_then(|path| crate::startup::worker(std::path::Path::new(path), args[0] == "--metadata-worker"));
+    std::process::exit(if result.is_ok() { 0 } else { 1 });
+  }
+  if std::process::id() != 1 && args.first().map(String::as_str) == Some("--preexecute-query") {
+    super::proxy::preexecute(args[1..].to_vec());
+  }
   console_logging();
   let container = super::in_container();
   let booted = super::runtime().block_on(boot(container));
