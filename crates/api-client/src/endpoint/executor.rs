@@ -12,7 +12,7 @@ use needy_api_proto::v1::{
   ExecExited, ExecRequest, ExecResponse, ExecStart, ExecStarted, KillProcessRequest, ListProcessesRequest, ListProcessesResponse,
   ProcessInfo, exec_request, exec_response,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
@@ -159,12 +159,79 @@ struct Process {
   signals: StreamSender,
 }
 
+struct CapacityBucket {
+  max_procs: usize,
+  semaphore: Arc<Semaphore>,
+}
+
+#[derive(Default)]
+struct CapacityGate {
+  buckets: Mutex<HashMap<String, CapacityBucket>>,
+}
+
+impl CapacityGate {
+  async fn acquire(&self, executor_name: &str, policy: &needy_api_proto::v1::ExecutorCapacity) -> Result<OwnedSemaphorePermit, Status> {
+    use needy_api_proto::v1::CapacityOnFull;
+
+    if policy.max_procs == 0 {
+      return Err(Status::invalid_argument("executor capacity max_procs must be greater than zero"));
+    }
+    let on_full = match CapacityOnFull::try_from(policy.on_full) {
+      Ok(CapacityOnFull::Wait) => CapacityOnFull::Wait,
+      Ok(CapacityOnFull::Reject) => CapacityOnFull::Reject,
+      _ => return Err(Status::invalid_argument("executor capacity on_full is unspecified or unknown")),
+    };
+    let max_procs = usize::try_from(policy.max_procs).map_err(|_| Status::invalid_argument("executor capacity max_procs is out of range"))?;
+
+    let semaphore = {
+      let mut buckets = lock(&self.buckets);
+      match buckets.get_mut(&policy.key) {
+        Some(bucket) if bucket.max_procs == max_procs => bucket.semaphore.clone(),
+        Some(bucket) if bucket.semaphore.available_permits() == bucket.max_procs => {
+          bucket.max_procs = max_procs;
+          bucket.semaphore = Arc::new(Semaphore::new(max_procs));
+          bucket.semaphore.clone()
+        }
+        Some(_) => {
+          return Err(Status::invalid_argument(format!(
+            "capacity key {:?} is already active with a different max_procs limit",
+            policy.key
+          )));
+        }
+        None => {
+          let semaphore = Arc::new(Semaphore::new(max_procs));
+          buckets.insert(
+            policy.key.clone(),
+            CapacityBucket {
+              max_procs,
+              semaphore: semaphore.clone(),
+            },
+          );
+          semaphore
+        }
+      }
+    };
+
+    match on_full {
+      CapacityOnFull::Reject => semaphore
+        .try_acquire_owned()
+        .map_err(|_| Status::resource_exhausted(format!("executor {executor_name} is at its max_procs limit ({max_procs})"))),
+      CapacityOnFull::Wait => semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| Status::unavailable(format!("executor {executor_name} capacity gate closed"))),
+      CapacityOnFull::Unspecified => unreachable!(),
+    }
+  }
+}
+
 pub struct EndpointExecutor {
   /// The executor's name, as `ExecStarted.executor` reports it.
   name: String,
   connector: Box<dyn Connector>,
   session: tokio::sync::Mutex<Option<Session>>,
   processes: Arc<Mutex<HashMap<String, Process>>>,
+  capacity: CapacityGate,
   next: AtomicU64,
 }
 
@@ -175,6 +242,7 @@ impl EndpointExecutor {
       connector,
       session: tokio::sync::Mutex::new(None),
       processes: Arc::new(Mutex::new(HashMap::new())),
+      capacity: CapacityGate::default(),
       next: AtomicU64::new(1),
     }
   }
@@ -297,13 +365,12 @@ impl EndpointExecutor {
 impl Executor for EndpointExecutor {
   async fn exec(&self, mut requests: mpsc::Receiver<ExecRequest>) -> Result<Responses, Status> {
     let first = requests.recv().await.ok_or_else(|| Status::invalid_argument("an exec stream needs a start"))?;
-    let start = match first.payload {
-      Some(exec_request::Payload::Start(start)) => start,
-      // NOTICE: the capacity is the control plane's; an endpoint knows
-      // nothing of runs, so `max_procs` is not enforced on this executor yet.
-      // TODO(endpoint-capacity): enforce it in this client.
+    let (start, capacity) = match first.payload {
+      Some(exec_request::Payload::Start(start)) => (start, None),
       Some(exec_request::Payload::LimitedStart(limited)) => {
-        limited.start.ok_or_else(|| Status::invalid_argument("a limited start needs a start"))?
+        let start = limited.start.ok_or_else(|| Status::invalid_argument("a limited start needs a start"))?;
+        let policy = limited.capacity.ok_or_else(|| Status::invalid_argument("a limited start needs a capacity policy"))?;
+        (start, Some(policy))
       }
       Some(exec_request::Payload::Attach(_)) => {
         return Err(Status::unimplemented("an endpoint executor cannot attach to a process (no exec.hold)"));
@@ -313,6 +380,10 @@ impl Executor for EndpointExecutor {
     if start.detach {
       return Err(Status::failed_precondition("an endpoint executor cannot keep a process after its client leaves (no exec.hold)"));
     }
+    let permit = match capacity {
+      Some(policy) => Some(self.capacity.acquire(&self.name, &policy).await?),
+      None => None,
+    };
     let session = self.session().await?;
     let opened = match self.open(&session, &start, start.argv.clone()).await {
       // Routing asks for the program of the same name on the executor's PATH
@@ -404,6 +475,7 @@ impl Executor for EndpointExecutor {
     let processes = self.processes.clone();
     let mut receiver = stream.receiver;
     tokio::spawn(async move {
+      let _permit = permit;
       let mut exited = None;
       loop {
         let frame = match receiver.recv().await {
