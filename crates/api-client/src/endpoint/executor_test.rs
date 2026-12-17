@@ -929,7 +929,6 @@ async fn probe_home_returns_none_when_exec_capability_is_absent() {
   script.await.unwrap();
 }
 
-
 fn limited(argv: &[&str], key: &str, max_procs: u32, on_full: needy_api_proto::v1::CapacityOnFull) -> needy_api_proto::v1::LimitedExecStart {
   needy_api_proto::v1::LimitedExecStart {
     start: Some(start(argv)),
@@ -948,7 +947,15 @@ async fn limited_start_rejects_when_max_procs_is_full_and_recovers_after_exit() 
   tokio::spawn(async move {
     server.welcome(&["exec"]).await;
     let (first, _) = server.open_exec().await;
-    server.output(first, rbep::exec_output::Body::Started(rbep::ExecStarted { pid: 101, process: String::new() })).await;
+    server
+      .output(
+        first,
+        rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 101,
+          process: String::new(),
+        }),
+      )
+      .await;
     let _ = release_rx.await;
     server
       .output(
@@ -961,7 +968,15 @@ async fn limited_start_rejects_when_max_procs_is_full_and_recovers_after_exit() 
     server.close(first, rbep::StatusCode::Ok, "").await;
 
     let (second, _) = server.open_exec().await;
-    server.output(second, rbep::exec_output::Body::Started(rbep::ExecStarted { pid: 102, process: String::new() })).await;
+    server
+      .output(
+        second,
+        rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 102,
+          process: String::new(),
+        }),
+      )
+      .await;
     server
       .output(
         second,
@@ -974,9 +989,8 @@ async fn limited_start_rejects_when_max_procs_is_full_and_recovers_after_exit() 
     let _ = server.recv().await;
   });
 
-  let first = ExecStream::start_limited(&executor, limited(&["sleep", "10"], "shared", 1, needy_api_proto::v1::CapacityOnFull::Reject))
-    .await
-    .unwrap();
+  let first =
+    ExecStream::start_limited(&executor, limited(&["sleep", "10"], "shared", 1, needy_api_proto::v1::CapacityOnFull::Reject)).await.unwrap();
   let err = ExecStream::start_limited(&executor, limited(&["true"], "shared", 1, needy_api_proto::v1::CapacityOnFull::Reject))
     .await
     .err()
@@ -986,9 +1000,8 @@ async fn limited_start_rejects_when_max_procs_is_full_and_recovers_after_exit() 
   let _ = release_tx.send(());
   assert_eq!(first.run(None).await.unwrap().exit.code, Some(0));
 
-  let second = ExecStream::start_limited(&executor, limited(&["true"], "shared", 1, needy_api_proto::v1::CapacityOnFull::Reject))
-    .await
-    .unwrap();
+  let second =
+    ExecStream::start_limited(&executor, limited(&["true"], "shared", 1, needy_api_proto::v1::CapacityOnFull::Reject)).await.unwrap();
   assert_eq!(second.run(None).await.unwrap().exit.code, Some(0));
 }
 
@@ -999,7 +1012,15 @@ async fn limited_start_waits_for_slot_and_cancellation_never_opens_exec() {
   tokio::spawn(async move {
     server.welcome(&["exec"]).await;
     let (first, _) = server.open_exec().await;
-    server.output(first, rbep::exec_output::Body::Started(rbep::ExecStarted { pid: 201, process: String::new() })).await;
+    server
+      .output(
+        first,
+        rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 201,
+          process: String::new(),
+        }),
+      )
+      .await;
     let _ = release_rx.await;
     server
       .output(
@@ -1013,7 +1034,15 @@ async fn limited_start_waits_for_slot_and_cancellation_never_opens_exec() {
 
     let (next, start) = server.open_exec().await;
     assert_eq!(start.argv, ["survivor"], "cancelled waiter must not open an exec stream");
-    server.output(next, rbep::exec_output::Body::Started(rbep::ExecStarted { pid: 202, process: String::new() })).await;
+    server
+      .output(
+        next,
+        rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 202,
+          process: String::new(),
+        }),
+      )
+      .await;
     server
       .output(
         next,
@@ -1026,9 +1055,8 @@ async fn limited_start_waits_for_slot_and_cancellation_never_opens_exec() {
     let _ = server.recv().await;
   });
 
-  let first = ExecStream::start_limited(&executor, limited(&["sleep", "10"], "wait-key", 1, needy_api_proto::v1::CapacityOnFull::Wait))
-    .await
-    .unwrap();
+  let first =
+    ExecStream::start_limited(&executor, limited(&["sleep", "10"], "wait-key", 1, needy_api_proto::v1::CapacityOnFull::Wait)).await.unwrap();
 
   let cancelled = ExecStream::start_limited(&executor, limited(&["cancelled"], "wait-key", 1, needy_api_proto::v1::CapacityOnFull::Wait));
   assert!(tokio::time::timeout(std::time::Duration::from_millis(80), cancelled).await.is_err());
@@ -1036,15 +1064,12 @@ async fn limited_start_waits_for_slot_and_cancellation_never_opens_exec() {
   let executor = std::sync::Arc::new(executor);
   let waiter_exec = executor.clone();
   let waiter = tokio::spawn(async move {
-    ExecStream::start_limited(
-      waiter_exec.as_ref(),
-      limited(&["survivor"], "wait-key", 1, needy_api_proto::v1::CapacityOnFull::Wait),
-    )
-    .await
-    .unwrap()
-    .run(None)
-    .await
-    .unwrap()
+    ExecStream::start_limited(waiter_exec.as_ref(), limited(&["survivor"], "wait-key", 1, needy_api_proto::v1::CapacityOnFull::Wait))
+      .await
+      .unwrap()
+      .run(None)
+      .await
+      .unwrap()
   });
 
   tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1060,7 +1085,15 @@ async fn limited_start_validates_policy_and_rejects_active_limit_mismatch() {
   tokio::spawn(async move {
     server.welcome(&["exec"]).await;
     let (first, _) = server.open_exec().await;
-    server.output(first, rbep::exec_output::Body::Started(rbep::ExecStarted { pid: 301, process: String::new() })).await;
+    server
+      .output(
+        first,
+        rbep::exec_output::Body::Started(rbep::ExecStarted {
+          pid: 301,
+          process: String::new(),
+        }),
+      )
+      .await;
     let _ = release_rx.await;
     server
       .output(
@@ -1087,9 +1120,8 @@ async fn limited_start_validates_policy_and_rejects_active_limit_mismatch() {
   unknown_policy.capacity.as_mut().unwrap().on_full = 99;
   assert_eq!(ExecStream::start_limited(&executor, unknown_policy).await.err().unwrap().kind(), Kind::Invalid);
 
-  let first = ExecStream::start_limited(&executor, limited(&["sleep", "10"], "live", 1, needy_api_proto::v1::CapacityOnFull::Reject))
-    .await
-    .unwrap();
+  let first =
+    ExecStream::start_limited(&executor, limited(&["sleep", "10"], "live", 1, needy_api_proto::v1::CapacityOnFull::Reject)).await.unwrap();
   let changed = limited(&["true"], "live", 2, needy_api_proto::v1::CapacityOnFull::Reject);
   assert_eq!(ExecStream::start_limited(&executor, changed).await.err().unwrap().kind(), Kind::Invalid);
 
