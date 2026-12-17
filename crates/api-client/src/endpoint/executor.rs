@@ -181,7 +181,8 @@ impl CapacityGate {
       Ok(CapacityOnFull::Reject) => CapacityOnFull::Reject,
       _ => return Err(Status::invalid_argument("executor capacity on_full is unspecified or unknown")),
     };
-    let max_procs = usize::try_from(policy.max_procs).map_err(|_| Status::invalid_argument("executor capacity max_procs is out of range"))?;
+    let max_procs =
+      usize::try_from(policy.max_procs).map_err(|_| Status::invalid_argument("executor capacity max_procs is out of range"))?;
 
     let semaphore = {
       let mut buckets = lock(&self.buckets);
@@ -193,10 +194,7 @@ impl CapacityGate {
           bucket.semaphore.clone()
         }
         Some(_) => {
-          return Err(Status::invalid_argument(format!(
-            "capacity key {:?} is already active with a different max_procs limit",
-            policy.key
-          )));
+          return Err(Status::invalid_argument(format!("capacity key {:?} is already active with a different max_procs limit", policy.key)));
         }
         None => {
           let semaphore = Arc::new(Semaphore::new(max_procs));
@@ -216,10 +214,9 @@ impl CapacityGate {
       CapacityOnFull::Reject => semaphore
         .try_acquire_owned()
         .map_err(|_| Status::resource_exhausted(format!("executor {executor_name} is at its max_procs limit ({max_procs})"))),
-      CapacityOnFull::Wait => semaphore
-        .acquire_owned()
-        .await
-        .map_err(|_| Status::unavailable(format!("executor {executor_name} capacity gate closed"))),
+      CapacityOnFull::Wait => {
+        semaphore.acquire_owned().await.map_err(|_| Status::unavailable(format!("executor {executor_name} capacity gate closed")))
+      }
       CapacityOnFull::Unspecified => unreachable!(),
     }
   }
